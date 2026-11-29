@@ -39,8 +39,12 @@ def is_encrypted(path: Path) -> bool:
 
 def _crypto() -> tuple[Callable[[bytes], _Cipher], type[Exception]]:
     try:
-        from cryptography.exceptions import InvalidTag  # type: ignore[import-not-found,unused-ignore]
-        from cryptography.hazmat.primitives.ciphers import aead  # type: ignore[import-not-found,unused-ignore]
+        from cryptography.exceptions import (
+            InvalidTag,  # type: ignore[import-not-found,unused-ignore]
+        )
+        from cryptography.hazmat.primitives.ciphers import (
+            aead,  # type: ignore[import-not-found,unused-ignore]
+        )
     except ImportError as exc:
         raise StoreError(
             "ENCRYPTION_DEPENDENCY_MISSING",
