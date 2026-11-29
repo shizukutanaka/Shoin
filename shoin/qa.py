@@ -59,6 +59,7 @@ HISTORY_TOKENS_TOTAL = 400
 # small slice. See build_context()'s own comment for why this floor also
 # needs a corresponding cap on the number of sources included.
 MIN_PER_SOURCE_TOKENS = 64
+_PROMPT_CHARS_PER_TOKEN = 5
 
 # Brackets that contain an S-number, e.g. [S1] / [S1, S2] / [Ｓ１]. History
 # citations refer to a *previous* context numbering, so they are stripped
@@ -239,6 +240,17 @@ def _truncate_tokens(text: str, limit: int) -> str:
     return text
 
 
+def _prompt_text_cost(text: str) -> int:
+    return max(
+        estimate_tokens(text),
+        (len(text) + _PROMPT_CHARS_PER_TOKEN - 1) // _PROMPT_CHARS_PER_TOKEN,
+    )
+
+
+def _truncate_prompt_text(text: str, limit: int) -> str:
+    return _truncate_tokens(text[:limit * _PROMPT_CHARS_PER_TOKEN], limit)
+
+
 _MIN_BOUNDARY_OVERLAP = 20  # chars — below this a shared boundary is coincidental
 
 
@@ -407,25 +419,14 @@ def build_context(
         chunk_ids: list[int] = []
         for i, seg in enumerate(seg_parts):
             seg_text = "".join(p for _, p in seg)
-            cost = estimate_tokens(seg_text)
-            # Zero-token text (Arabic, Cyrillic, Hebrew, pure punctuation — scripts
-            # outside _CJK_RANGES and _WORD_RE) escapes the token budget: cost=0 means
-            # cost > remaining is always False and ALL chunks are appended uncapped.
-            # Use 5 chars/token (≈ASCII word density) as a conservative char-based cost
-            # so the budget guard fires for scripts that estimate_tokens() can't count.
-            effective_cost = cost if cost > 0 else len(seg_text) // 5
             remaining = per_source - used
-            if effective_cost > remaining:
+            cost = _prompt_text_cost(seg_text)
+            if cost > remaining:
                 # Segment won't fit in full: truncate to remaining budget if any.
                 # Previously, the truncation guard fired only for the first chunk
                 # (when used==0); later oversize chunks were silently dropped.
                 if remaining > 0:
-                    if cost > 0:
-                        truncated = _truncate_tokens(seg_text, remaining)
-                    else:
-                        # Zero-token text: _truncate_tokens may also return the full
-                        # text (same 0-count problem). Use char window as fallback.
-                        truncated = seg_text[: remaining * 5]
+                    truncated = _truncate_prompt_text(seg_text, remaining)
                     # A truncated segment IS in the prompt, so its surviving
                     # chunks count as cited — but only those whose text survived
                     # the truncation point (a merged tail chunk may be cut).
@@ -444,7 +445,7 @@ def build_context(
                 break
             texts.append(_sec_label(seg_secs[i]) + seg_text)
             chunk_ids.extend(cid for cid, _ in seg)
-            used += effective_cost
+            used += cost
         body = "\n…\n".join(texts)
         bodies.append(body)
         chunk_id_lists.append(chunk_ids)
@@ -489,11 +490,11 @@ def history_messages(
         remaining_total = HISTORY_TOKENS_TOTAL - total_tokens
         if remaining_total <= 0:
             break
-        content = _truncate_tokens(body, min(HISTORY_TOKENS_EACH, remaining_total))
+        content = _truncate_prompt_text(body, min(HISTORY_TOKENS_EACH, remaining_total))
         if not content:
             break
         reversed_out.append({"role": role, "content": content})
-        total_tokens += estimate_tokens(content)
+        total_tokens += _prompt_text_cost(content)
     out = list(reversed(reversed_out))
     # Citation stripping can reduce an assistant message to empty (skipped above),
     # producing consecutive same-role pairs ([user, user] or [asst, asst]).

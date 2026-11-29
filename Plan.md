@@ -35,7 +35,9 @@ Shoin = Hakoの「ファイル管理」を捨て、「Notebook UX + Web UI」に
 
 **含む (v0.1.0):** Notebook CRUD / 取込(PDF・MD・TXT・HTML・URL) / チャンク+FTS5 / ハイブリッド検索(BM25+ベクトル委譲、CC融合) / リランク+MMR / 引用付きQ&A(SSE) / 引用検証+citation_report / Studio出力5種 / 推奨質問 / 手動ノート / MD・BibTeX export / 単一HTML 3ペインUI(#00C4CC) / CLI / i18n(ja/en)
 
-**含まない:** クラウド同期 / マルチユーザー / 音声概要(→v0.2: VOICEVOX・Piper) / YouTube字幕(→v0.2) / クラウドコネクタ / 独自推論エンジン
+**含まない:** クラウド同期 / マルチユーザー / 音声概要(→v0.2: VOICEVOX・Piper) / クラウドコネクタ / 独自推論エンジン
+
+オフライン利用を前提とするため、YouTube 動画 URL からの字幕取得は対象外。
 
 ## 技術選定 (C6: 3案比較)
 

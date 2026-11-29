@@ -6935,6 +6935,21 @@ class TestQA(unittest.TestCase):
                          "history must not start with an assistant message")
         self.assertEqual(msgs[0]["content"], "q3")
 
+    def test_history_messages_caps_punctuation_heavy_turns(self) -> None:
+        from shoin.qa import HISTORY_TOKENS_EACH, history_messages
+
+        with make_store() as store:
+            nb = store.create_notebook("history punctuation")
+            for i in range(3):
+                store.add_message(nb.id, "user", f"question {i} " + "…" * 2000, "{}")
+                store.add_message(nb.id, "assistant", f"answer {i} " + "…" * 2000, "{}")
+            history = history_messages(store, nb.id)
+
+        self.assertEqual([m["role"] for m in history], ["user", "assistant"])
+        for message, prefix in zip(history, ("question 2 ", "answer 2 "), strict=True):
+            self.assertTrue(message["content"].startswith(prefix))
+            self.assertEqual(len(message["content"]), HISTORY_TOKENS_EACH * 5)
+
     def test_history_messages_drops_multiple_leading_assistants(self) -> None:
         """Citation stripping may produce consecutive leading assistant
         turns; all must be removed."""
@@ -25811,6 +25826,30 @@ class TestNotebookSettings(unittest.TestCase):
         # The notebook budget — not the global 1000-token one — bound the
         # excerpts handed to the model.
         self.assertGreater(default_len - small_len, 800)
+
+    def test_source_text_tokens_caps_mixed_counted_and_uncounted_text(self) -> None:
+        from shoin.qa import ask
+
+        class _CapLLM:
+            embedding_model = ""
+            prompt = ""
+
+            def chat(self, messages, temperature=0.2):
+                self.prompt = messages[-1]["content"]
+                return "Status report [S1]."
+
+        with make_store() as store:
+            nb = store.create_notebook("punctuation-heavy source")
+            store.update_notebook_settings(nb.id, {"source_text_tokens": 64})
+            source = store.add_source(nb.id, "txt", "Report", "mem://report", "digest")
+            body = "status " + "…" * 16000 + " hidden tail"
+            store.add_chunks(source.id, split_text(body))
+            llm = _CapLLM()
+            answer = ask(store, llm, nb.id, "status", persist=False)
+
+        self.assertEqual(len(answer.hits), 1)
+        self.assertIn(body[:320] + "…\n>>>", llm.prompt)
+        self.assertNotIn("hidden tail", llm.prompt)
 
     def test_settings_update_touches_notebook(self) -> None:
         # Settings change generated output (retrieval depth, prompt
