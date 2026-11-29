@@ -1039,7 +1039,9 @@ _UNIT_KANJI = (
     "人件台枚頭本冊回個歳才名位番号階話巻章節項目園校社国店軒棟戸"
     "席便着足組粒錠滴羽匹杯両円倍億万千"
 )
-_UNIT_NUM_RE = re.compile(rf"(\d+(?:\.\d+)?)({_UNIT_ASCII}|{_UNIT_KANA}|[{_UNIT_KANJI}]+)")
+_UNIT_NUM_RE = re.compile(
+    rf"(\d+(?:\.\d+)?)([ \t]*)({_UNIT_ASCII}|{_UNIT_KANA}|[{_UNIT_KANJI}]+)"
+)
 
 # Same-unit spellings across scripts (v0.2.191). NFKC already folds the
 # composed forms (㎞→km, ℓ→l, ％→%), so what remains are genuine aliases:
@@ -1131,9 +1133,10 @@ def _unit_pairs(text: str) -> list[tuple[str, str]]:
     """(number, unit) pairs for significant numbers (same threshold as _numbers)."""
     t = _NUM_COMMA_RE.sub("", unicodedata.normalize("NFKC", text))
     return [
-        (m.group(1), m.group(2))
+        (m.group(1), m.group(3))
         for m in _UNIT_NUM_RE.finditer(t)
-        if "." in m.group(1) or len(m.group(1)) >= 2
+        if ("." in m.group(1) or len(m.group(1)) >= 2)
+        and (not m.group(2) or m.group(3) in _UNIT_SCALE or m.group(3) in _UNIT_ALIASES)
     ]
 
 
@@ -1143,8 +1146,6 @@ def _units_compat(a: str, b: str) -> bool:
     歳↔才) via _UNIT_ALIASES."""
     return (
         a == b
-        or a.startswith(b)
-        or b.startswith(a)
         or a in _UNIT_ALIASES.get(b, frozenset())
         or b in _UNIT_ALIASES.get(a, frozenset())
     )
@@ -1186,6 +1187,10 @@ def unit_mismatches(text: str, source_texts: dict[int, str]) -> list[int]:
                 prev_claim = bare
             continue
         claim_text = bare or prev_claim
+        or (
+            not (a in _UNIT_SCALE and b in _UNIT_SCALE)
+            and (a.startswith(b) or b.startswith(a))
+        )
         lead = _leading_markers(sentence, nums) if claim_text and prev_claim else set()
         lead_claim = prev_claim
         if bare:
