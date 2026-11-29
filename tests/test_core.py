@@ -3916,6 +3916,22 @@ class TestIngest(unittest.TestCase):
                 validate_public_url(url)
             self.assertEqual(cm.exception.code, "INGEST_URL_BLOCKED")
 
+    def test_ssrf_shared_address_space_blocked(self) -> None:
+        # RFC 6598 shared space (100.64.0.0/10) is not covered by
+        # ipaddress.is_private; both edges of the range must be blocked.
+        for url in ("http://100.64.0.1/", "http://100.127.255.254/"):
+            with self.assertRaises(IngestError) as cm:
+                validate_public_url(url)
+            self.assertEqual(cm.exception.code, "INGEST_URL_BLOCKED")
+
+    def test_ssrf_shared_address_space_edges_are_public(self) -> None:
+        # Just outside 100.64.0.0/10 the addresses are public, so the
+        # validator must return them as the pinned address.
+        import shoin.ingest as ing
+
+        for host in ("100.63.255.255", "100.128.0.1"):
+            self.assertEqual(ing._validate_resolved(host), host)
+
     def test_ssrf_malformed_port_blocked(self) -> None:
         """A malformed port must raise INGEST_URL_BLOCKED, not escape as 500.
 
