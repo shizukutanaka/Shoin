@@ -6878,6 +6878,24 @@ class TestDebugAid(unittest.TestCase):
 
 
 class TestQA(unittest.TestCase):
+    def test_ask_flags_cited_count_that_only_matches_inside_another_count(self) -> None:
+        from shoin.qa import ask
+
+        class _FixedAnswer:
+            embedding_model = ""
+
+            def chat(self, messages, temperature=0.2):
+                return "The survey counted 25 participants [S1]."
+
+        with make_store() as store:
+            nb = store.create_notebook("Survey notes")
+            src = store.add_source(nb.id, "txt", "Field notes", "mem://notes", "digest")
+            store.add_chunks(src.id, ["The survey counted 125 participants."])
+            answer = ask(store, _FixedAnswer(), nb.id, "How many participants?", persist=False)
+
+        self.assertEqual(answer.report["confirmed"], [])
+        self.assertEqual(answer.report.get("numeric_mismatch"), [1])
+
     def test_history_cite_re_strips_normal_citations(self) -> None:
         """_HISTORY_CITE_RE must strip [S1], [S1, S2], and full-width [Ｓ１] markers."""
         from shoin.qa import _HISTORY_CITE_RE
@@ -7864,6 +7882,23 @@ class TestNumericMismatches(unittest.TestCase):
             numeric_mismatches("採用率は63%だった。[S1]", {1: "採用率は63.5%だった。"}),
             [],
         )
+
+    def test_numeric_match_requires_full_integer_part(self) -> None:
+        from shoin.citation import numeric_mismatches
+
+        for claim, source, expected in (
+            ("12", "125", [1]),
+            ("25", "125", [1]),
+            ("25.5", "125.5", [1]),
+            ("56", "63.56", [1]),
+            ("63.5", "63.56", []),
+        ):
+            with self.subTest(claim=claim, source=source):
+                self.assertEqual(
+                    numeric_mismatches(f"The rate was {claim}% [S1].",
+                                       {1: f"The rate was {source}%."}),
+                    expected,
+                )
 
     def test_kanji_numeral_shorthand_matches(self) -> None:
         """"一万" and "10000" assert the same value — single-kanji shorthand
@@ -17380,7 +17415,7 @@ _DYNAMIC_COMPILE_CATALOG = {
     "chunk.py:213",
     "citation.py:580", "citation.py:584", "citation.py:596",
     "citation.py:597", "citation.py:634", "citation.py:647",
-    "citation.py:1042", "citation.py:1444", "citation.py:1672",
+    "citation.py:1044", "citation.py:1446", "citation.py:1674",
     # +2 by the v0.2.750 import block (accel / sqlite3).
     "search.py:78",
     # shifted +153 by the v0.2.662 synonym-table block (952 -> 1105);
@@ -23216,7 +23251,7 @@ class TestResidualGuards(unittest.TestCase):
         baseline: dict[str, list[int]] = {
             # +1 by the v0.2.750 accel import in chunk.py (212 -> 213).
             "chunk.py": [213],
-            "citation.py": [580, 584, 596, 597, 647, 1042, 1444, 1672],
+            "citation.py": [580, 584, 596, 597, 647, 1044, 1446, 1674],
             # +1: _CJK_RUN_RE interpolates _CJK_WORD_NEG_CLASS, a module
             # constant character class — same static-constant category as
             # the other sites (v0.2.650 suggestion oracle). Both search.py
