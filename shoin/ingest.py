@@ -215,14 +215,30 @@ class _HTMLText(HTMLParser):
         self._skip_stack: list[str] = []
         self._in_title = False
         self._saw_head = False
+        self._ruby_depth = 0
+        self._ruby_annotation: tuple[int, str] | None = None
 
     @property
     def _skip_depth(self) -> int:
         return len(self._skip_stack)
 
+    def _block_break(self, tag: str) -> None:
+        if not self._skip_depth:
+            if tag == "br" and self._ruby_annotation is not None:
+                return
+            if tag != "br":
+                self._ruby_depth = 0
+                self._ruby_annotation = None
+        self.parts.append("\n")
+
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if tag in ("script", "style", "noscript", "template") or tag in _BOILERPLATE_TAGS:
             self._skip_stack.append(tag)
+        elif tag == "ruby" and not self._skip_depth:
+            self._ruby_depth += 1
+        elif tag in ("rt", "rp") and self._ruby_depth and not self._skip_depth:
+            if self._ruby_annotation is None or self._ruby_annotation[0] == self._ruby_depth:
+                self._ruby_annotation = (self._ruby_depth, tag)
         elif tag == "title" and not self._skip_depth:
             self._in_title = True
         elif tag == "head":
@@ -230,7 +246,7 @@ class _HTMLText(HTMLParser):
         elif tag in _BLOCK_TAGS:
             if self._in_title:
                 self._in_title = False  # implicit close: block content can't appear inside <title>
-            self.parts.append("\n")
+            self._block_break(tag)
         elif tag in ("body", "html") and self._in_title:
             self._in_title = False  # structural tag implies <title> was never properly closed
 
@@ -242,6 +258,13 @@ class _HTMLText(HTMLParser):
             if tag in self._skip_stack:
                 while self._skip_stack.pop() != tag:
                     pass
+        elif tag == "ruby" and self._ruby_depth and not self._skip_depth:
+            if self._ruby_annotation is not None and self._ruby_annotation[0] == self._ruby_depth:
+                self._ruby_annotation = None
+            self._ruby_depth -= 1
+        elif tag in ("rt", "rp") and not self._skip_depth:
+            if self._ruby_annotation == (self._ruby_depth, tag):
+                self._ruby_annotation = None
         elif tag == "title":
             self._in_title = False
         elif tag == "head" and self._saw_head:
@@ -256,10 +279,10 @@ class _HTMLText(HTMLParser):
             if self._in_title:
                 self._in_title = False  # </head> without </title> implicitly closes the title
         elif tag in _BLOCK_TAGS:
-            self.parts.append("\n")
+            self._block_break(tag)
 
     def handle_data(self, data: str) -> None:
-        if self._skip_depth:
+        if self._skip_depth or self._ruby_annotation is not None:
             return
         if self._in_title:
             self.title_parts.append(data)
