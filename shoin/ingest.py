@@ -1,7 +1,7 @@
 """Source ingestion: text extraction for files and URLs with SSRF guards.
 
-Supported kinds: txt, md, html, pdf, vtt, url. All extraction is local; URL fetch
-is the only network path and is restricted to public http(s) hosts.
+Supported kinds: txt, md, html, pdf, vtt, url. Parsing is local; URL fetch
+is restricted to public http(s) hosts.
 """
 
 from __future__ import annotations
@@ -16,6 +16,7 @@ import socket
 import ssl
 import urllib.parse
 import zlib
+from collections.abc import Callable
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from io import BytesIO
@@ -648,7 +649,9 @@ def _decode_content_encoding(header: str | None, body: bytes) -> bytes:
     return body
 
 
-def fetch_url(url: str) -> tuple[bytes, str, str]:
+def fetch_url(
+    url: str, *, allow_url: Callable[[str], bool] | None = None,
+) -> tuple[bytes, str, str]:
     """Fetch a public URL. Returns (body, content_type, final_url).
 
     Every hop is re-validated and the connection is pinned to the validated IP,
@@ -657,6 +660,8 @@ def fetch_url(url: str) -> tuple[bytes, str, str]:
     current = url
     seen_urls: set[str] = set()
     for _ in range(URL_MAX_REDIRECTS + 1):
+        if allow_url is not None and not allow_url(current):
+            raise IngestError("INGEST_URL_BLOCKED", "URL is outside the allowed endpoints")
         if current in seen_urls:
             raise IngestError("INGEST_URL_BLOCKED", "redirect cycle detected")
         seen_urls.add(current)
@@ -755,6 +760,14 @@ def _vtt_to_text(data: bytes) -> str:
     return "\n".join(captions)
 
 
+def extract_webvtt(data: bytes, title: str, origin: str) -> Extracted:
+    _check_size(data)
+    text = _vtt_to_text(data).replace("\x00", "").strip()
+    if not text:
+        raise IngestError("INGEST_EMPTY", f"no extractable text in {title}")
+    return Extracted("vtt", title, text, origin, _digest(data))
+
+
 def extract_file(path: Path | str) -> Extracted:
     """Extract text from a local file (kind inferred from extension)."""
     p = Path(path)
@@ -787,14 +800,14 @@ def extract_file(path: Path | str) -> Extracted:
         raise IngestError("INGEST_FETCH_FAILED", f"cannot read file: {exc}") from exc
     _check_size(data)
     title = p.name
+    if kind == "vtt":
+        return extract_webvtt(data, title, os.path.abspath(os.fspath(p)))
     pages_failed = 0
     if kind == "pdf":
         text, pages_failed = pdf_to_text(data)
     elif kind == "html":
         html_title, text = html_to_text(_decode(data))
         title = html_title or title
-    elif kind == "vtt":
-        text = _vtt_to_text(data)
     else:
         text = _decode(data)
     # Strip null bytes (U+0000): str.strip() skips them (category Cc, not whitespace),

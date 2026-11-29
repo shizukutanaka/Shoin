@@ -63,6 +63,7 @@ from .qa import (
 from .search import suggest_corrections
 from .store import Source, Store, StoreError
 from .studio import KINDS, generate, suggest_questions
+from .youtube import fetch_youtube_caption
 
 
 def _pos_int(value: str) -> int:
@@ -367,6 +368,8 @@ _STRINGS: dict[str, dict[str, str]] = {
         "help.messages.clear": "履歴クリア",
         "help.add_source": "ソース追加(ファイル/フォルダ/URL)",
         "help.watch": "ローカルフォルダを監視してソースを追加・更新",
+        "help.add_youtube": "YouTube の字幕を取得して追加（ネットワーク使用）",
+        "help.add_youtube.lang": "字幕言語。複数指定可（既定: ja、次に en）",
         "help.watch.once": "1回だけ確認して終了",
         "help.reindex": "ノートブックの埋め込みを再構築",
         "help.note": "ノート管理",
@@ -672,6 +675,8 @@ _STRINGS: dict[str, dict[str, str]] = {
         "help.messages.clear": "Clear history",
         "help.add_source": "Add sources (files/folders/URLs)",
         "help.watch": "Watch a local folder for new and updated sources",
+        "help.add_youtube": "Fetch and add YouTube captions (uses the network)",
+        "help.add_youtube.lang": "Caption language; repeat to set priority (default: ja, then en)",
         "help.watch.once": "Scan once and exit",
         "help.reindex": "Rebuild a notebook's embeddings",
         "help.note": "Manage notes",
@@ -791,6 +796,11 @@ def _build_parser() -> argparse.ArgumentParser:
     add = sub.add_parser("add", help=_t("help.add_source"))
     add.add_argument("notebook_id", type=int)
     add.add_argument("targets", nargs="+")
+
+    youtube = sub.add_parser("add-youtube", help=_t("help.add_youtube"))
+    youtube.add_argument("notebook_id", type=_pos_int)
+    youtube.add_argument("url")
+    youtube.add_argument("--lang", action="append", help=_t("help.add_youtube.lang"))
 
     watch = sub.add_parser("watch", help=_t("help.watch"))
     watch.add_argument("notebook_id", type=int)
@@ -1897,6 +1907,16 @@ def _cmd_add(store: Store, llm: ChatBackend, args: argparse.Namespace) -> int:
     return rc
 
 
+def _cmd_add_youtube(store: Store, args: argparse.Namespace) -> int:
+    notebook_id = int(args.notebook_id)
+    store.get_notebook(notebook_id)
+    languages = tuple(lang.strip().casefold() for lang in (args.lang or ("ja", "en")))
+    extracted = fetch_youtube_caption(args.url, languages)
+    result = index_source(store, notebook_id, extracted.origin, extracted=extracted)
+    print(f"✓ {_one_line(result.source.title)}: {result.n_chunks} chunks")
+    return 0
+
+
 def _cmd_watch(store: Store, llm: ChatBackend, args: argparse.Namespace) -> int:
     notebook_id = int(args.notebook_id)
     root = Path(os.path.abspath(args.directory.expanduser()))
@@ -2285,6 +2305,8 @@ def main(argv: Sequence[str] | None = None, llm: ChatBackend | None = None) -> i
                 )
             if command == "add":
                 return _cmd_add(store, backend, args)
+            if command == "add-youtube":
+                return _cmd_add_youtube(store, args)
             if command == "watch":
                 return _cmd_watch(store, backend, args)
             if command == "ask":

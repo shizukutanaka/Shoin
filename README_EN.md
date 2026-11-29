@@ -11,7 +11,9 @@ Your own private study, kept on your machine. A NotebookLM alternative that shel
 - **Studio outputs**: Generate briefings / study guides / FAQs / timelines / mind maps from your sources. Each output can be saved as a note in one click
 - **Notes**: Free-form memos per notebook. Studio outputs can also be turned into notes
 - **Export**: A whole notebook as Markdown (notes, Studio outputs, and chat history included); bibliographies as BibTeX / RIS
-- **Fully local**: Documents, questions, and generated content are never sent to an external service. Works offline
+- **Local by default**: Works offline with local files and a local LLM. External
+  requests require an explicit URL import, a remote LLM configuration, or
+  the dedicated YouTube caption command below.
 - **Lightweight**: Designed for small local LLMs (Qwen3-4B class, ≤8B) on machines with around 8 GB of RAM. No Docker, single process
 
 ## Installation
@@ -100,8 +102,24 @@ usual deduplication rule skips it if its content is already in the notebook.
 
 Add a WebVTT (`.vtt`) export from YouTube Studio or another caption editor using the
 Web UI file picker or `shoin add 1 ./captions.vtt`. The caption text is searchable
-and citable without timestamps or formatting tags. Shoin does not fetch captions
-from a video URL.
+and citable without timestamps or formatting tags.
+
+Shoin stays offline by default. Only the explicit `add-youtube` command
+contacts YouTube to fetch captions; normal imports, folder watching, refresh,
+and the Web UI never fetch caption tracks from a video URL.
+
+```sh
+pip install 'shoin[youtube]'  # from a source checkout: pip install '.[youtube]'
+shoin add-youtube 1 'https://www.youtube.com/watch?v=VIDEO_ID'
+shoin add-youtube 1 'https://youtu.be/VIDEO_ID' --lang en
+```
+
+The command accepts HTTPS watch, short-link, and Shorts URLs. It tries Japanese
+then English by default; repeat `--lang` to set a different order. It prefers
+manual captions over automatic captions in the same language. It downloads
+only captions (not audio or video), with a 10 MiB caption limit, and stores
+the video's title and a canonical video URL. Captions are a local snapshot;
+to get a new snapshot, run the command again. Private videos are not supported.
 
 ### Audio overview (CLI)
 

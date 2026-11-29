@@ -17415,6 +17415,9 @@ _ERROR_CODE_CATALOG = {
     "INGEST_PARSE_FAILED",
     "INGEST_UNSUPPORTED_FORMAT",
     "INGEST_URL_BLOCKED",
+    "INGEST_YOUTUBE_DEPENDENCY_MISSING",
+    "INGEST_YOUTUBE_NO_CAPTIONS",
+    "INGEST_YOUTUBE_PRIVATE",
     # llm.py raises (LLMError)
     "SYSTEM_EMBED_DISABLED",
     "SYSTEM_LLM_TIMEOUT",
@@ -18533,10 +18536,15 @@ class TestResidualGuards(unittest.TestCase):
         third_party = imported - sys.stdlib_module_names - {"shoin"}
 
         cfg = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
+        project = cfg["project"]
+        requirements = project["dependencies"] + [
+            dep for extra in project.get("optional-dependencies", {}).values() for dep in extra
+        ]
         declared = {
-            re.split(r"[<>=!~\[;\s]", dep, maxsplit=1)[0].strip().lower()
-            for dep in cfg["project"]["dependencies"]
+            re.sub(r"[-_.]+", "-", re.split(r"[<>=!~\[;\s]", dep, maxsplit=1)[0].strip().lower())
+            for dep in requirements
         }
+        third_party = {re.sub(r"[-_.]+", "-", name.lower()) for name in third_party}
         self.assertEqual(
             third_party,
             declared,
@@ -20864,6 +20872,7 @@ class TestResidualGuards(unittest.TestCase):
             "ingest.py": 2,   # type: ignore[misc] HTMLParser attr + pragma ImportError
             "pipeline.py": 1,  # noqa: E731 embed lambda
             "server.py": 5,   # noqa: N802 x4 (do_* verbs) + pragma serve loop
+            "youtube.py": 2,  # optional yt-dlp imports may not be installed
         }
         actual: dict[str, int] = {}
         sites: list[str] = []
@@ -21146,6 +21155,8 @@ class TestResidualGuards(unittest.TestCase):
             # one broad catch in _call — a native failure must degrade to
             # the pure-Python path, never escape into a search/ingest.
             "accel.py": ["Exception", "ImportError"],
+            "youtube.py": ["ValueError", "ValueError", "ImportError", "DownloadError",
+                           "IngestError", "IngestError"],
             "audio.py": [
                 "FileNotFoundError", "subprocess.TimeoutExpired", "subprocess.CalledProcessError",
                 "(EOFError,FileNotFoundError,wave.Error)", "FileExistsError",
@@ -21409,6 +21420,7 @@ class TestResidualGuards(unittest.TestCase):
             # corrupt-row skip (v0.2.653). +1: _remap_report_source_ids'
             # corrupt-report verbatim passthrough (v0.2.655).
             "store.py": 3,
+            "youtube.py": 1,  # malformed redirect URL is outside the allowlist
             # studio.py -1→0: suggest_questions' LLMError handler no longer
             # returns a literal [] — it calls _title_questions (real fallback
             # work, v0.2.660), so it leaves the silent-default class entirely.
@@ -21555,7 +21567,8 @@ class TestResidualGuards(unittest.TestCase):
             "evaluate.py": ["ValueError"] * 15,
             "export.py": ["ValueError"],
             # +1: _decode's binary guard (INGEST_BINARY) — v0.2.673.
-            "ingest.py": ["IngestError"] * 30 + ["zlib.error", "RE-RAISE"],
+            "ingest.py": ["IngestError"] * 32 + ["zlib.error", "RE-RAISE"],
+            "youtube.py": ["IngestError"] * 10 + ["RE-RAISE"],
              # +2: pdf_to_text's page-count + extracted-text bounds —
              #     PDF-internal amplification past the 10MB file cap
              #     (v0.2.716)
@@ -21565,6 +21578,7 @@ class TestResidualGuards(unittest.TestCase):
             # +1 RE-RAISE: _post retry loop re-raises the same coded error
             "pipeline.py": [
                 "IngestError", "IngestError", "IngestError", "IngestError",
+                "IngestError",  # remote WebVTT snapshots cannot refresh through generic ingest
                 "LLMError", "LLMError", "LLMError",
                 # +1 RE-RAISE: the metrics wrapper re-raises after counting
                 # index.fail (v0.2.653).
