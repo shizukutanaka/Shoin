@@ -8407,6 +8407,19 @@ class TestQuoteMismatches(unittest.TestCase):
         shape as the verbatim-in-m case — flag n."""
         from shoin.citation import quote_mismatches
 
+    def test_typographic_quotes_checked_like_ascii_quotes(self) -> None:
+        from shoin.citation import quote_mismatches
+
+        source = {1: 'The director said "the revised schedule is provisional".'}
+        for ending, expected in (("final", [1]), ("provisional", [])):
+            with self.subTest(ending=ending):
+                self.assertEqual(
+                    quote_mismatches(
+                        f"The director said “the revised schedule is {ending}” [S1].", source
+                    ),
+                    expected,
+                )
+
         sources = {
             1: "全く関係のない記述だけが書かれている。",
             2: "ハイブリッド検索は両手法の長所を組み合わせる手法である。",

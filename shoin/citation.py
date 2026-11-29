@@ -1215,7 +1215,7 @@ def unit_mismatches(text: str, source_texts: dict[int, str]) -> list[int]:
 
 # --- verbatim-quote consistency (v0.2.187) ------------------------------------
 
-_QUOTE_RE = re.compile(r"「([^」]+)」|\"([^\"]+)\"")
+_QUOTE_RE = re.compile(r"「([^」]+)」|\"([^\"]+)\"|“([^”]+)”")
 # Minimum non-whitespace chars inside a quote marker for it to count as a
 # verbatim-quotation claim. Shorter 「…」 spans are concept names/emphasis
 # (「重要な点」), which never assert "this wording appears in the source".
@@ -1234,12 +1234,12 @@ _DOCTORED_MIN_OVERLAP = 0.6
 def _quote_spans(text: str) -> list[str]:
     """Quoted spans ≥ _QUOTE_MIN, normalised for verbatim containment checks.
 
-    Only 「…」 and "…" count: 『…』 marks work titles (《書名》), and ASCII
+    Only 「…」, "…" and “…” count: 『…』 marks work titles (《書名》), and ASCII
     apostrophes are too ambiguous to be quotation marks.
     """
     out: list[str] = []
     for m in _QUOTE_RE.finditer(text):
-        q = m.group(1) or m.group(2)
+        q = m.group(1) or m.group(2) or m.group(3)
         q = re.sub(r"\s+", "", unicodedata.normalize("NFKC", q)).casefold()
         if len(q) >= _QUOTE_MIN:
             out.append(q)
