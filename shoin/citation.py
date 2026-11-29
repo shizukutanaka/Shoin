@@ -60,6 +60,7 @@ from __future__ import annotations
 import difflib
 import re
 import unicodedata
+from types import MappingProxyType
 from typing import NotRequired, TypedDict
 
 from .chunk import (
@@ -381,6 +382,42 @@ def _contains_wording(claim: str, source: str) -> bool:
     return re.search(left + re.escape(claim) + right, source) is not None
 
 
+_EN_CONTRACTIONS = MappingProxyType({
+    "can't": "cannot", "won't": "will not",
+    **{f"{aux}n't": f"{aux} not" for aux in (
+        "is", "are", "was", "were", "do", "does", "did",
+        "could", "would", "should", "has", "have", "had",
+    )},
+    **{f"{pronoun}'re": f"{pronoun} are" for pronoun in ("you", "we", "they")},
+    **{f"{pronoun}'ve": f"{pronoun} have" for pronoun in ("you", "we", "they")},
+    "i'm": "i am", "i've": "i have",
+})
+_EN_CONTRACTION_RE = re.compile(r"\b[a-z]+'[a-z]+\b(?!')")
+_EN_DATE_COMMA_RE = re.compile(
+    r"^((?:in|on) (?:\d{4}|january|february|march|april|may|june|july|august|"
+    r"september|october|november|december|monday|tuesday|wednesday|thursday|"
+    r"friday|saturday|sunday)), (?=[a-z])"
+)
+_JA_REGISTER = (
+    ("でした", "だった"), ("です", "だ"), ("である", "だ"),
+    ("しました", "した"), ("されました", "された"),
+)
+
+
+def _light_wording(wording: str) -> str:
+    wording = wording.replace("“", '"').replace("”", '"')
+    if any(mark in wording for mark in ('"', "「", "」", "『", "』")):
+        return wording
+    wording = _EN_CONTRACTION_RE.sub(
+        lambda m: _EN_CONTRACTIONS.get(m[0], m[0]), wording.replace("’", "'")
+    )
+    wording = _EN_DATE_COMMA_RE.sub(r"\1 ", wording)
+    for polite, plain in _JA_REGISTER:
+        if wording.endswith(polite):
+            return wording[:-len(polite)] + plain
+    return wording
+
+
 def _segment_claims(norm: str, valid: list[int]) -> dict[int, list[str]]:
     """Attribute each citation to the clause-text that precedes it.
 
@@ -452,7 +489,8 @@ def verify_grounding(
     matches (v0.2.220).  Optional so existing two-tuple callers are unaffected.
 
     Reports use *require_wording*: overlap alone can hide a swapped entity or
-    qualifier, so positive evidence requires contiguous matching wording.
+    qualifier, so positive evidence requires contiguous matching wording or a
+    full sentence equivalent under narrow spelling and register changes.
 
     Sentences whose overlap with the cited source is merely low (no other source
     matches either) are left unflagged: that is the inconclusive case a lexical
@@ -468,6 +506,10 @@ def verify_grounding(
         n: {_evidence_text(s) for s in _SENTENCE_SPLIT_RE.split(t)}
         for n, t in source_texts.items()
     }
+    src_light = {
+        n: {_light_wording(s) for s in sentences}
+        for n, sentences in src_sentences.items()
+    } if require_wording else {}
     confirmed: set[int] = set()
     misattributed: set[int] = set()
     # Carry the most recent non-empty claim so that citation-only fragments
@@ -526,9 +568,11 @@ def verify_grounding(
                 claims_n = [claim]
             for claim_n in claims_n:
                 wording = _evidence_text(claim_n)
-                exact_here = _contains_wording(wording, src_wording[n])
+                supported_here = _contains_wording(wording, src_wording[n]) or (
+                    require_wording and bool(wording) and _light_wording(wording) in src_light[n]
+                )
                 exact_elsewhere = None
-                if wording and not exact_here:
+                if wording and not supported_here:
                     exact_elsewhere = next(
                         (k for k in src_sentences if k != n and wording in src_sentences[k]), None
                     )
@@ -537,12 +581,12 @@ def verify_grounding(
                     if suggested is not None:
                         suggested[n] = exact_elsewhere
                     continue
-                if require_wording and not exact_here:
+                if require_wording and not supported_here:
                     unconfirmed.add(n)
                 claim_bg = _bigrams(claim_n)
                 overlap_n = _overlap(claim_bg, src_bg[n])
                 if overlap_n >= CONFIRM_MIN:
-                    if exact_here or not require_wording:
+                    if supported_here or not require_wording:
                         confirmed.add(n)
                     continue
                 # A different source — including co-cited ones — may match far better,

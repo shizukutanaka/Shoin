@@ -17468,9 +17468,9 @@ _EXCEPT_CATALOG = {
 _DYNAMIC_COMPILE_CATALOG = {
     # +1 by the v0.2.750 accel import in chunk.py.
     "chunk.py:213",
-    "citation.py:619", "citation.py:623", "citation.py:635",
-    "citation.py:636", "citation.py:673", "citation.py:686",
-    "citation.py:1081", "citation.py:1488", "citation.py:1729",
+    "citation.py:663", "citation.py:667", "citation.py:679",
+    "citation.py:680", "citation.py:717", "citation.py:730",
+    "citation.py:1125", "citation.py:1532", "citation.py:1773",
     # +2 by the v0.2.750 import block (accel / sqlite3).
     "search.py:78",
     # shifted +153 by the v0.2.662 synonym-table block (952 -> 1105);
@@ -23306,7 +23306,7 @@ class TestResidualGuards(unittest.TestCase):
         baseline: dict[str, list[int]] = {
             # +1 by the v0.2.750 accel import in chunk.py (212 -> 213).
             "chunk.py": [213],
-            "citation.py": [619, 623, 635, 636, 686, 1081, 1488, 1729],
+            "citation.py": [663, 667, 679, 680, 730, 1125, 1532, 1773],
             # +1: _CJK_RUN_RE interpolates _CJK_WORD_NEG_CLASS, a module
             # constant character class — same static-constant category as
             # the other sites (v0.2.650 suggestion oracle). Both search.py
