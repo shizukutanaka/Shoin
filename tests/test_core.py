@@ -17434,6 +17434,7 @@ _ERROR_CODE_CATALOG = {
     # v0.2.673: decoded content denser than 20% replacement/control
     # characters is binary, not text — refused before indexing.
     "INGEST_BINARY",
+    "INGEST_DOCX_ENCRYPTED",
     "INGEST_EMPTY",
     "INGEST_FILE_TOO_LARGE",
     "INGEST_NOTEBOOK_FULL",
@@ -20640,11 +20641,11 @@ class TestResidualGuards(unittest.TestCase):
                     if fn.attr in text_fns:
                         is_text_method = True
                     elif fn.attr in open_fns:
-                        # os.open is fd-level — skip only that one base
+                        # os.open is fd-level; the DOCX ZIP member is always bytes.
                         if (
-                            isinstance(fn.value, ast.Name)
-                            and fn.value.id == "os"
-                            and fn.attr == "open"
+                            isinstance(fn.value, ast.Name) and fn.attr == "open"
+                            and (fn.value.id == "os"
+                                 or (path.name == "ingest.py" and fn.value.id == "archive"))
                         ):
                             continue
                     else:
@@ -21261,6 +21262,9 @@ class TestResidualGuards(unittest.TestCase):
             "export.py": ["(ValueError,json.JSONDecodeError)"],
             "ingest.py": [
                 "(OSError,http.client.HTTPException)",
+                # Corrupt ZIP data or invalid XML maps to INGEST_PARSE_FAILED.
+                "(EOFError,ET.ParseError,LookupError,NotImplementedError,"
+                "ValueError,zipfile.BadZipFile,zlib.error)",
                 # v0.2.619: _decode's candidate loop degrades malformed codec
                 # names (embedded NUL from a hostile Content-Type charset)
                 # via ValueError, which also covers UnicodeDecodeError.
@@ -21598,7 +21602,8 @@ class TestResidualGuards(unittest.TestCase):
             "evaluate.py": ["ValueError"] * 15,
             "export.py": ["ValueError"],
             # +1: _decode's binary guard (INGEST_BINARY) — v0.2.673.
-            "ingest.py": ["IngestError"] * 30 + ["zlib.error", "RE-RAISE"],
+            # +11: DOCX ZIP/XML limits, package structure, and encrypted input.
+            "ingest.py": ["IngestError"] * 41 + ["zlib.error", "RE-RAISE"],
              # +2: pdf_to_text's page-count + extracted-text bounds —
              #     PDF-internal amplification past the 10MB file cap
              #     (v0.2.716)
@@ -22348,7 +22353,7 @@ class TestResidualGuards(unittest.TestCase):
             # -1 sentinel inline (`0 <= i < end` — a miss is negative
             # and never reaches `rest[:end]`) (v0.2.675)
             "config.py": 1,
-            "ingest.py": 4,
+            "ingest.py": 10,  # includes 6 Element.find() sites checked against None
             "search.py": 1,
         }
         found: dict[str, int] = {}
