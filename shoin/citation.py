@@ -1356,13 +1356,13 @@ def quote_mismatches(
 # なく/ません plus the single-kanji negative morphs 未/不/無, which only fire
 # the parity check when the mirrored source sentence lacks them — "無料" vs
 # "有料" is a real polarity flip worth flagging. English: word-bounded
-# not/never/no/neither/nor/without + the n't contraction.
+# not/never/no/neither/nor + the n't contraction.
 _NEG_JP_RUN = re.compile(r"ない|なかっ|なく|ません|未|不|無")
 _NEG_EN_RE = re.compile(
     # n['’]t: straight AND curly apostrophes — NFKC does not fold U+2019, so
     # "can’t" (typographically correct LLM output) read as non-negated before
     # v0.2.547.  \bcannot\b: \bnot\b never fires inside the fused form.
-    r"n['’]t|\bnot\b|\bnever\b|\bno\b|\bneither\b|\bnor\b|\bwithout\b|\bcannot\b",
+    r"n['’]t|\bnot\b|\bnever\b|\bno\b|\bneither\b|\bnor\b|\bcannot\b",
     re.IGNORECASE,
 )
 # Contrastive-negation constructions are agreement, not contradiction:
@@ -1510,6 +1510,15 @@ def negation_mismatches(text: str, source_texts: dict[int, str]) -> list[int]:
         if not sentence:
             continue
         nums = [n for n in extract_citations(sentence) if n in source_texts]
+def _with_without_flip(a: str, b: str) -> bool:
+    a, b = a.rstrip(" .!?。！？"), b.rstrip(" .!?。！？")
+    if a == b:
+        return False
+    return re.sub(r"\bwithout\b", "with", a, count=1) == b or (
+        re.sub(r"\bwithout\b", "with", b, count=1) == a
+    )
+
+
         bare = _BRACKET_RE.sub(" ", unicodedata.normalize("NFKC", sentence)).strip()
         if not nums:
             if bare:
@@ -1546,7 +1555,9 @@ def negation_mismatches(text: str, source_texts: dict[int, str]) -> list[int]:
                 if sb and len(cb & sb) / len(sb) < _NEG_OVERLAP_MIN:
                     continue  # claim is only a subset of a longer source sentence
                 claim_ant = _ant_signs(claim_norm)
-                if _neg_parity(claim_norm) != src_par[n][best_i] or any(
+                if _with_without_flip(claim_norm, src_sents[n][best_i]) or (
+                    _neg_parity(claim_norm) != src_par[n][best_i]
+                ) or any(
                     claim_ant[c] != src_ant[n][best_i][c]
                     for c in claim_ant.keys() & src_ant[n][best_i].keys()
                 ):
@@ -1635,6 +1646,8 @@ def self_contradictions(text: str, *, history: str = "") -> list[str]:
 
     Pairwise comparison uses a strict precision rule — the sentences must
     differ in EXACTLY ONE contiguous span (difflib opcodes: one non-equal
+    if _with_without_flip(a, b):
+        return True
     block), so a different-subject contrast like
     "Aは効果がある。Bは効果がない。" (two differing spans: subject AND
     predicate) stays silent. Within that single difference a flag fires

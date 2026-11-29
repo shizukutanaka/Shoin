@@ -208,7 +208,7 @@ query → [BM25 (FTS5)] ─┐          ※原クエリ+LLM書換の複数phrasi
 5. **数値一致** `numeric_mismatch`: 出典に無い数値の主張を検出。倍率/漢数字/英数詞/歩合/率表記/同族単位換算/元号(令和6年≡2024年)を展開して等価値は非フラグ
 6. **逐語引用** `quote_mismatch`: 「…」/"…"/“…” の引用が**別の**ソースに逐語一致=誤帰属の文字列証明。引用元自身の言い換えに引用符を被せた改竄引用も検出
 7. **単位一致** `unit_mismatch`: 数値は出典にあるが単位が非互換(100 km vs 100 m、100 m vs 100 mm 等)。既知の単位では数値との間の空白を許容
-8. **否定反転** `negation_mismatch`: 出典文言を極性反転/反義語・程度語すり替えた主張
+8. **否定反転** `negation_mismatch`: 出典文言を極性反転/反義語・程度語すり替えた主張。英語の without は文全体の否定とはみなさず、同じ文言で with と入れ替わった場合に検出
 9. **自己矛盾** `self_contradiction`: 同一回答内(および history= でターン横断)の極性矛盾
 10. **繰返し退化** `degenerate`: 回答内の逐語≥3回反復——小規模LLM特有のループ失敗
 11. `citation_report`: `{cited, invalid, coverage, source_map, source_id_map, confirmed, misattributed(+misattributed_suggested), uncited(+uncited_supported, +uncited_supported_source), numeric_mismatch, quote_mismatch, unit_mismatch, negation_mismatch, self_contradiction, degenerate, degraded, truncated, source_excerpts, source_contexts, source_chunk_ids, source_detail}`。`truncated`はLLM応答の`finish_reason="length"`(トークン上限での停止)を写す生成側シグナル(検査ではない)。集約スコアは持たない(同義語言い換えと誤帰属を字句信号だけでは区別できないため、確信できる場合のみ提示)

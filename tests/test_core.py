@@ -8579,6 +8579,17 @@ class TestNegationMismatches(unittest.TestCase):
         text = "the feature cannot process large datasets [S1]."
         self.assertEqual(negation_mismatches(text, sources), [1])
 
+    def test_without_does_not_negate_a_paraphrased_predicate(self) -> None:
+        from shoin.citation import negation_mismatches, self_contradictions
+
+        claim = "The device charges without a cable [S1]."
+        self.assertEqual(
+            negation_mismatches(claim, {1: "The device supports wireless charging."}), []
+        )
+        source = "The device charges with a cable."
+        self.assertEqual(negation_mismatches(claim, {1: source}), [1])
+        self.assertEqual(self_contradictions(f"{source} {claim}"), [claim])
+
     def test_english_curly_apostrophe_contraction_counts(self) -> None:
         """v0.2.547: typographically correct LLM output uses U+2019 — NFKC
         never folds it, so "doesn’t" read as non-negated before."""
@@ -17408,7 +17419,7 @@ _DYNAMIC_COMPILE_CATALOG = {
     "chunk.py:213",
     "citation.py:580", "citation.py:584", "citation.py:596",
     "citation.py:597", "citation.py:634", "citation.py:647",
-    "citation.py:1042", "citation.py:1449", "citation.py:1677",
+    "citation.py:1042", "citation.py:1449", "citation.py:1690",
     # +2 by the v0.2.750 import block (accel / sqlite3).
     "search.py:78",
     # shifted +153 by the v0.2.662 synonym-table block (952 -> 1105);
@@ -23244,7 +23255,7 @@ class TestResidualGuards(unittest.TestCase):
         baseline: dict[str, list[int]] = {
             # +1 by the v0.2.750 accel import in chunk.py (212 -> 213).
             "chunk.py": [213],
-            "citation.py": [580, 584, 596, 597, 647, 1042, 1449, 1677],
+            "citation.py": [580, 584, 596, 597, 647, 1042, 1449, 1690],
             # +1: _CJK_RUN_RE interpolates _CJK_WORD_NEG_CLASS, a module
             # constant character class — same static-constant category as
             # the other sites (v0.2.650 suggestion oracle). Both search.py
