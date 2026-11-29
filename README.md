@@ -94,6 +94,27 @@ Obsidian の vault など、ローカルフォルダの追加・更新を自動�
 元ファイルの削除・改名では索引を削除しません。元のパスは `source missing` で確認できます。
 改名先は新しいパスとして扱いますが、既存ソースと同一内容なら通常の取込と同様に重複登録しません。
 
+### 索引を暗号化する（CLI）
+
+`pip install 'shoin[encrypt]'` で暗号化機能を追加できます。
+
+```sh
+shoin --db ./plain.db encrypt ./index.shoin    # 既存DBの整合性のあるスナップショット
+shoin encrypt ./new.shoin --empty              # 空の暗号化DB
+shoin --db ./index.shoin notebook list         # 端末でパスフレーズを入力
+shoin --db ./index.shoin backup ./copy.shoin   # 同じパスフレーズで開く暗号化バックアップ
+```
+
+DB 全体を AES-256-GCM で認証付き暗号化し、鍵はパスフレーズと保存したソルトから
+scrypt で導出します。復号した SQLite DB と一時領域はメモリ上にあり、平文の DB・WAL・SHM は作りません。
+1回で終了する CLI コマンド専用（最大128 MiB、`watch --once` は可、Web UI と常時監視は不可）です。
+変更はコマンドが戻るときに暗号化して保存します。中断でコマンドが戻らなければ今回の変更は失われます。
+強制終了後に `.lock` ディレクトリが残った場合は、使用中の Shoin がないことを確認してから削除してください。
+
+移行元の平文 DB・WAL・既存バックアップや原文ファイルは変更・暗号化されません。
+CLI の出力、リダイレクトしたエクスポート、生成した WAV、OS のスワップやクラッシュダンプは保護対象外です。
+実行中にメモリを読める相手や、弱いパスフレーズに対するオフライン総当たりからは保護できません。
+
 ### YouTube の字幕を取り込む
 
 YouTube Studio などから書き出した WebVTT (`.vtt`) ファイルを、Web UI の

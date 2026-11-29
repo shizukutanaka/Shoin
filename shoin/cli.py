@@ -7,12 +7,13 @@ product is fully usable headless (REQ-103).
 from __future__ import annotations
 
 import argparse
+import contextlib
 import os
 import sqlite3
 import stat
 import sys
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 
 from .audio import AudioError, latest_briefing, write_briefing_audio
@@ -40,6 +41,7 @@ from .config import (
     redact_url_credentials,
     ui_lang,
 )
+from .encryption import EncryptedIndex, create_encrypted, is_encrypted, open_encrypted
 from .export import FORMATS, export
 from .ingest import _EXT_KIND, IngestError
 from .llm import LLMClient, LLMError
@@ -366,6 +368,8 @@ _STRINGS: dict[str, dict[str, str]] = {
         "help.messages": "チャット履歴管理",
         "help.messages.clear": "履歴クリア",
         "help.add_source": "ソース追加(ファイル/フォルダ/URL)",
+        "help.encrypt": "データベースの暗号化コピーを作成",
+        "help.encrypt.empty": "既存データを移行せず空の暗号化データベースを作成",
         "help.watch": "ローカルフォルダを監視してソースを追加・更新",
         "help.watch.once": "1回だけ確認して終了",
         "help.reindex": "ノートブックの埋め込みを再構築",
@@ -671,6 +675,8 @@ _STRINGS: dict[str, dict[str, str]] = {
         "help.messages": "Manage chat history",
         "help.messages.clear": "Clear history",
         "help.add_source": "Add sources (files/folders/URLs)",
+        "help.encrypt": "Create an encrypted database copy",
+        "help.encrypt.empty": "Create an empty encrypted database instead of migrating",
         "help.watch": "Watch a local folder for new and updated sources",
         "help.watch.once": "Scan once and exit",
         "help.reindex": "Rebuild a notebook's embeddings",
@@ -952,6 +958,10 @@ def _build_parser() -> argparse.ArgumentParser:
     bk = sub.add_parser("backup", help=_t("help.backup"))
     bk.add_argument("dest")
 
+    encrypt = sub.add_parser("encrypt", help=_t("help.encrypt"))
+    encrypt.add_argument("dest", type=Path)
+    encrypt.add_argument("--empty", action="store_true", help=_t("help.encrypt.empty"))
+
     tr = sub.add_parser("trash", help=_t("help.trash"))
     trsub = tr.add_subparsers(dest="action", required=True)
     trsub.add_parser("list", help=_t("help.list"))
@@ -1122,9 +1132,12 @@ def _cmd_health(llm: ChatBackend, db: str | None = None) -> int:
     # when the data dir itself is the broken thing being diagnosed.
     indexed = ""
     try:
-        with Store(db or db_path()) as store:
+        with _cli_store(db or db_path()) as (store, _):
             indexed = (store.get_setting(EMBED_MODEL_SETTING_KEY) or "").strip()
-    except (OSError, StoreError, sqlite3.OperationalError):
+    except StoreError as exc:
+        if exc.code.startswith("ENCRYPTION_"):
+            print(_t("err.prefix", code=exc.code, msg=str(exc)), file=sys.stderr)
+    except (OSError, sqlite3.OperationalError):
         # sqlite3.connect propagates raw OSErrors for unopenable paths.
         pass
     print(
@@ -1413,9 +1426,14 @@ def _cmd_stats(store: Store, args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_backup(store: Store, args: argparse.Namespace) -> int:
+def _cmd_backup(
+    store: Store, args: argparse.Namespace, encryption: EncryptedIndex | None,
+) -> int:
     dest = Path(args.dest).expanduser()
-    store.backup_to(dest)
+    if encryption is None:
+        store.backup_to(dest)
+    else:
+        encryption.save(store.conn.serialize(), dest)
     print(_t("backup.done", path=str(dest)))
     return 0
 
@@ -1725,6 +1743,17 @@ def _cmd_trash(store: Store, args: argparse.Namespace) -> int:
     return 0
 
 
+@contextlib.contextmanager
+def _cli_store(db: str | Path) -> Iterator[tuple[Store, EncryptedIndex | None]]:
+    path = Path(db)
+    if is_encrypted(path):
+        with open_encrypted(path) as session:
+            yield session
+    else:
+        with Store(db) as store:
+            yield store, None
+
+
 def _cmd_check(db: str | None) -> int:
     """Diagnose the physical DB — the counterpart of `health` (config/LLM
     reachability): this command answers "is the file itself sound".
@@ -1733,7 +1762,7 @@ def _cmd_check(db: str | None) -> int:
     the finding this command exists to report (v0.2.670).
     """
     try:
-        with Store(db or db_path()) as store:
+        with _cli_store(db or db_path()) as (store, _):
             res = store.check()
     except (OSError, StoreError, sqlite3.DatabaseError) as exc:
         # DatabaseError covers OperationalError and catches 'file is not a
@@ -2244,6 +2273,10 @@ def main(argv: Sequence[str] | None = None, llm: ChatBackend | None = None) -> i
             # probing anything — serve must start just as fast as before.
             print(_t("setup.serve_hint"), file=sys.stderr)
         try:
+            if is_encrypted(Path(_db_arg(args) or db_path())):
+                print(_t("err.prefix", code="ENCRYPTION_CLI_ONLY", msg="use a CLI command"),
+                      file=sys.stderr)
+                return 1
             voice = args.voicevox_speaker if args.piper_model is None else args.piper_model
             serve(int(args.port), _db_arg(args), audio_voice=voice)
         except OSError as exc:
@@ -2264,16 +2297,24 @@ def main(argv: Sequence[str] | None = None, llm: ChatBackend | None = None) -> i
         # err.prefix message, matching every other subcommand's guarantee.
         try:
             return _cmd_health(backend, _db_arg(args))
+        except KeyboardInterrupt:
+            print("", file=sys.stderr)
+            return 130
         except Exception as exc:  # noqa: BLE001 - see comment above
             print(_t("err.prefix", code="SYSTEM_INTERNAL_ERROR", msg=str(exc)), file=sys.stderr)
             return 1
-    if str(args.command) == "check":
-        # Same Store()-free position as health: a corrupt file raises inside
-        # Store() itself, so the diagnostic must open its own connection.
-        return _cmd_check(_db_arg(args))
     try:
-        with Store(_db_arg(args) or db_path()) as store:
-            command = str(args.command)
+        db = _db_arg(args) or db_path()
+        command = str(args.command)
+        if command == "check":
+            return _cmd_check(_db_arg(args))
+        if command == "encrypt":
+            source = None if args.empty else Path(db)
+            create_encrypted(source, args.dest.expanduser())
+            return 0
+        if command == "watch" and not args.once and is_encrypted(Path(db)):
+            raise StoreError("ENCRYPTION_CLI_ONLY", "use watch --once with an encrypted index")
+        with _cli_store(db) as (store, encryption):
             if command == "notebook":
                 return _cmd_notebook(store, args)
             if command == "setup":
@@ -2312,7 +2353,7 @@ def main(argv: Sequence[str] | None = None, llm: ChatBackend | None = None) -> i
             if command == "stats":
                 return _cmd_stats(store, args)
             if command == "backup":
-                return _cmd_backup(store, args)
+                return _cmd_backup(store, args, encryption)
             if command == "trash":
                 return _cmd_trash(store, args)
             if command == "vacuum":

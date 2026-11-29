@@ -32,6 +32,9 @@ Repository = "https://github.com/shizukutanaka/Shoin"
 Issues = "https://github.com/shizukutanaka/Shoin/issues"
 Funding = "https://github.com/sponsors/shizukutanaka"
 
+[project.optional-dependencies]
+encrypt = ["cryptography>=42"]
+
 [tool.setuptools.packages.find]
 include = ["shoin*"]
 

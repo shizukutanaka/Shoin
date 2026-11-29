@@ -779,10 +779,27 @@ class StoreError(Exception):
         self.code = code
 
 
+def snapshot_image(path: Path, check_size: Callable[[int], None]) -> bytes:
+    uri = path.resolve().as_uri() + "?mode=ro"
+    with contextlib.closing(sqlite3.connect(uri, uri=True)) as source:
+        source.execute("BEGIN")
+        pages = int(source.execute("PRAGMA page_count").fetchone()[0])
+        page_size = int(source.execute("PRAGMA page_size").fetchone()[0])
+        check_size(pages * page_size)
+        with contextlib.closing(sqlite3.connect(":memory:")) as snapshot:
+            source.backup(snapshot)
+            image = snapshot.serialize()
+    # SQLite deserialize needs rollback-mode format bytes, even when the
+    # snapshot already contains all committed WAL pages.
+    return image[:18] + b"\x01\x01" + image[20:]
+
+
 class Store:
     """Thin typed wrapper around the Shoin SQLite database."""
 
-    def __init__(self, path: Path | str = ":memory:") -> None:
+    def __init__(self, path: Path | str = ":memory:", *, image: bytes | None = None) -> None:
+        if image is not None and path != ":memory:":
+            raise ValueError("SQLite images can only be opened in memory")
         self._db_file: Path | None = None
         if path != ":memory:":
             db_file = Path(path)
@@ -794,6 +811,10 @@ class Store:
             fd = os.open(db_file, os.O_CREAT | os.O_WRONLY, 0o600)
             os.close(fd)
         self.conn = sqlite3.connect(str(path))
+        if path == ":memory:":
+            self.conn.execute("PRAGMA temp_store = MEMORY")
+        if image is not None:
+            self.conn.deserialize(image)
         self.conn.row_factory = sqlite3.Row
         # busy_timeout MUST be set before any statement that can block on a lock —
         # including journal_mode itself. Switching a brand-new file to WAL mode
