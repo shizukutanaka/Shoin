@@ -16,6 +16,7 @@ import operator
 import os
 import sqlite3
 import time
+import unicodedata
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -421,7 +422,41 @@ MIGRATIONS: list[tuple[int, str]] = [
         ALTER TABLE sources ADD COLUMN content_rev INTEGER NOT NULL DEFAULT 0;
         """,
     ),
+    (
+        16,
+        """
+        DROP TRIGGER IF EXISTS chunks_ai;
+        DROP TRIGGER IF EXISTS chunks_ad;
+        DROP TRIGGER IF EXISTS chunks_au;
+        DROP TABLE IF EXISTS chunks_fts;
+        CREATE VIEW IF NOT EXISTS chunks_search AS
+          SELECT id, source_id, shoin_nfkc(context) AS context, shoin_nfkc(text) AS text
+          FROM chunks;
+        CREATE VIRTUAL TABLE chunks_fts USING fts5(
+          context, text, content='chunks_search', content_rowid='id', tokenize='trigram'
+        );
+        INSERT INTO chunks_fts(chunks_fts) VALUES('rebuild');
+        CREATE TRIGGER chunks_ai AFTER INSERT ON chunks BEGIN
+          INSERT INTO chunks_fts(rowid, context, text)
+          VALUES (new.id, shoin_nfkc(new.context), shoin_nfkc(new.text));
+        END;
+        CREATE TRIGGER chunks_ad AFTER DELETE ON chunks BEGIN
+          INSERT INTO chunks_fts(chunks_fts, rowid, context, text)
+          VALUES('delete', old.id, shoin_nfkc(old.context), shoin_nfkc(old.text));
+        END;
+        CREATE TRIGGER chunks_au AFTER UPDATE OF text, context ON chunks BEGIN
+          INSERT INTO chunks_fts(chunks_fts, rowid, context, text)
+          VALUES('delete', old.id, shoin_nfkc(old.context), shoin_nfkc(old.text));
+          INSERT INTO chunks_fts(rowid, context, text)
+          VALUES (new.id, shoin_nfkc(new.context), shoin_nfkc(new.text));
+        END;
+        """,
+    ),
 ]
+
+
+def normalize_search(text: str) -> str:
+    return unicodedata.normalize("NFKC", text)
 
 
 def _now() -> str:
@@ -815,6 +850,7 @@ class Store:
             self.conn.execute("PRAGMA temp_store = MEMORY")
         if image is not None:
             self.conn.deserialize(image)
+        self.conn.create_function("shoin_nfkc", 1, normalize_search, deterministic=True)
         self.conn.row_factory = sqlite3.Row
         # busy_timeout MUST be set before any statement that can block on a lock —
         # including journal_mode itself. Switching a brand-new file to WAL mode
