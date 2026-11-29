@@ -314,7 +314,7 @@ class CitationReport(TypedDict):
     # Absent on old persisted reports — consumers must guard.
     uncited: NotRequired[list[str]]
     #   uncited_supported -> subset of `uncited` whose claim DOES lexically
-    #                        match some source (bigram >= CONFIRM_MIN) — a
+    #                        appears in some source — a
     #                        missing-[S#] citation omission, NOT an unsupported
     #                        assertion; the ungrounded remainder is the
     #                        dangerous kind (present only when non-empty)
@@ -365,6 +365,20 @@ def _bigrams(text: str) -> set[str]:
 def _overlap(claim: set[str], source: set[str]) -> float:
     """Fraction of the claim's bigrams that appear in the source."""
     return len(claim & source) / len(claim) if claim else 0.0
+
+
+def _evidence_text(text: str) -> str:
+    text = re.sub(r"^\s*A\d+:\s*", "", text, flags=re.IGNORECASE)
+    return re.sub(r"\s+", " ", _match_fold(text)).strip(" .。!?！？、,;；")
+
+
+def _contains_wording(claim: str, source: str) -> bool:
+    if not claim:
+        return False
+    ascii_word = "abcdefghijklmnopqrstuvwxyz0123456789"
+    left = r"(?<![a-z0-9])" if claim[0] in ascii_word else ""
+    right = r"(?![a-z0-9])" if claim[-1] in ascii_word else ""
+    return re.search(left + re.escape(claim) + right, source) is not None
 
 
 def _segment_claims(norm: str, valid: list[int]) -> dict[int, list[str]]:
@@ -424,6 +438,7 @@ def verify_grounding(
     source_texts: dict[int, str],
     *,
     suggested: dict[int, int] | None = None,
+    require_wording: bool = False,
 ) -> tuple[list[int], list[int]]:
     """Check each cited sentence against the source(s) it cites, lexically.
 
@@ -436,6 +451,9 @@ def verify_grounding(
     each misattributed flag — wrong S-number → the S-number the claim actually
     matches (v0.2.220).  Optional so existing two-tuple callers are unaffected.
 
+    Reports use *require_wording*: overlap alone can hide a swapped entity or
+    qualifier, so positive evidence requires contiguous matching wording.
+
     Sentences whose overlap with the cited source is merely low (no other source
     matches either) are left unflagged: that is the inconclusive case a lexical
     signal cannot tell apart from a correct synonym paraphrase.
@@ -445,12 +463,18 @@ def verify_grounding(
     case, not an error — emitting 0.0 would itself be a false negative assertion.
     """
     src_bg = {n: _bigrams(t) for n, t in source_texts.items()}
+    src_wording = {n: _evidence_text(t) for n, t in source_texts.items()}
+    src_sentences = {
+        n: {_evidence_text(s) for s in _SENTENCE_SPLIT_RE.split(t)}
+        for n, t in source_texts.items()
+    }
     confirmed: set[int] = set()
     misattributed: set[int] = set()
-    # Carry the most recent non-empty claim bigrams so that citation-only fragments
+    # Carry the most recent non-empty claim so that citation-only fragments
     # (produced by the (?<=\.)(?=\s) split, e.g. "Sentence. [S1]" → " [S1]") can
     # still be verified against the sentence they annotate.
-    prev_claim: set[str] = set()
+    prev_claim = ""
+    unconfirmed: set[int] = set()
     for raw in _SENTENCE_SPLIT_RE.split(text):
         sentence = raw.strip()
         if not sentence:
@@ -463,11 +487,10 @@ def verify_grounding(
         # prevent prev_claim propagation for citation-only full-width fragments.
         bare = _BRACKET_RE.sub(" ", unicodedata.normalize("NFKC", sentence)).strip()
         if not nums:
-            cand = _bigrams(bare)
-            if cand:
-                prev_claim = cand
+            if _bigrams(bare):
+                prev_claim = bare
             continue
-        claim = _bigrams(bare)
+        claim = bare if _bigrams(bare) else ""
         # Markers leading the fragment trail the previous claim ("A. [S1] B."
         # splits as "A." + "[S1] B.") — the shared backward convention in
         # _leading_markers assigns them prev_claim, not this fragment's text.
@@ -480,7 +503,7 @@ def verify_grounding(
         lead_claim = prev_claim
         if not claim:
             # Citation-only fragment after sentence boundary split (e.g. " [S1]").
-            # Re-use the preceding sentence's bigrams so the citation is still
+            # Re-use the preceding sentence so the citation is still
             # verified rather than silently dropped.
             claim = prev_claim
         else:
@@ -498,13 +521,29 @@ def verify_grounding(
             # fragment claims its own segment — "[S1] B [S1]" checks both.
             claims_n = [lead_claim] if n in lead else []
             if n in segments:
-                claims_n.extend(_bigrams(s) for s in segments[n])
+                claims_n.extend(segments[n])
             if not claims_n:
                 claims_n = [claim]
             for claim_n in claims_n:
-                overlap_n = _overlap(claim_n, src_bg[n])
+                wording = _evidence_text(claim_n)
+                exact_here = _contains_wording(wording, src_wording[n])
+                exact_elsewhere = None
+                if wording and not exact_here:
+                    exact_elsewhere = next(
+                        (k for k in src_sentences if k != n and wording in src_sentences[k]), None
+                    )
+                if exact_elsewhere is not None:
+                    misattributed.add(n)
+                    if suggested is not None:
+                        suggested[n] = exact_elsewhere
+                    continue
+                if require_wording and not exact_here:
+                    unconfirmed.add(n)
+                claim_bg = _bigrams(claim_n)
+                overlap_n = _overlap(claim_bg, src_bg[n])
                 if overlap_n >= CONFIRM_MIN:
-                    confirmed.add(n)
+                    if exact_here or not require_wording:
+                        confirmed.add(n)
                     continue
                 # A different source — including co-cited ones — may match far better,
                 # indicating this specific S-number is wrong even if others in the same
@@ -513,7 +552,7 @@ def verify_grounding(
                 # MISMATCH_GAP comparison would be measured on different units.
                 best_k, best_other = max(
                     (
-                        (k, _overlap(claim_n, src_bg[k]))
+                        (k, _overlap(claim_bg, src_bg[k]))
                         for k in src_bg
                         if k != n
                     ),
@@ -525,7 +564,7 @@ def verify_grounding(
                     if suggested is not None:
                         suggested[n] = best_k
             # otherwise inconclusive (possibly a valid paraphrase) — stay silent
-    return sorted(confirmed), sorted(misattributed)
+    return sorted(confirmed - unconfirmed), sorted(misattributed)
 
 
 # --- numeric consistency (v0.2.184) ------------------------------------------
@@ -1148,6 +1187,10 @@ def _units_compat(a: str, b: str) -> bool:
         a == b
         or a in _UNIT_ALIASES.get(b, frozenset())
         or b in _UNIT_ALIASES.get(a, frozenset())
+        or (
+            not (a in _UNIT_SCALE and b in _UNIT_SCALE)
+            and (a.startswith(b) or b.startswith(a))
+        )
     )
 
 
@@ -1187,10 +1230,6 @@ def unit_mismatches(text: str, source_texts: dict[int, str]) -> list[int]:
                 prev_claim = bare
             continue
         claim_text = bare or prev_claim
-        or (
-            not (a in _UNIT_SCALE and b in _UNIT_SCALE)
-            and (a.startswith(b) or b.startswith(a))
-        )
         lead = _leading_markers(sentence, nums) if claim_text and prev_claim else set()
         lead_claim = prev_claim
         if bare:
@@ -1471,6 +1510,15 @@ def _neg_parity(norm: str) -> int:
     return (len(_NEG_JP_RUN.findall(norm)) + len(_NEG_EN_RE.findall(norm))) & 1
 
 
+def _with_without_flip(a: str, b: str) -> bool:
+    a, b = a.rstrip(" .!?。！？"), b.rstrip(" .!?。！？")
+    if a == b:
+        return False
+    return re.sub(r"\bwithout\b", "with", a, count=1) == b or (
+        re.sub(r"\bwithout\b", "with", b, count=1) == a
+    )
+
+
 def negation_mismatches(text: str, source_texts: dict[int, str]) -> list[int]:
     """S-numbers whose cited claim inverts the polarity of a mirrored sentence.
 
@@ -1510,15 +1558,6 @@ def negation_mismatches(text: str, source_texts: dict[int, str]) -> list[int]:
         if not sentence:
             continue
         nums = [n for n in extract_citations(sentence) if n in source_texts]
-def _with_without_flip(a: str, b: str) -> bool:
-    a, b = a.rstrip(" .!?。！？"), b.rstrip(" .!?。！？")
-    if a == b:
-        return False
-    return re.sub(r"\bwithout\b", "with", a, count=1) == b or (
-        re.sub(r"\bwithout\b", "with", b, count=1) == a
-    )
-
-
         bare = _BRACKET_RE.sub(" ", unicodedata.normalize("NFKC", sentence)).strip()
         if not nums:
             if bare:
@@ -1607,6 +1646,8 @@ def _single_diff_flip(a: str, b: str) -> bool:
     cross-turn comparisons."""
     if a == b:
         return False
+    if _with_without_flip(a, b):
+        return True
     ops = [
         op
         for op in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes()
@@ -1646,8 +1687,6 @@ def self_contradictions(text: str, *, history: str = "") -> list[str]:
 
     Pairwise comparison uses a strict precision rule — the sentences must
     differ in EXACTLY ONE contiguous span (difflib opcodes: one non-equal
-    if _with_without_flip(a, b):
-        return True
     block), so a different-subject contrast like
     "Aは効果がある。Bは効果がない。" (two differing spans: subject AND
     predicate) stays silent. Within that single difference a flag fires
@@ -1991,8 +2030,9 @@ def make_report(
             )
         sugg: dict[int, int] = {}
         src_bodies_map = {i + 1: body for i, body in enumerate(source_bodies)}
-        confirmed, misattributed = verify_grounding(text, src_bodies_map, suggested=sugg)
-        report["confirmed"] = confirmed
+        confirmed, misattributed = verify_grounding(
+            text, src_bodies_map, suggested=sugg, require_wording=True
+        )
         report["misattributed"] = misattributed
         num_mis = numeric_mismatches(text, src_bodies_map)
         if num_mis:
@@ -2016,6 +2056,8 @@ def make_report(
         neg_mis = negation_mismatches(text, {i + 1: body for i, body in enumerate(source_bodies)})
         if neg_mis:
             report["negation_mismatch"] = neg_mis
+        warned = set(report["misattributed"]).union(num_mis, unit_mis, neg_mis)
+        report["confirmed"] = [i for i in confirmed if i not in warned]
         # Each body is already bounded by the context token budget (~300–400 tokens
         # ≈ 1 200 chars max), so storing the full body is compact and safe.
         report["source_excerpts"] = {f"S{i + 1}": body for i, body in enumerate(source_bodies)}
@@ -2050,28 +2092,19 @@ def make_report(
         uncited = uncited_sentences(text)
         if uncited:
             report["uncited"] = uncited
-            # Split citation-omission from hallucination (v0.2.212): an uncited
-            # claim that DOES lexically match a source is a missing-[S#] fix,
-            # not an unsupported assertion — only the ungrounded ones are the
-            # dangerous kind the badge should alarm about. Same CONFIRM_MIN
-            # bigram evidence verify_grounding() uses to confirm citations.
-            body_bigrams = [_bigrams(b) for b in source_bodies or []]
+            bodies = [_evidence_text(b) for b in source_bodies or []]
             supported: list[str] = []
             supported_src: dict[str, str] = {}
             for s in uncited:
-                cb = _bigrams(s)
-                if not cb:
-                    continue
-                best_i, best_o = -1, 0.0
-                for i, sb in enumerate(body_bigrams):
-                    o = _overlap(cb, sb)
-                    if o > best_o:
-                        best_o, best_i = o, i
-                if best_o >= CONFIRM_MIN:
+                wording = _evidence_text(s)
+                match = next(
+                    (i for i, body in enumerate(bodies) if _contains_wording(wording, body)), None
+                )
+                if match is not None:
                     supported.append(s)
                     # Name the best-matching source so the fix is "add [S#]",
                     # not "re-read every source" (v0.2.216).
-                    supported_src[s] = f"S{best_i + 1}"
+                    supported_src[s] = f"S{match + 1}"
             if supported:
                 report["uncited_supported"] = supported
                 report["uncited_supported_source"] = supported_src

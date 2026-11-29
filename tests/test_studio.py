@@ -1392,9 +1392,8 @@ class CliTest(unittest.TestCase):
 
     def test_ask_shows_confirmed_marker(self) -> None:
         """CLI _print_report surfaces grounding confirmation (three-stage verification)."""
-        # Reply that lexically overlaps the source text → confirmed
         content = "会議メモ。決定事項あり。" * 20
-        llm = FakeLLM(reply="会議メモの決定事項[S1]。")
+        llm = FakeLLM(reply="決定事項あり[S1]。")
         with tempfile.TemporaryDirectory() as td:
             db = str(Path(td) / "shoin.db")
             doc = Path(td) / "memo.txt"

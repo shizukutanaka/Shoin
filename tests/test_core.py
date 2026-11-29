@@ -8407,6 +8407,19 @@ class TestQuoteMismatches(unittest.TestCase):
         text = "売上は100億円だった[S1]、そして「従業員数は40人だった」と引用している[S2]。"
         self.assertEqual(quote_mismatches(text, sources), [2])
 
+    def test_typographic_quotes_checked_like_ascii_quotes(self) -> None:
+        from shoin.citation import quote_mismatches
+
+        source = {1: 'The director said "the revised schedule is provisional".'}
+        for ending, expected in (("final", [1]), ("provisional", [])):
+            with self.subTest(ending=ending):
+                self.assertEqual(
+                    quote_mismatches(
+                        f"The director said “the revised schedule is {ending}” [S1].", source
+                    ),
+                    expected,
+                )
+
     def test_doctored_quote_cited_source(self) -> None:
         """v0.2.199: a ≥12-char span sharing ≥60% bigrams with the CITED source
         while matching none verbatim is a paraphrase wearing quotes — flag."""
@@ -8421,19 +8434,6 @@ class TestQuoteMismatches(unittest.TestCase):
         """Near-verbatim of a DIFFERENT source cited to n is the same error
         shape as the verbatim-in-m case — flag n."""
         from shoin.citation import quote_mismatches
-
-    def test_typographic_quotes_checked_like_ascii_quotes(self) -> None:
-        from shoin.citation import quote_mismatches
-
-        source = {1: 'The director said "the revised schedule is provisional".'}
-        for ending, expected in (("final", [1]), ("provisional", [])):
-            with self.subTest(ending=ending):
-                self.assertEqual(
-                    quote_mismatches(
-                        f"The director said “the revised schedule is {ending}” [S1].", source
-                    ),
-                    expected,
-                )
 
         sources = {
             1: "全く関係のない記述だけが書かれている。",
@@ -9286,6 +9286,57 @@ class TestUncitedSentences(unittest.TestCase):
         )
         # Both stay in `uncited` — the split annotates, it does not remove.
         self.assertEqual(len(report["uncited"]), 2)
+
+    def test_report_does_not_confirm_overlapping_but_changed_claims(self) -> None:
+        from shoin.citation import make_report
+
+        for claim, body in (
+            ("Paris is the capital of Germany", "Berlin is the capital of Germany."),
+            ("大阪市は日本の首都である", "東京都は日本の首都である。"),
+            ("All patients reported headaches", "Some patients reported headaches."),
+            ("全ての患者が治療後に頭痛を報告した", "一部の患者が治療後に頭痛を報告した。"),
+            ("The facility opened on 2024-12-10", "The facility opened on 2024-10-12."),
+            ("The trial included 7 sites", "The trial included 8 sites."),
+            ("The temperature was -12°C", "The temperature was 12°C."),
+        ):
+            with self.subTest(claim=claim):
+                cited = make_report(f"{claim} [S1].", ["Doc"], source_bodies=[body])
+                self.assertEqual(cited["confirmed"], [])
+                uncited = make_report(f"{claim}。", ["Doc"], source_bodies=[body])
+                self.assertEqual(uncited["uncited"], [f"{claim}。"])
+                self.assertNotIn("uncited_supported", uncited)
+
+    def test_report_exact_sentence_in_rival_overrides_partial_match(self) -> None:
+        from shoin.citation import make_report
+
+        report = make_report(
+            "Berlin is the capital of Germany [S1].",
+            ["France", "Germany"],
+            source_bodies=["Paris is the capital of France.", "Berlin is the capital of Germany."],
+        )
+        self.assertEqual(report["confirmed"], [])
+        self.assertEqual(report["misattributed"], [1])
+        self.assertEqual(report["misattributed_suggested"], {"S1": "S2"})
+
+    def test_warning_displaces_confirmation_from_another_claim(self) -> None:
+        from shoin.citation import make_report
+
+        for wrong, key in (
+            ("The device does not support wireless charging", "negation_mismatch"),
+            ("The device weighs 125 kg", "unit_mismatch"),
+            ("The device weighs 97 g", "numeric_mismatch"),
+        ):
+            with self.subTest(wrong=wrong):
+                report = make_report(
+                    f"The device is red [S1]. {wrong} [S1].",
+                    ["Device"],
+                    source_bodies=[
+                        "The device is red. The device supports wireless charging. "
+                        "The device weighs 125 g."
+                    ],
+                )
+                self.assertEqual(report[key], [1])
+                self.assertEqual(report["confirmed"], [])
 
     def test_make_report_no_supported_field_without_grounded_uncited(self) -> None:
         """With no lexically-matching uncited sentence the field is absent."""
@@ -17417,9 +17468,9 @@ _EXCEPT_CATALOG = {
 _DYNAMIC_COMPILE_CATALOG = {
     # +1 by the v0.2.750 accel import in chunk.py.
     "chunk.py:213",
-    "citation.py:580", "citation.py:584", "citation.py:596",
-    "citation.py:597", "citation.py:634", "citation.py:647",
-    "citation.py:1042", "citation.py:1449", "citation.py:1690",
+    "citation.py:619", "citation.py:623", "citation.py:635",
+    "citation.py:636", "citation.py:673", "citation.py:686",
+    "citation.py:1081", "citation.py:1488", "citation.py:1729",
     # +2 by the v0.2.750 import block (accel / sqlite3).
     "search.py:78",
     # shifted +153 by the v0.2.662 synonym-table block (952 -> 1105);
@@ -23255,7 +23306,7 @@ class TestResidualGuards(unittest.TestCase):
         baseline: dict[str, list[int]] = {
             # +1 by the v0.2.750 accel import in chunk.py (212 -> 213).
             "chunk.py": [213],
-            "citation.py": [580, 584, 596, 597, 647, 1042, 1449, 1690],
+            "citation.py": [619, 623, 635, 636, 686, 1081, 1488, 1729],
             # +1: _CJK_RUN_RE interpolates _CJK_WORD_NEG_CLASS, a module
             # constant character class — same static-constant category as
             # the other sites (v0.2.650 suggestion oracle). Both search.py
