@@ -3895,6 +3895,62 @@ class TestIngest(unittest.TestCase):
                 extract_file(p)  # blank page -> no text
             self.assertEqual(cm.exception.code, "INGEST_EMPTY")
 
+    def test_pdf_soft_hyphen_restores_search_without_removing_hard_hyphens(self) -> None:
+        from pypdf import PdfWriter
+        from pypdf.generic import DecodedStreamObject, DictionaryObject, IndirectObject, NameObject
+
+        from shoin.pipeline import index_source
+        from shoin.search import retrieve
+
+        writer = PdfWriter()
+        name = NameObject
+
+        def stream(data: bytes) -> IndirectObject:
+            obj = DecodedStreamObject()
+            obj.set_data(data)
+            return writer._add_object(obj)
+
+        cmap = stream(
+            b"/CIDInit /ProcSet findresource begin 12 dict begin\nbegincmap\n"
+            b"1 begincodespacerange\n<00> <FF>\nendcodespacerange\n"
+            b"1 beginbfchar\n<AD> <00AD>\nendbfchar\nendcmap\nend\nend"
+        )
+        font = DictionaryObject({
+            name("/Type"): name("/Font"),
+            name("/Subtype"): name("/Type1"),
+            name("/BaseFont"): name("/Helvetica"),
+            name("/Encoding"): name("/WinAnsiEncoding"),
+            name("/ToUnicode"): cmap,
+        })
+        for lines in (
+            (rb"thermo\255", b"dynamics and electro-", b"magnetic effects.",
+             rb"micro\255scope and page\255"),
+            (b"boundary.",),
+        ):
+            page = writer.add_blank_page(width=420, height=595)
+            page[name("/Resources")] = DictionaryObject({
+                name("/Font"): DictionaryObject({name("/F1"): font}),
+            })
+            contents = b" Tj T* ".join(b"(" + line + b")" for line in lines)
+            page[name("/Contents")] = stream(
+                b"BT /F1 12 Tf 20 TL 50 550 Td " + contents + b" Tj ET"
+            )
+        with tempfile.TemporaryDirectory() as tmp, make_store() as store:
+            path = Path(tmp) / "report.pdf"
+            with path.open("wb") as f:
+                writer.write(f)
+            extracted = extract_file(path)
+            self.assertEqual(
+                extracted.text,
+                "thermodynamics and electro-\nmagnetic effects.\nmicroscope and page\n\nboundary.",
+            )
+            nb = store.create_notebook("Report")
+            indexed = index_source(store, nb.id, str(path))
+            hits = retrieve(store, nb.id, "thermodynamics", k=1)
+            self.assertEqual(indexed.n_embedded, 0)
+            self.assertEqual([hit.source_id for hit in hits], [indexed.source.id])
+            self.assertIn("thermodynamics", hits[0].text)
+
     # --- SSRF guard ---
 
     def test_ssrf_scheme_blocked(self) -> None:

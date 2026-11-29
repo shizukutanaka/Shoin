@@ -414,8 +414,13 @@ def html_to_text(html: str) -> tuple[str, str]:
     return "".join(parser.title_parts).strip(), text
 
 
+_PDF_SOFT_HYPHEN = re.compile(r"(?<=\w)\u00ad[ \t]*\r?\n[ \t]*(?=\w)|\u00ad")
+
+
 def pdf_to_text(data: bytes) -> tuple[str, int]:
     """Extract text per page, tolerating per-page failures.
+
+    Discretionary hyphens are removed within each page; hard hyphens remain.
 
     Returns (text, n_failed_pages): pages whose extract_text() raised are
     dropped — a malformed content stream on one page must not discard the
@@ -476,7 +481,8 @@ def pdf_to_text(data: bytes) -> tuple[str, int]:
                 "extracted PDF text exceeds"
                 f" {MAX_EXTRACT_CHARS // (1024 * 1024)}MB limit",
             )
-    return "\n\n".join(p.strip() for p in pages if p.strip()), n_failed
+        pages[-1] = _PDF_SOFT_HYPHEN.sub("", pages[-1]).strip()
+    return "\n\n".join(page for page in pages if page), n_failed
 
 
 # --- SSRF guard -----------------------------------------------------------
