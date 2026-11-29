@@ -98,6 +98,33 @@ as well as symlinks. Deleted or renamed files stay indexed at their old paths,
 which `source missing` can list. A rename is considered a new path, but the
 usual deduplication rule skips it if its content is already in the notebook.
 
+### Encrypt the index (CLI)
+
+Install the optional extra with `pip install 'shoin[encrypt]'`.
+
+```sh
+shoin --db ./plain.db encrypt ./index.shoin    # consistent snapshot of an existing DB
+shoin encrypt ./new.shoin --empty              # start with an empty encrypted DB
+shoin --db ./index.shoin notebook list         # enter the passphrase in the terminal
+shoin --db ./index.shoin backup ./copy.shoin   # encrypted backup, same passphrase
+```
+
+Shoin authenticates and encrypts the entire database with AES-256-GCM. It
+derives the key from the passphrase and a stored random salt using scrypt.
+Decrypted SQLite pages and temporary storage stay in memory; Shoin creates
+no plaintext DB, WAL, or SHM for the encrypted index. This mode is for
+single-run CLI commands (128 MiB limit; `watch --once` works, but the Web UI
+and continuous watch do not). Changes are encrypted and saved when a
+command returns normally. An interruption before then loses that command's
+changes. After a forced exit, remove a leftover `.lock` directory only after
+checking that no Shoin process is using the index.
+
+Migration leaves the original plaintext database, its sidecars, and existing
+backups in place. Original documents, CLI output (including redirected
+exports), generated WAV files, OS swap, and crash dumps are not protected.
+Neither are data in use against an attacker who can read process memory,
+or weak passphrases against offline guessing.
+
 ### Import YouTube captions
 
 Add a WebVTT (`.vtt`) export from YouTube Studio or another caption editor using the

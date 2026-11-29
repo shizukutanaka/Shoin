@@ -482,6 +482,11 @@ def pdf_to_text(data: bytes) -> tuple[str, int]:
 
 # --- SSRF guard -----------------------------------------------------------
 
+# RFC 6598 shared address space (100.64.0.0/10, carrier-grade NAT).
+# ipaddress.is_private does not include this range, so it must be named
+# explicitly or CGNAT addresses pass the public-address check below.
+_SHARED_ADDRESS_SPACE = ipaddress.ip_network("100.64.0.0/10")
+
 
 def _validate_resolved(host: str) -> str:
     """Resolve a host, reject any non-public address, return one validated IP.
@@ -513,6 +518,7 @@ def _validate_resolved(host: str) -> str:
             or ip.is_reserved
             or ip.is_multicast
             or ip.is_unspecified
+            or ip in _SHARED_ADDRESS_SPACE
         ):
             raise IngestError("INGEST_URL_BLOCKED", f"host resolves to non-public address: {ip}")
         if not chosen:

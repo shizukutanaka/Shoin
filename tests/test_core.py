@@ -3916,6 +3916,22 @@ class TestIngest(unittest.TestCase):
                 validate_public_url(url)
             self.assertEqual(cm.exception.code, "INGEST_URL_BLOCKED")
 
+    def test_ssrf_shared_address_space_blocked(self) -> None:
+        # RFC 6598 shared space (100.64.0.0/10) is not covered by
+        # ipaddress.is_private; both edges of the range must be blocked.
+        for url in ("http://100.64.0.1/", "http://100.127.255.254/"):
+            with self.assertRaises(IngestError) as cm:
+                validate_public_url(url)
+            self.assertEqual(cm.exception.code, "INGEST_URL_BLOCKED")
+
+    def test_ssrf_shared_address_space_edges_are_public(self) -> None:
+        # Just outside 100.64.0.0/10 the addresses are public, so the
+        # validator must return them as the pinned address.
+        import shoin.ingest as ing
+
+        for host in ("100.63.255.255", "100.128.0.1"):
+            self.assertEqual(ing._validate_resolved(host), host)
+
     def test_ssrf_malformed_port_blocked(self) -> None:
         """A malformed port must raise INGEST_URL_BLOCKED, not escape as 500.
 
@@ -17398,6 +17414,17 @@ _ERROR_CODE_CATALOG = {
     "SOURCE_ALREADY_EXISTS",
     "SOURCE_NOT_FOUND",
     "STUDIO_KIND_INVALID",
+    "ENCRYPTION_CLI_ONLY",
+    "ENCRYPTION_DB_LOCKED",
+    "ENCRYPTION_DB_TOO_LARGE",
+    "ENCRYPTION_DEPENDENCY_MISSING",
+    "ENCRYPTION_DESTINATION_EXISTS",
+    "ENCRYPTION_INVALID",
+    "ENCRYPTION_PASSPHRASE_MISMATCH",
+    "ENCRYPTION_SOURCE_MISSING",
+    "ENCRYPTION_SQLITE_UNSUPPORTED",
+    "ENCRYPTION_TERMINAL_REQUIRED",
+    "ENCRYPTION_UNLOCK_FAILED",
     "SYSTEM_DB_LOCKED",
     "SYSTEM_IO_ERROR",
     "SYSTEM_SERVICE_UNAVAILABLE",
@@ -19814,6 +19841,8 @@ class TestResidualGuards(unittest.TestCase):
             bad_imports = imported & banned_mods
             if path.name == "audio.py":
                 bad_imports.discard("subprocess")
+            if path.name == "encryption.py":
+                bad_imports.discard("warnings")  # reject getpass's echoed-input fallback
             if bad_imports:
                 problems.append(
                     f"{path.name}: banned imports {sorted(bad_imports)}"
@@ -20052,7 +20081,7 @@ class TestResidualGuards(unittest.TestCase):
 
         declared = _ERROR_CODE_CATALOG
         taxonomy = re.compile(
-            r"^(?:CHUNK|EMBEDDING|INGEST|METHOD|NOTEBOOK|NOTE|ROUTE|"
+            r"^(?:CHUNK|EMBEDDING|ENCRYPTION|INGEST|METHOD|NOTEBOOK|NOTE|ROUTE|"
             r"SECURITY|SOURCE|STUDIO|SYSTEM|TRASH|VALIDATION)_[A-Z_]+$"
             # +TRASH family: undo-log archive rows are a first-class
             # resource (v0.2.654) — its TRASH_NOT_FOUND belongs to the
@@ -20869,6 +20898,7 @@ class TestResidualGuards(unittest.TestCase):
             # optional-module load guard (stub-typed name, None fallback).
             "accel.py": 1,
             "cli.py": 3,      # noqa: BLE001 x2 (health + main catch-all) + pragma __main__
+            "encryption.py": 2,  # optional cryptography imports may not be installed
             "ingest.py": 2,   # type: ignore[misc] HTMLParser attr + pragma ImportError
             "pipeline.py": 1,  # noqa: E731 embed lambda
             "server.py": 5,   # noqa: N802 x4 (do_* verbs) + pragma serve loop
@@ -20992,6 +21022,7 @@ class TestResidualGuards(unittest.TestCase):
         shoin_dir = Path(__file__).resolve().parent.parent / "shoin"
         baseline = {
             "audio.py": 4,   # private WAV staging, VOICEVOX write, chmod, and publication
+            "encryption.py": 7,  # ciphertext staging/publication and lock lifecycle
             "cli.py": 4,     # _atomic_write_text: tmp.write_text + os.replace
             #     + finally tmp.unlink — the eval --gen/--save writers funnel
             #     through one atomic helper (v0.2.732)
@@ -21157,6 +21188,10 @@ class TestResidualGuards(unittest.TestCase):
             "accel.py": ["Exception", "ImportError"],
             "youtube.py": ["ValueError", "ValueError", "ImportError", "DownloadError",
                            "IngestError", "IngestError"],
+            "encryption.py": [
+                "FileNotFoundError", "ImportError", "(EOFError,getpass.GetPassWarning)",
+                "FileExistsError", "FileExistsError", "invalid_tag",
+            ],
             "audio.py": [
                 "FileNotFoundError", "subprocess.TimeoutExpired", "subprocess.CalledProcessError",
                 "(EOFError,FileNotFoundError,wave.Error)", "FileExistsError",
@@ -21175,6 +21210,7 @@ class TestResidualGuards(unittest.TestCase):
                 # NOTEBOOK_IMPORT_INVALID — same coded contract (v0.2.655).
                 "(RecursionError,UnicodeDecodeError,json.JSONDecodeError)",
                 "Exception", "KeyboardInterrupt",
+                "KeyboardInterrupt",  # health may prompt for an encrypted DB
                 # v0.2.627: process-boundary catch-all in main() — a custom
                 # ChatBackend raising a non-LLMError escaped every handler as
                 # a raw traceback; same coded SYSTEM_INTERNAL_ERROR mapping
@@ -21203,7 +21239,7 @@ class TestResidualGuards(unittest.TestCase):
                 # — health must keep answering when the data dir itself is
                 # the broken thing being diagnosed (raw OSError for
                 # unopenable paths alongside OperationalError/StoreError).
-                "(OSError,StoreError,sqlite3.OperationalError)",
+                "(OSError,sqlite3.OperationalError)", "StoreError",
                 # v0.2.670: _cmd_check reports an unopenable DB as its own
                 # finding — DatabaseError (covers OperationalError) catches
                 # 'file is not a database' raised at Store()'s first PRAGMA.
@@ -21409,6 +21445,7 @@ class TestResidualGuards(unittest.TestCase):
             "log.py": 1,
             # cli.py +1: _cmd_health's best-effort staleness read (v0.2.661).
             "cli.py": 1,
+            "encryption.py": 1,  # vanished file is not an encrypted index
             # server.py +1: _h_health's best-effort staleness read (v0.2.661).
             # pipeline.py +1: the orphan-source rollback delete is
             # best-effort — it must not mask the original error (v0.2.722).
@@ -21563,7 +21600,9 @@ class TestResidualGuards(unittest.TestCase):
                 #     (v0.2.732).
                 "StoreError",
                 "StoreError",  # _cmd_watch requires a regular directory
+                "StoreError",  # encrypted watch requires --once
             ],
+            "encryption.py": ["StoreError"] * 11,
             "evaluate.py": ["ValueError"] * 15,
             "export.py": ["ValueError"],
             # +1: _decode's binary guard (INGEST_BINARY) — v0.2.673.
@@ -21630,6 +21669,7 @@ class TestResidualGuards(unittest.TestCase):
             ],
             "store.py": [
                 "AssertionError", "last_exc(ref)",
+                "ValueError",  # SQLite images must be opened in memory
                 "RE-RAISE", "RE-RAISE", "RE-RAISE",
                 # v0.2.658: _meta_text rejects non-object meta payloads — a
                 # programmer-error builtin, same class as the existing
@@ -22546,6 +22586,7 @@ class TestResidualGuards(unittest.TestCase):
             "audio.py": ["pathlib.Path"],
             "cli.py": ["pathlib.Path"],
             "config.py": ["pathlib.Path"],
+            "encryption.py": ["pathlib.Path"],
             "ingest.py": ["io.BytesIO", "pathlib.Path"],
             # v0.2.648: source_is_refreshable's is_file() check — the dead-path
             # branch of the shared refreshable predicate.
