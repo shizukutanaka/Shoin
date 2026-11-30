@@ -3223,19 +3223,19 @@ console.log("ok")
 """
         rc, out = _run_node(harness)
         self.assertEqual(rc, 0, out)
-        # Wire check: health() tracks _embedOn both ways, all three ingest
-        # toasts (upload, URL add, refresh) append embedNote(j), and every
+        # Wire check: health() tracks _embedOn both ways, all four ingest
+        # toasts (upload, URL add, refresh, replacement) append embedNote(j), and every
         # toast line that announces a completed ingest carries the suffix —
         # a future ingest path that forgets embedNote fails here even when
         # the call count is unchanged.
         self.assertIn("window._embedOn = !!j.embed_model", src)
         self.assertIn("window._embedOn=false", src)
-        self.assertEqual(src.count("embedNote(j)"), 4)  # 1 definition + 3 call sites
+        self.assertEqual(src.count("embedNote(j)"), 5)  # 1 definition + 4 call sites
         toast_lines = [
             line for line in src.splitlines()
             if "toast(" in line and ('t("sources.added")' in line or 't("src.refresh.ok")' in line)
         ]
-        self.assertEqual(len(toast_lines), 3)
+        self.assertEqual(len(toast_lines), 4)
         for line in toast_lines:
             self.assertIn("embedNote(j)", line, f"ingest toast without embedNote: {line.strip()}")
 
@@ -3440,6 +3440,52 @@ const closeViewer = () => {};
         )
         rc, out = _run_node(harness)
         self.assertEqual(rc, 0, out)
+
+    def test_source_version_diff_renders_japanese_changes(self) -> None:
+        if not shutil.which("node"):
+            self.skipTest("node not available; JS behavior check skipped")
+        diff = _js_block(_script(), "async function showSourceDiff")
+        harness = """
+import assert from "node:assert/strict";
+const requests = [];
+const mk = (textContent = "") => ({
+  textContent, children: [],
+  append(child){ child.parentNode = this; this.children.push(child); },
+  replaceChildren(...children){
+    for (const child of this.children) child.parentNode = null;
+    this.children = []; children.forEach(child => this.append(child));
+  }
+});
+const el = (tag, cls, text) => mk(text);
+const t = key => key;
+const toast = m => assert.fail(m);
+const pages = [
+  {from_rev:0, to_rev:2, more:true, changes:[{sign:"-", section:"", text:"受付は九時です。"}]},
+  {from_rev:0, to_rev:2, more:false,
+   changes:[{sign:"+", section:"第一章", text:"受付は八時です。"}]}
+];
+const api = async path => {
+  requests.push(path);
+  return {json: async () => pages.shift()};
+};
+""" + diff + """
+const container = mk();
+await showSourceDiff(container, 6, 0, new AbortController().signal);
+const body = container.children[0];
+assert.equal(body.children[0].textContent, "r0 → r2");
+assert.equal(body.children[1].textContent, "- 受付は九時です。");
+const more = body.children[2];
+more.remove = () => body.children.splice(body.children.indexOf(more), 1);
+await more.onclick();
+assert.equal(body.children[2].textContent, "+ 第一章\\n受付は八時です。");
+assert.deepEqual(requests, [
+  "/api/sources/6/diff?rev=0&offset=0", "/api/sources/6/diff?rev=0&offset=1"
+]);
+console.log("ok");
+"""
+        rc, out = _run_node(harness)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("ok", out)
 
     def test_src_text_pager_fetches_next_page(self) -> None:
         """v0.2.695: when GET /api/sources/{id}/text answers truncated:true,

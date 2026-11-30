@@ -1261,6 +1261,37 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(status, 404)
         self.assertEqual(err["error"]["code"], "SOURCE_NOT_FOUND")  # type: ignore[index]
 
+    def test_source_replacement_exposes_japanese_history_and_diff(self) -> None:
+        _, nb = self._json("POST", "/api/notebooks", {"name": "版の履歴"})
+        old = "就業規則：受付は九時です。"
+        new = "就業規則：受付は八時です。"
+        headers = {"X-Filename": urllib.parse.quote("就業規則.txt")}
+        status, _, raw = self._req(
+            "POST", f"/api/notebooks/{nb['id']}/upload", old.encode(), headers
+        )
+        self.assertEqual(status, 201)
+        sid = json.loads(raw)["source"]["id"]
+        source = f"/api/sources/{sid}"
+        _, original = self._json("GET", f"{source}/text")
+        status, _, raw = self._req("POST", f"{source}/replace", new.encode(), headers)
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(raw)["source"]["id"], sid)
+        self.assertEqual(self._json("GET", f"{source}/versions"), (
+            200, {"current": 1, "history": [0], "more": False},
+        ))
+        _, current = self._json("GET", f"{source}/text")
+        self.assertEqual(current["rev"], 1)
+        self.assertEqual(current["chunks"][0]["text"], new)  # type: ignore[index]
+        self.assertEqual(self._json("GET", f"{source}/text?rev=0"), (200, original))
+        self.assertEqual(self._json("GET", f"{source}/text?rev=9")[0], 404)
+        status, diff = self._json("GET", f"{source}/diff")
+        self.assertEqual(status, 200)
+        self.assertEqual((diff["from_rev"], diff["to_rev"], diff["more"]), (0, 1, False))
+        self.assertEqual(
+            [(change["sign"], change["text"]) for change in diff["changes"]],  # type: ignore[attr-defined]
+            [("-", old), ("+", new)],
+        )
+
     def test_ris_export_format(self) -> None:
         """RIS export must use .ris extension and include TY/ER record markers."""
         _, nb = self._json("POST", "/api/notebooks", {"name": "RIS出力テスト"})

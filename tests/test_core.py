@@ -17812,10 +17812,10 @@ _EXCEPT_CATALOG = {
 _DYNAMIC_COMPILE_CATALOG = {
     # +1 by the v0.2.750 accel import in chunk.py.
     "chunk.py:213",
-    "citation.py:670", "citation.py:674", "citation.py:686",
-    "citation.py:687", "citation.py:724", "citation.py:737",
-    "citation.py:1134", "citation.py:1541", "citation.py:1782",
-    "qa.py:267",  # Alternation of escaped query terms with fixed ASCII boundaries.
+    "citation.py:671", "citation.py:675", "citation.py:687",
+    "citation.py:688", "citation.py:725", "citation.py:738",
+    "citation.py:1135", "citation.py:1542", "citation.py:1783",
+    "qa.py:268",  # Alternation of escaped query terms with fixed ASCII boundaries.
     # +2 by the v0.2.750 import block (accel / sqlite3).
     "search.py:79",
     # shifted +153 by the v0.2.662 synonym-table block (952 -> 1105);
@@ -19427,6 +19427,7 @@ class TestResidualGuards(unittest.TestCase):
             "_migrate_once": None,  # executescript issues its own COMMIT
             "touch_notebook": 1,  # callee — docstring: callers must commit
             "_rewrite_chunk_context_titles": 1,  # runs inside caller's with
+            "_archive_source": 1,  # runs inside the revision writer's with
             # v0.2.729: +1 for the guarded-write branch — `expected_text`
             # selects `UPDATE ... WHERE id=? AND text=?` vs the unguarded
             # UPDATE, both literal, then the norm UPDATE (3 sites, still
@@ -19506,7 +19507,7 @@ class TestResidualGuards(unittest.TestCase):
     def test_callee_transaction_contract_call_sites_covered(self) -> None:
         """Callee-transacted helpers (`touch_notebook`,
         `_rewrite_chunk_context_titles`, `_set_embedding_pair`,
-        `_insert_tree_rows`, `_optimize_fts`) contain
+        `_insert_tree_rows`, `_optimize_fts`, `_archive_source`) contain
         bare write-executes by design — their docstrings make the CALLER
         own the transaction. The C250 pin checks the callees' statements
         against the allowlist, but cannot see whether every call site
@@ -19522,7 +19523,7 @@ class TestResidualGuards(unittest.TestCase):
         lines = (root / "store.py").read_text(encoding="utf-8").splitlines()
         call = re.compile(
             r"self\.(touch_notebook|_rewrite_chunk_context_titles|"
-            r"_set_embedding_pair|_insert_tree_rows|_optimize_fts)\s*\("
+            r"_set_embedding_pair|_insert_tree_rows|_optimize_fts|_archive_source)\s*\("
         )
         method = ""
         in_sig = False  # multi-line signatures close at `) -> T:` (indent 4)
@@ -19591,6 +19592,7 @@ class TestResidualGuards(unittest.TestCase):
         self.assertTrue(sites.get("_rewrite_chunk_context_titles"), "non-vacuous")
         self.assertTrue(sites.get("_set_embedding_pair"), "non-vacuous")
         self.assertTrue(sites.get("_optimize_fts"), "non-vacuous")  # v0.2.664
+        self.assertTrue(sites.get("_archive_source"), "non-vacuous")
 
     def test_no_nested_with_conn_call_sites(self) -> None:
         """sqlite3's context manager commits on __exit__ — a `with self.conn:`
@@ -22081,6 +22083,7 @@ class TestResidualGuards(unittest.TestCase):
             # +1 RE-RAISE: _post retry loop re-raises the same coded error
             "pipeline.py": [
                 "IngestError", "IngestError", "IngestError", "IngestError",
+                "IngestError",  # replacement file format must match the source
                 "LLMError", "LLMError", "LLMError",
                 # +1 RE-RAISE: the metrics wrapper re-raises after counting
                 # index.fail (v0.2.653).
@@ -22148,7 +22151,8 @@ class TestResidualGuards(unittest.TestCase):
                 # same programmer-error builtin class, funnels into the
                 # coded boundary at every caller.
                 "ValueError",
-            ] + ["StoreError"] * 101,  # +1: missing or non-answer message lookup
+            ] + ["StoreError"] * 102,  # +1: missing historical revision
+                                      # +1: missing or non-answer message lookup
                                       # +2: import chunk seq/embedding_norm
                                       #     finiteness guards (v0.2.736)
                                       # +6: origin/sha256 writer bounds,
@@ -23694,7 +23698,7 @@ class TestResidualGuards(unittest.TestCase):
         baseline: dict[str, list[int]] = {
             # +1 by the v0.2.750 accel import in chunk.py (212 -> 213).
             "chunk.py": [213],
-            "citation.py": [670, 674, 686, 687, 737, 1134, 1541, 1782],
+            "citation.py": [671, 675, 687, 688, 738, 1135, 1542, 1783],
             # +1: _CJK_RUN_RE interpolates _CJK_WORD_NEG_CLASS, a module
             # constant character class — same static-constant category as
             # the other sites (v0.2.650 suggestion oracle). Both search.py

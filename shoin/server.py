@@ -68,6 +68,7 @@ from .pipeline import (
     reindex_notebook,
     rename_source,
     source_is_refreshable,
+    update_source_file,
 )
 from .qa import (
     SOURCE_TEXT_TOKENS as _QA_SOURCE_TEXT_TOKENS,
@@ -623,6 +624,9 @@ class _Handler(BaseHTTPRequestHandler):
         ("GET", r"^/api/sources/(\d+)/text$", "src_text"),
         ("PATCH", r"^/api/chunks/(\d+)$", "chunk_patch"),
         ("POST", r"^/api/sources/(\d+)/refresh$", "src_refresh"),
+        ("POST", r"^/api/sources/(\d+)/replace$", "src_replace"),
+        ("GET", r"^/api/sources/(\d+)/versions$", "src_versions"),
+        ("GET", r"^/api/sources/(\d+)/diff$", "src_diff"),
         ("POST", r"^/api/notebooks/(\d+)/refresh-all$", "nb_refresh_all"),
         ("POST", r"^/api/notebooks/(\d+)/ask$", "ask_sse"),
         ("POST", r"^/api/notebooks/(\d+)/search$", "nb_search"),
@@ -1111,6 +1115,12 @@ class _Handler(BaseHTTPRequestHandler):
             )
 
     def _h_src_upload(self, nb_id: int) -> None:
+        self._receive_source_file(nb_id)
+
+    def _h_src_replace(self, src_id: int) -> None:
+        self._receive_source_file(src_id, replace=True)
+
+    def _receive_source_file(self, target_id: int, *, replace: bool = False) -> None:
         header_name = self.headers.get("X-Filename") or "upload.txt"
         # http.server/email.parser decode header bytes as Latin-1, not UTF-8. The
         # only client in this repo (index.html) works around this by always
@@ -1129,7 +1139,7 @@ class _Handler(BaseHTTPRequestHandler):
             or "upload.txt"
         ).replace("\x00", "").replace("\r", "").replace("\n", "").strip() or "upload.txt"
         try:
-            self._upload_source_file(nb_id, raw_name)
+            self._upload_source_file(target_id, raw_name, replace=replace)
         except IngestError as exc:
             reasons = {
                 "INGEST_BINARY": "This file appears to be binary, not text.",
@@ -1152,7 +1162,9 @@ class _Handler(BaseHTTPRequestHandler):
             reason = reasons.get(exc.code, "The file could not be imported.")
             self._safe_error(400, exc.code, f"{raw_name}: {reason}")
 
-    def _upload_source_file(self, nb_id: int, raw_name: str) -> None:
+    def _upload_source_file(
+        self, target_id: int, raw_name: str, *, replace: bool = False
+    ) -> None:
         suffix = Path(raw_name).suffix.lower() or ".txt"
         try:
             n = int(self.headers.get("Content-Length") or 0)
@@ -1174,12 +1186,15 @@ class _Handler(BaseHTTPRequestHandler):
                 tmp_path = Path(tmp.name)
                 tmp.write(data)
             with Store(self.db) as store:
-                store.get_notebook(nb_id)  # raises NOTEBOOK_NOT_FOUND → 404 before ingesting
                 # Pass the user's original filename as title so add_source commits it
                 # in a single transaction — no separate update_source_title needed,
                 # which eliminates a TOCTOU window where a concurrent DELETE could
                 # leave the source in the DB with the tmp-path as its title.
-                result = index_source(store, nb_id, str(tmp_path), self.llm, title=raw_name)
+                if replace:
+                    result = update_source_file(store, target_id, str(tmp_path), self.llm)
+                else:
+                    store.get_notebook(target_id)
+                    result = index_source(store, target_id, str(tmp_path), self.llm, title=raw_name)
                 self._json(
                     {
                         # result.source.title, not raw_name: add_source() silently
@@ -1192,7 +1207,7 @@ class _Handler(BaseHTTPRequestHandler):
                         "n_embedded": result.n_embedded,
                         "pages_failed": result.pages_failed,
                     },
-                    201,
+                    200 if replace else 201,
                 )
         finally:
             if tmp_path is not None:
@@ -1288,6 +1303,29 @@ class _Handler(BaseHTTPRequestHandler):
             self.questions_cache.pop(nb_id, None)
         self._json({"results": results})
 
+    def _h_src_versions(self, src_id: int) -> None:
+        offset = self._q_int("offset", 0, 2**63 - 1, 0)
+        with Store(self.db) as store, store.read_snapshot():
+            src = store.get_source(src_id)
+            history = store.source_revisions(src_id, limit=51, offset=offset)
+        self._json({"current": src.content_rev, "history": history[:50], "more": len(history) > 50})
+
+    def _h_src_diff(self, src_id: int) -> None:
+        requested = self._q_int("rev", 0, 2**63 - 1, -1)
+        offset = self._q_int("offset", 0, 2**63 - 1, 0)
+        with Store(self.db) as store, store.read_snapshot():
+            src = store.get_source(src_id)
+            rev = store.source_diff_revision(src_id, None if requested == -1 else requested)
+            rows = list(store.source_passage_changes(
+                src_id, rev, limit=9, offset=offset
+            )) if rev is not None else []
+        self._json({
+            "from_rev": rev, "to_rev": src.content_rev, "more": len(rows) > 8,
+            "changes": [
+                {"sign": sign, "section": ctx, "text": text} for sign, ctx, text in rows[:8]
+            ],
+        })
+
     def _h_src_text(self, src_id: int) -> None:
         # v0.2.695: bound the response — the last unbounded payload on the
         # API. ingest-produced sources top out near the 10MB upload cap, but
@@ -1303,6 +1341,7 @@ class _Handler(BaseHTTPRequestHandler):
         # its tail past the slice is the one unreachable region).
         # `truncated`+`next_offset` disclose and continue the cut.
         offset = self._q_int("offset", 0, 2**63 - 1, 0)
+        requested = self._q_int("rev", 0, 2**63 - 1, -1)
         with Store(self.db) as store:
             # v0.2.719: the batched loop issues one SELECT per batch on
             # auto-commit snapshots — a concurrent replace_chunks_for_source
@@ -1314,7 +1353,12 @@ class _Handler(BaseHTTPRequestHandler):
             # page build, same boundary as _h_nb_get (v0.2.707).
             with store.read_snapshot():
                 src = store.get_source(src_id)  # raises SOURCE_NOT_FOUND → 404 if missing
-                total = store.count_chunks_for_source(src_id)
+                historical = requested != -1 and requested != src.content_rev
+                if historical:
+                    store.source_diff_revision(src_id, requested)
+                    total = store.count_source_revision_rows(src_id, requested)
+                else:
+                    total = store.count_chunks_for_source(src_id)
                 out: list[Json] = []
                 used = 0
                 pos = offset
@@ -1322,7 +1366,9 @@ class _Handler(BaseHTTPRequestHandler):
                 # `id` lets the viewer mark which chunks an answer actually cited
                 # (citation_report.source_chunk_ids, v0.2.139). Additive field.
                 while not done:
-                    batch = store.id_seq_text_chunks_for_source(
+                    batch = store.source_revision_rows(
+                        src_id, requested, limit=SRC_TEXT_BATCH, offset=pos
+                    ) if historical else store.id_seq_text_chunks_for_source(
                         src_id, limit=SRC_TEXT_BATCH, offset=pos
                     )
                     if not batch:
@@ -1365,7 +1411,7 @@ class _Handler(BaseHTTPRequestHandler):
                     # Content epoch (v0.2.706): bumped on every chunk-text
                     # mutation so the pager can reject a page crossing a
                     # mid-read edit `total` cannot see.
-                    "rev": src.content_rev,
+                    "rev": requested if historical else src.content_rev,
                 }
             )
 
@@ -1887,6 +1933,7 @@ class _Handler(BaseHTTPRequestHandler):
                 context.source_contexts,
                 context.source_chunk_ids,
                 context.source_detail,
+                source_revisions=context.source_revisions,
                 check_uncited=not degraded,
                 # Same history join qa.ask() passes — without it the
                 # cross-turn checks (degenerate_spans/self_contradictions)

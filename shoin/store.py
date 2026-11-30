@@ -459,6 +459,20 @@ MIGRATIONS: list[tuple[int, str]] = [
         END;
         """,
     ),
+    (
+        17,
+        """
+        CREATE TABLE IF NOT EXISTS source_history(
+          source_id INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+          rev INTEGER NOT NULL,
+          id INTEGER NOT NULL,
+          seq INTEGER NOT NULL,
+          context TEXT NOT NULL,
+          text TEXT NOT NULL,
+          PRIMARY KEY(source_id, rev, seq, id)
+        ) WITHOUT ROWID;
+        """,
+    ),
 ]
 
 
@@ -743,6 +757,7 @@ def _remap_report_source_ids(
         return None
     try:
         report = json.loads(report_json)
+        report.pop("source_revisions", None)
         sim = report.get("source_id_map")
         if isinstance(sim, dict):
             mapped: dict[str, int] = {}
@@ -2330,6 +2345,14 @@ class Store:
                 raise StoreError("SOURCE_NOT_FOUND", f"source {source_id} was concurrently deleted")
             self.touch_notebook(src.notebook_id)
 
+    def _archive_source(self, source_id: int, rev: int) -> None:
+        """Copy the live chunks inside the caller's write transaction."""
+        self.conn.execute(
+            "INSERT INTO source_history (source_id, rev, id, seq, context, text)"
+            " SELECT source_id, ?, id, seq, context, text FROM chunks WHERE source_id=?",
+            (rev, source_id),
+        )
+
     def replace_chunks_for_source(
         self,
         source_id: int,
@@ -2405,6 +2428,7 @@ class Store:
                         f" (excl. this source) + {len(texts)} new"
                         f" > {MAX_CHUNKS_PER_NOTEBOOK}",
                     )
+                self._archive_source(source_id, src.content_rev)
                 self.conn.execute("DELETE FROM chunks WHERE source_id=?", (source_id,))
                 for seq, text in enumerate(texts):
                     ctx = contexts[seq] if contexts is not None else ""
@@ -2768,6 +2792,61 @@ class Store:
         ).fetchone()
         return int(row["n"])
 
+    def source_revision_rows(
+        self, source_id: int, rev: int, *, limit: int, offset: int
+    ) -> list[tuple[int, int, str]]:
+        rows = self.conn.execute(
+            "SELECT id, seq, text FROM source_history WHERE source_id=? AND rev=?"
+            " ORDER BY seq, id LIMIT ? OFFSET ?",
+            (source_id, rev, limit, offset),
+        ).fetchall()
+        return [(int(r["id"]), int(r["seq"]), str(r["text"])) for r in rows]
+
+    def count_source_revision_rows(self, source_id: int, rev: int) -> int:
+        row = self.conn.execute(
+            "SELECT COUNT(*) FROM source_history WHERE source_id=? AND rev=?",
+            (source_id, rev),
+        ).fetchone()
+        return int(row[0])
+
+    def source_revisions(self, source_id: int, limit: int = 50, offset: int = 0) -> list[int]:
+        return [
+            int(row[0]) for row in self.conn.execute(
+                "SELECT DISTINCT rev FROM source_history WHERE source_id=?"
+                " ORDER BY rev DESC LIMIT ? OFFSET ?", (source_id, limit, offset),
+            )
+        ]
+
+    def source_diff_revision(self, source_id: int, rev: int | None) -> int | None:
+        if rev is None:
+            return next(iter(self.source_revisions(source_id, limit=1)), None)
+        if not self.count_source_revision_rows(source_id, rev):
+            raise StoreError("SOURCE_NOT_FOUND", f"source {source_id} revision {rev} not found")
+        return rev
+
+    def source_passage_changes(
+        self, source_id: int, rev: int, *, limit: int = -1, offset: int = 0
+    ) -> Iterator[tuple[str, str, str]]:
+        rows = self.conn.execute(
+            """
+            WITH passages AS (
+              SELECT context, text, seq, -1 AS delta,
+                ROW_NUMBER() OVER (PARTITION BY text ORDER BY seq, id) AS occurrence
+              FROM source_history WHERE source_id=? AND rev=?
+              UNION ALL
+              SELECT context, text, seq, 1 AS delta,
+                ROW_NUMBER() OVER (PARTITION BY text ORDER BY seq, id) AS occurrence
+              FROM chunks WHERE source_id=?
+            )
+            SELECT context, text, SUM(delta) AS delta FROM passages
+            GROUP BY text, occurrence HAVING SUM(delta)<>0
+            ORDER BY SUM(delta)>0, seq, text, occurrence LIMIT ? OFFSET ?
+            """,
+            (source_id, rev, source_id, limit, offset),
+        )
+        for row in rows:
+            yield "+" if row["delta"] > 0 else "-", str(row["context"]), str(row["text"])
+
     def update_chunk_text(self, chunk_id: int, text: str) -> Chunk:
         """Replace one chunk's text (v0.2.647 — the fix path for extraction
         errors, which previously required delete + re-add of the source).
@@ -2797,12 +2876,13 @@ class Store:
             # source, steering the edit and the touch at the wrong rows.
             self.conn.execute("BEGIN IMMEDIATE")
             row = self.conn.execute(
-                "SELECT c.id, c.source_id, s.notebook_id FROM chunks c"
+                "SELECT c.id, c.source_id, s.notebook_id, s.content_rev FROM chunks c"
                 " JOIN sources s ON s.id=c.source_id WHERE c.id=?",
                 (chunk_id,),
             ).fetchone()
             if row is None:
                 raise StoreError("CHUNK_NOT_FOUND", f"chunk {chunk_id} not found")
+            self._archive_source(int(row["source_id"]), int(row["content_rev"]))
             cur = self.conn.execute(
                 "UPDATE chunks SET text=?, embedding=NULL, embedding_norm=NULL"
                 " WHERE id=?",
