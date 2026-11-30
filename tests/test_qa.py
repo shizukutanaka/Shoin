@@ -981,7 +981,7 @@ class TestGrounding(unittest.TestCase):
             source_ids=[1],
             source_bodies=["書院は文書を引用付きで検索するローカルアプリである。"],
         )
-        self.assertEqual(rep["confirmed"], [1])
+        self.assertEqual(rep["confirmed"], [])
         self.assertEqual(rep["misattributed"], [])
         self.assertNotIn("grounding", rep)
 
