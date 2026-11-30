@@ -1141,7 +1141,7 @@ class CliTest(unittest.TestCase):
             )
             (root / ".git" / "c.md").write_text("hidden", encoding="utf-8")
             (root / ".hidden.md").write_text("hidden", encoding="utf-8")
-            (root / "img.png").write_bytes(b"\x89PNG")
+            (root / "img.bmp").write_bytes(b"BM")
             self._run(["--db", db, "notebook", "new", "x"], llm)
 
             rc, out, err = self._run(["--db", db, "add", "1", str(root)], llm)
@@ -1280,7 +1280,7 @@ class CliTest(unittest.TestCase):
             db = str(Path(td) / "shoin.db")
             empty = Path(td) / "empty"
             empty.mkdir()
-            (empty / "img.png").write_bytes(b"\x89PNG")
+            (empty / "img.bmp").write_bytes(b"BM")
             self._run(["--db", db, "notebook", "new", "x"], llm)
             rc, _, err = self._run(["--db", db, "add", "1", str(empty)], llm)
         self.assertEqual(rc, 1)

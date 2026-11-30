@@ -36,6 +36,7 @@ from .config import (
     VERSION,
     redact_url_credentials,
 )
+from .ocr import OCRError, scan
 
 _EXT_KIND = {
     ".txt": "txt",
@@ -45,6 +46,9 @@ _EXT_KIND = {
     ".html": "html",
     ".htm": "html",
     ".pdf": "pdf",
+    ".png": "png",
+    ".jpg": "jpeg",
+    ".jpeg": "jpeg",
     ".docx": "docx",
     ".pptx": "pptx",
     ".xlsx": "xlsx",
@@ -85,10 +89,11 @@ class Extracted:
     text: str
     origin: str
     sha256: str
-    # Pages whose text extraction raised (PDF only). Surfaced so the ingest
+    # Pages skipped during native extraction or OCR (PDF only). Surfaced so the ingest
     # caller can warn: the graceful per-page fallback means a corrupt page's
     # content silently vanishes from the index without this signal.
     pages_failed: int = 0
+    sections: tuple[tuple[str, str], ...] = ()
 
 
 def _digest(data: bytes) -> str:
@@ -512,11 +517,17 @@ def _pdf_footer_key(text: str, number: int, total: int) -> tuple[str, bool]:
 
 
 def pdf_to_text(data: bytes) -> tuple[str, int]:
+    """Extract native PDF text and count unreadable pages, without running OCR."""
+    pages, failed = _pdf_pages(data)
+    return "\n\n".join(text for _, text in pages if text), failed
+
+
+def _pdf_pages(data: bytes) -> tuple[list[tuple[int, str]], int]:
     """Extract text per page, tolerating per-page failures.
 
     Discretionary hyphens are removed within each page; hard hyphens remain.
 
-    Returns (text, n_failed_pages): pages whose extract_text() raised are
+    Returns (numbered page text, n_failed_pages): pages whose extract_text() raised are
     dropped — a malformed content stream on one page must not discard the
     rest — but the caller learns HOW MANY were lost so it can warn instead
     of silently indexing a partial document."""
@@ -559,7 +570,7 @@ def pdf_to_text(data: bytes) -> tuple[str, int]:
             "INGEST_FILE_TOO_LARGE",
             f"PDF has {n_pages} pages (max {MAX_PDF_PAGES})",
         )
-    pages: list[tuple[str, str, tuple[str, bool]]] = []
+    pages: list[tuple[int, str, str, tuple[str, bool]]] = []
     n_failed = 0
     total = 0
     for i in range(n_pages):
@@ -575,20 +586,45 @@ def pdf_to_text(data: bytes) -> tuple[str, int]:
                 "extracted PDF text exceeds"
                 f" {MAX_EXTRACT_CHARS // (1024 * 1024)}MB limit",
             )
-        pages.append((raw.strip(), header, _pdf_footer_key(footer_line, i + 1, n_pages)))
+        pages.append((i + 1, raw.strip(), header, _pdf_footer_key(footer_line, i + 1, n_pages)))
     min_repeat = max(4, (n_pages * 3 + 3) // 4)
-    headers = Counter(header for _, header, _ in pages if header)
-    footers = Counter(footer for _, _, footer in pages if footer != ("", False))
+    headers = Counter(header for _, _, header, _ in pages if header)
+    footers = Counter(footer for _, _, _, footer in pages if footer != ("", False))
     cleaned = []
-    for text, header, footer in pages:
+    for number, text, header, footer in pages:
+        had_text = bool(text)
         if headers[header] >= min_repeat:
             text = text.partition("\n")[2]
         if footers[footer] >= min_repeat:
             text = text.rpartition("\n")[0]
         text = _PDF_SOFT_HYPHEN.sub("", text).strip()
-        if text:
-            cleaned.append(text)
-    return "\n\n".join(cleaned), n_failed
+        if text or not had_text:
+            cleaned.append((number, text))
+    return cleaned, n_failed
+
+
+def _ocr_sections(
+    data: bytes, kind: str,
+) -> tuple[tuple[tuple[str, str], ...], int]:
+    if kind != "pdf":
+        text = scan(data, kind).get(1, "")
+        return ((("Page 1 (OCR)", text),) if text else ()), 0
+    pages, failed = _pdf_pages(data)
+    blanks = [number for number, text in pages if not text]
+    if not blanks:
+        return tuple(("", text) for _, text in pages), failed
+    try:
+        scanned = scan(data, kind, pages=blanks)
+    except OCRError:
+        if not any(text for _, text in pages):
+            raise
+        scanned = {}
+    failed += len(blanks) - len(scanned)
+    return tuple(
+        (f"Page {number} (OCR)", scanned[number]) if number in scanned
+        else (f"Page {number}" if scanned else "", text)
+        for number, text in pages if text or number in scanned
+    ), failed
 
 
 # --- SSRF guard -----------------------------------------------------------
@@ -906,8 +942,15 @@ def extract_file(path: Path | str) -> Extracted:
     _check_size(data)
     title = p.name
     pages_failed = 0
-    if kind == "pdf":
-        text, pages_failed = pdf_to_text(data)
+    sections: tuple[tuple[str, str], ...] = ()
+    if kind in ("pdf", "png", "jpeg"):
+        try:
+            parts, pages_failed = _ocr_sections(data, kind)
+        except OCRError as exc:
+            raise IngestError(exc.code, f"{p.name}: {exc}") from exc
+        text = "\n\n".join(f"{label}\n\n{body}" if label else body for label, body in parts)
+        if any(label for label, _ in parts):
+            sections = tuple((label, body.replace("\x00", "")) for label, body in parts)
     elif kind == "docx":
         text = _docx_to_text(data)
     elif kind in ("pptx", "xlsx", "epub"):
@@ -937,7 +980,7 @@ def extract_file(path: Path | str) -> Extracted:
     # the user's own path — including a symlink they may repoint — is the
     # locator they intend).
     return Extracted(
-        kind, title, text, os.path.abspath(os.fspath(p)), _digest(data), pages_failed
+        kind, title, text, os.path.abspath(os.fspath(p)), _digest(data), pages_failed, sections
     )
 
 

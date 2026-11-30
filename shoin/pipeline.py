@@ -20,11 +20,11 @@ from .config import (
     chunk_tokens,
     embed_batch,
 )
-from .ingest import IngestError, extract_file, extract_url
+from .ingest import Extracted, IngestError, extract_file, extract_url
 from .llm import LLMError
 from .log import emit
 from .qa import ChatBackend
-from .store import Source, Store, StoreError
+from .store import Source, Store, StoreError, page_chunk_context
 
 EMBED_BATCH = 16
 
@@ -216,6 +216,17 @@ def _rollback_index_source(store: Store, source: Source | None) -> None:
     store.bump_metrics({"index.fail": 1.0})
 
 
+def _source_chunks(extracted: Extracted) -> list[tuple[str, str]]:
+    tokens, overlap = chunk_tokens(), chunk_overlap()
+    if not extracted.sections:
+        return split_text_with_context(extracted.text, chunk_tokens=tokens, overlap_tokens=overlap)
+    return [
+        (label, text)
+        for label, body in extracted.sections
+        for _, text in split_text_with_context(body, chunk_tokens=tokens, overlap_tokens=overlap)
+    ]
+
+
 def index_source(
     store: Store,
     notebook_id: int,
@@ -246,9 +257,7 @@ def index_source(
         # Guard before add_source so that zero-text documents don't leave an
         # orphaned source row (no chunks → permanently invisible to all
         # retrieval queries).
-        pairs = split_text_with_context(
-            extracted.text, chunk_tokens=chunk_tokens(), overlap_tokens=chunk_overlap()
-        )
+        pairs = _source_chunks(extracted)
         contexts = [c for c, _ in pairs]
         texts = [t for _, t in pairs]
         if not texts:
@@ -269,7 +278,8 @@ def index_source(
         source = store.add_source(
             notebook_id, extracted.kind, title_used, extracted.origin, extracted.sha256
         )
-        full_contexts = [_chunk_context(source.title, c) for c in contexts]
+        context_for = page_chunk_context if extracted.sections else _chunk_context
+        full_contexts = [context_for(source.title, c) for c in contexts]
         chunk_ids = store.add_chunks(source.id, texts, full_contexts)
         embed_texts = [
             _embed_input(fc, t) for fc, t in zip(full_contexts, texts, strict=True)
@@ -398,9 +408,7 @@ def refresh_source(
             # here, and callers warn on the same dataclass field either way.
             pages_failed=extracted.pages_failed,
         )
-    pairs = split_text_with_context(
-        extracted.text, chunk_tokens=chunk_tokens(), overlap_tokens=chunk_overlap()
-    )
+    pairs = _source_chunks(extracted)
     contexts = [c for c, _ in pairs]
     texts = [t for _, t in pairs]
     if not texts:
@@ -447,7 +455,8 @@ def refresh_source(
     # time). Re-reading the title here, immediately before use, shrinks that
     # window from the full fetch duration down to this single DB round-trip.
     current_title = store.get_source(source_id).title
-    full_contexts = [_chunk_context(current_title, c) for c in contexts]
+    context_for = page_chunk_context if extracted.sections else _chunk_context
+    full_contexts = [context_for(current_title, c) for c in contexts]
     chunk_ids = store.replace_chunks_for_source(
         source_id, texts, sha256=extracted.sha256, contexts=full_contexts
     )

@@ -20166,9 +20166,8 @@ class TestResidualGuards(unittest.TestCase):
 
         1. Dynamic-execution / deserialization primitives — eval, exec,
            compile, __import__, globals()/locals() mutation, pickle,
-           marshal, subprocess/os.system/os.popen, ctypes. The only
-           permitted launch is the CLI's fixed, shell-free Piper audio
-           synthesis call; anything else is a new execution surface.
+           marshal, subprocess/os.system/os.popen, ctypes. Only the
+           shell-free Piper audio and bounded local OCR launch sites are allowed.
 
         2. Mutable default arguments — `def f(x=[], y={})` binds ONE list/
            dict shared across every call; the classic aliasing bug that
@@ -20214,6 +20213,7 @@ class TestResidualGuards(unittest.TestCase):
         expected_exit_sites = {"cli.py": 1, "__main__.py": 1}
         exit_sites: dict[str, int] = {}
         piper_calls = 0
+        ocr_calls = 0
         problems: list[str] = []
         n_funcs = 0
         for path in sorted(shoin_dir.glob("*.py")):
@@ -20226,7 +20226,7 @@ class TestResidualGuards(unittest.TestCase):
                 elif isinstance(node, ast.ImportFrom) and node.module:
                     imported.add(node.module.split(".")[0])
             bad_imports = imported & banned_mods
-            if path.name == "audio.py":
+            if path.name in ("audio.py", "ocr.py"):
                 bad_imports.discard("subprocess")
             if path.name == "encryption.py":
                 bad_imports.discard("warnings")  # reject getpass's echoed-input fallback
@@ -20272,6 +20272,16 @@ class TestResidualGuards(unittest.TestCase):
                                 )
                             ):
                                 piper_calls += 1
+                            elif (
+                                path.name == "ocr.py"
+                                and ast.unparse(node) == (
+                                    "subprocess.run(command, stdin=subprocess.DEVNULL, "
+                                    "stdout=stdout, stderr=subprocess.DEVNULL, "
+                                    "env=ocr_process_env(), "
+                                    "check=True, timeout=seconds)"
+                                )
+                            ):
+                                ocr_calls += 1
                             else:
                                 problems.append(
                                     f"{path.name}:{node.lineno}: {root_name}.{f.attr}()"
@@ -20311,6 +20321,7 @@ class TestResidualGuards(unittest.TestCase):
                     )
         self.assertEqual(problems, [], f"dangerous constructs: {problems}")
         self.assertEqual(piper_calls, 1)
+        self.assertEqual(ocr_calls, 1)
         self.assertEqual(
             exit_sites,
             expected_exit_sites,
@@ -21423,6 +21434,7 @@ class TestResidualGuards(unittest.TestCase):
             #     the setup wizard is the first writer of config.json, and
             #     ~/.config/shoin may not exist on a first run.
             "server.py": 3,  # upload staging and cleanup, plus private WAV staging
+            "ocr.py": 4,  # Staging directory, input, language list, and raster cleanup.
             "store.py": 7,   # mkdir x2 + os.open(O_CREAT,0600) x2 + os.chmod x3
                              # (init 4; backup_to dest-parent + fd + mode 3)
         }
@@ -21581,6 +21593,10 @@ class TestResidualGuards(unittest.TestCase):
             "archive.py": [
                 "(EOFError,ET.ParseError,LookupError,ValueError,zipfile.BadZipFile,zlib.error)",
             ],
+            "ocr.py": [
+                "FileNotFoundError", "subprocess.TimeoutExpired",
+                "(OSError,subprocess.CalledProcessError)", "OSError", "OSError", "OCRError",
+            ],
             "encryption.py": [
                 "FileNotFoundError", "ImportError", "(EOFError,getpass.GetPassWarning)",
                 "FileExistsError", "FileExistsError", "invalid_tag",
@@ -21662,6 +21678,7 @@ class TestResidualGuards(unittest.TestCase):
             "ingest.py": [
                 "(OSError,http.client.HTTPException)",
                 "ArchiveError",  # Map archive failures to filename-bearing ingest errors.
+                "OCRError", "OCRError",  # Keep native text or report the filename.
                 # Corrupt ZIP data or invalid XML maps to INGEST_PARSE_FAILED.
                 "(EOFError,ET.ParseError,LookupError,NotImplementedError,"
                 "ValueError,zipfile.BadZipFile,zlib.error)",
@@ -22005,8 +22022,9 @@ class TestResidualGuards(unittest.TestCase):
             "export.py": ["ValueError"],
             # +1: _decode's binary guard (INGEST_BINARY) — v0.2.673.
             # +11: DOCX ZIP/XML limits, package structure, and encrypted input.
-            "ingest.py": ["IngestError"] * 42 + ["zlib.error", "RE-RAISE"],
+            "ingest.py": ["IngestError"] * 43 + ["zlib.error", "RE-RAISE", "RE-RAISE"],
             "archive.py": ["ArchiveError"] * 29,  # Package structure, size and protection guards.
+            "ocr.py": ["OCRError"] * 10 + ["first_error(ref)"],
              # +2: pdf_to_text's page-count + extracted-text bounds —
              #     PDF-internal amplification past the 10MB file cap
              #     (v0.2.716)
@@ -22849,6 +22867,7 @@ class TestResidualGuards(unittest.TestCase):
             # v0.2.652: index_source/ask latency spans (structured-log ms
             # fields) — monotonic durations, not clock reads.
             "pipeline.py": ["time.monotonic", "time.monotonic"],
+            "ocr.py": ["time.monotonic", "time.monotonic"],  # OCR deadline and time remaining.
             "qa.py": ["threading.Lock", "time.monotonic", "time.monotonic"],
             # v0.2.745: the bigram-LRU check-and-evict is serialized — same
             # bounded-cache pattern as qa.py's _QUERY_VEC_LOCK.
@@ -22983,6 +23002,7 @@ class TestResidualGuards(unittest.TestCase):
         }
         from_baseline = {
             "audio.py": ["pathlib.Path"],
+            "ocr.py": ["pathlib.Path"],
             "cli.py": ["pathlib.Path"],
             "config.py": ["pathlib.Path"],
             "encryption.py": ["pathlib.Path"],
@@ -23318,6 +23338,7 @@ class TestResidualGuards(unittest.TestCase):
         capability_dotted = {"http.client"}
         baseline = {
             "audio.py": ["http.client", "subprocess"],  # fixed loopback VOICEVOX / local Piper
+            "ocr.py": ["subprocess"],
             "ingest.py": ["http.client", "socket", "ssl"],
             "llm.py": ["http.client"],
         }

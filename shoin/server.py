@@ -1137,6 +1137,12 @@ class _Handler(BaseHTTPRequestHandler):
                 "INGEST_FETCH_FAILED": "The uploaded file could not be read.",
                 "INGEST_FILE_TOO_LARGE": "This file exceeds the import limits.",
                 "INGEST_NOTEBOOK_FULL": "This notebook has reached its source text limit.",
+                "INGEST_OCR_FAILED": "Local OCR could not read this document.",
+                "INGEST_OCR_SETUP": (
+                    "Install Tesseract with jpn and eng data and add it to PATH or set"
+                    " SHOIN_TESSERACT. For PDFs, also add Poppler's pdftoppm to PATH."
+                ),
+                "INGEST_OCR_TIMEOUT": "Local OCR reached the time limit.",
                 "INGEST_PARSE_FAILED": "The file could not be parsed.",
                 "INGEST_PDF_SUPPORT_MISSING": "PDF support is not installed.",
                 "INGEST_UNSUPPORTED_FORMAT": "This file format is not supported.",

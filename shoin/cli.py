@@ -198,7 +198,7 @@ _STRINGS: dict[str, dict[str, str]] = {
         "note.empty": "ノートがありません。`shoin note add <書院ID> <題> <本文>` で追加。",
         "add.dir_empty": (
             "✗ {path}: 対応形式のファイルがありません"
-            " (.txt/.csv/.md/.html/.pdf/.docx/.pptx/.xlsx/.epub/.vtt)"
+            " (.txt/.csv/.md/.html/.pdf/.docx/.pptx/.xlsx/.epub/.png/.jpg/.jpeg/.vtt)"
         ),
         "add.unchanged": "= {title}: 変更なし",
         "add.duplicate": "= {path}: 同一内容のソースが既にあります (skip)",
@@ -510,7 +510,8 @@ _STRINGS: dict[str, dict[str, str]] = {
         "note.deleted": "Note deleted",
         "note.empty": "No notes. Add one with `shoin note add <notebook_id> <title> <body>`.",
         "add.dir_empty": (
-            "✗ {path}: no supported files (.txt/.csv/.md/.html/.pdf/.docx/.pptx/.xlsx/.epub/.vtt)"
+            "✗ {path}: no supported files"
+            " (.txt/.csv/.md/.html/.pdf/.docx/.pptx/.xlsx/.epub/.png/.jpg/.jpeg/.vtt)"
         ),
         "add.unchanged": "= {title}: unchanged",
         "add.duplicate": "= {path}: identical source already in notebook (skipped)",
