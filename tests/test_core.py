@@ -159,6 +159,37 @@ class TestStore(unittest.TestCase):
             self.assertEqual(s.migrate(), latest)
             self.assertEqual(s.migrate(), latest)
 
+    def test_search_normalization_upgrades_index_without_changing_citation_text(self) -> None:
+        import shoin.store as store_mod
+        from shoin.qa import build_context
+
+        text = "方式はＡBＣ、面積は1㎢、燃料はｶﾞｽ。"
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "before-normalization.db"
+            with patch.object(store_mod, "MIGRATIONS", MIGRATIONS[:15]), Store(path) as s:
+                nb = s.create_notebook("試験")
+                src = s.add_source(nb.id, "txt", "仕様", "spec.txt", "spec")
+                [cid] = s.add_chunks(src.id, [text], contexts=["仕様 > 担当ＤEＦ"])
+                before = s.id_seq_text_chunks_for_source(src.id)
+            with Store(path) as s:
+                self.assertEqual(s.id_seq_text_chunks_for_source(src.id), before)
+                for q in ("ABC", "ＡBＣ", "km2", "㎢", "DEF", "ガス", "ｶﾞｽ", "AB"):
+                    with self.subTest(query=q):
+                        hits = retrieve(s, nb.id, q, k=1)
+                        self.assertEqual(
+                            [(h.chunk_id, h.seq, h.text) for h in hits], [(cid, 0, text)]
+                        )
+                        ctx = build_context(s, hits)
+                        self.assertEqual(ctx.source_chunk_ids, [[cid]])
+                        self.assertIn(text, ctx.source_bodies[0])
+                s.update_chunk_text(cid, "方式はＸYＺ。")
+                self.assertEqual(bm25_search(s, nb.id, "ABC", 1), [])
+                self.assertEqual([h.chunk_id for h in bm25_search(s, nb.id, "XYZ", 1)], [cid])
+                s.delete_notebook(nb.id)
+                s.conn.execute(
+                    "INSERT INTO chunks_fts(chunks_fts, rank) VALUES('integrity-check', 1)"
+                )
+
     def test_migration_schema_version_and_tables_always_consistent(self) -> None:
         """After migrate() on a fresh file DB, all version records and their corresponding
         tables must co-exist — proving the DDL + INSERT write is atomic (no crash window)."""
@@ -5268,14 +5299,10 @@ class TestSearch(unittest.TestCase):
         self.assertEqual(term_variants("言語"), ["言語", "language"])
 
     def test_fts_query_quoting(self) -> None:
-        # Each ASCII term now also contributes its fullwidth spelling (v0.2.144):
-        # ＧＰＵ and ２０２４ are ordinary in Japanese prose, and without this the
-        # width bridge would be one-way — ＧＰＵ would find a GPU document via
-        # NFKC while GPU could never find a ＧＰＵ one.  The quote in '"quote'
-        # must still be escaped in every spelling it appears in.
+        # Width variants share one FTS spelling and quotes are not query syntax.
         self.assertEqual(
             fts_query('weather "quote'),
-            '"weather" OR "ｗｅａｔｈｅｒ" OR "quote" OR "ｑｕｏｔｅ"',
+            '"weather" OR "quote"',
         )
         expr = fts_query("書院は知の書斎")
         self.assertIn('"書院は"', expr)  # CJK runs decompose into trigrams
@@ -5751,8 +5778,9 @@ class TestSearch(unittest.TestCase):
 
         src = inspect.getsource(shoin.search)
         self.assertIn("ORDER BY rank, c.id", src)
-        like_orders = re.findall(r'ORDER BY \{score_expr\} DESC([^"]*)', src)
-        self.assertEqual(like_orders, [", id"], like_orders)
+        like_orders = re.findall(r'ORDER BY score DESC([^"]*)', src)
+        self.assertEqual(like_orders, [", id LIMIT ?)"], like_orders)
+        self.assertIn("ORDER BY ranked.score DESC, c.id", src)
 
     def test_rrf_fuse_bm25_only_scores_nonzero(self) -> None:
         """rrf_fuse() with empty vec_hits must return BM25 hits with RRF scores > 0."""
@@ -17612,7 +17640,7 @@ _DYNAMIC_COMPILE_CATALOG = {
     # +21 by the v0.2.747 LIKE-score CTE comment block in bm25_search;
     # +72 by v0.2.750 (imports +2, the LIKE pool's move into
     # _like_pool_rows/_like_pool_accel below bm25_search).
-    "search.py:1201",
+    "search.py:1179",
     # +1: _CJK_RUN_RE — rf-string over the _CJK_WORD_NEG_CLASS constant
     # character class (v0.2.650 suggestion oracle; shifted to 1935 by
     # the v0.2.662 synonym-table block, to 1965 by the v0.2.742 mmr
@@ -17621,7 +17649,7 @@ _DYNAMIC_COMPILE_CATALOG = {
     # by the v0.2.745 import block + bigram-LRU cache block, to 2040
     # by the v0.2.747 LIKE-score CTE comment block, to 2191 by
     # v0.2.750 (the shifts above plus _vector_search_accel).
-    "search.py:2191",
+    "search.py:2168",
 }
 _ERROR_CODE_CATALOG = {
     # store.py raises (StoreError)
@@ -20650,7 +20678,7 @@ class TestResidualGuards(unittest.TestCase):
         # +153 lines (702 -> 855); +3 more by v0.2.745's import block
         # (855 -> 858); +2 by v0.2.750's import block (858 -> 860).
         self.assertEqual(
-            sites, ["search.py:860"],
+            sites, ["search.py:845"],
             f"MATCH sites drifted: {sites}",
         )
 
@@ -23451,7 +23479,7 @@ class TestResidualGuards(unittest.TestCase):
             # by the v0.2.747 LIKE-score CTE comment block.
             # v0.2.750: +2 imports (78); the LIKE-pool helper move and
             # _vector_search_accel shifted the other two (2191 / 1201).
-            "search.py": [78, 2191, 1201],
+            "search.py": [78, 2168, 1179],
         }
         shoin_dir = Path(__file__).resolve().parent.parent / "shoin"
         actual: dict[str, list[int]] = {}
@@ -23502,7 +23530,7 @@ class TestResidualGuards(unittest.TestCase):
         # +21 by the v0.2.747 LIKE-score CTE comment block (1108 -> 1129);
         # +72 by v0.2.750 (imports + the LIKE-pool helper move, 1129 -> 1201).
         self.assertEqual(
-            escaped_interps, ["search.py:1201"],
+            escaped_interps, ["search.py:1179"],
             "the runtime-term regex path must keep its re.escape",
         )
         self.assertEqual(
@@ -24458,6 +24486,8 @@ class TestTrash(unittest.TestCase):
         schema version. A planted FK violation flips ok to False."""
         import tempfile
 
+        from shoin.store import normalize_search
+
         with tempfile.TemporaryDirectory() as td:
             db = str(Path(td) / "c.db")
             with Store(db) as s:
@@ -24473,6 +24503,7 @@ class TestTrash(unittest.TestCase):
                 # way a violation can exist is outside the product's writes.
                 raw = sqlite3.connect(db)
                 try:
+                    raw.create_function("shoin_nfkc", 1, normalize_search, deterministic=True)
                     raw.execute("PRAGMA foreign_keys = OFF")
                     raw.execute(
                         "INSERT INTO chunks(source_id, seq, text, context)"
