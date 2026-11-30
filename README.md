@@ -149,6 +149,8 @@ Web UI のファイル選択または `shoin add 1 ./資料.docx` で、Word の
 
 XLSX の一般的な日付専用書式は、`2026年6月20日` のように取り込まれ、その表記で検索できます。既存の索引は自動更新されません。変更を加えて保存したファイルを取り込むと、新しい版に反映されます。
 
+埋め込みフォントだけが難読化されている EPUB は、フォントを読み取らずに本文を取り込めます。DRM で保護された本文は対象外です。
+
 ### スキャンした PDF や画像を取り込む（オプション）
 
 ローカルの Tesseract と日本語・英語の学習データ（`jpn`・`eng`）があれば、PNG・JPEG と PDF のテキスト層がないページを OCR で取り込めます。Tesseract を PATH に追加するか、`SHOIN_TESSERACT` に実行ファイルのパスを指定してください。PDF には Poppler の `pdftoppm` も PATH に必要です。macOS での導入例は `brew install tesseract tesseract-lang poppler` です。Shoin はツールや学習データをダウンロードしません。

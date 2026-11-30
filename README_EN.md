@@ -159,6 +159,8 @@ The same offline import handles PPTX slide text and speaker notes, XLSX sheet na
 
 XLSX cells using common date-only formats are indexed as calendar dates, such as `2026年6月20日`, and can be searched in that form. Existing indexes are not updated automatically; importing a changed workbook applies the conversion to the new version.
 
+EPUBs with only obfuscated embedded fonts can be imported without reading the fonts. DRM-protected text remains unsupported.
+
 ### Import scans and images (optional)
 
 With local Tesseract and its Japanese and English traineddata (`jpn`, `eng`), Shoin can OCR PNG/JPEG images and PDF pages without a text layer. Put Tesseract on PATH or set `SHOIN_TESSERACT` to its executable path. PDFs also need Poppler's `pdftoppm` on PATH. For example, on macOS, set up the tools with `brew install tesseract tesseract-lang poppler`. Shoin does not download tools or language data.
