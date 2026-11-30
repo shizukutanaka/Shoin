@@ -17,6 +17,15 @@ _REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 _STRICT_REL = "http://purl.oclc.org/ooxml/officeDocument/relationships"
 _CONTAINER = "{urn:oasis:names:tc:opendocument:xmlns:container}"
 _OPF = "{http://www.idpf.org/2007/opf}"
+_XMLENC = "{http://www.w3.org/2001/04/xmlenc#}"
+_EPUB_FONT_OBFUSCATION = frozenset({
+    "http://www.idpf.org/2008/embedding", "http://ns.adobe.com/pdf/enc#RC",
+})
+_EPUB_FONT_TYPES = frozenset({
+    "font/otf", "font/ttf", "font/woff", "font/woff2",
+    "application/vnd.ms-opentype", "application/font-sfnt", "application/font-woff",
+    "application/x-font-otf", "application/x-font-ttf",
+})
 
 
 class ArchiveError(Exception):
@@ -213,9 +222,41 @@ def _sheets(pkg: _Package) -> Iterator[str]:
                 yield f"{ref}: {value}" if ref else value
 
 
+def _epub_font_obfuscation_only(
+    pkg: _Package, part: str, manifest: list[ET.Element],
+) -> bool:
+    root = pkg.xml("META-INF/encryption.xml")
+    if root.tag != _CONTAINER + "encryption" or not len(root):
+        return False
+    fonts: set[str] = set()
+    other = {part, "mimetype", "META-INF/container.xml", "META-INF/encryption.xml"}
+    for item in manifest:
+        path = _target(part, item.get("href", ""))
+        if item.get("media-type") in _EPUB_FONT_TYPES:
+            fonts.add(path)
+        else:
+            other.add(path)
+    fonts.difference_update(other)
+    for record in root:
+        if record.tag != _XMLENC + "EncryptedData":
+            return False
+        methods = record.findall(_XMLENC + "EncryptionMethod")
+        ciphers = record.findall(_XMLENC + "CipherData")
+        if len(methods) != 1 or len(ciphers) != 1:
+            return False
+        if methods[0].get("Algorithm") not in _EPUB_FONT_OBFUSCATION:
+            return False
+        cipher = ciphers[0]
+        if len(cipher) != 1 or cipher[0].tag != _XMLENC + "CipherReference":
+            return False
+        path = _target("", cipher[0].get("URI", ""))
+        entry = pkg.entries.get(path)
+        if path not in fonts or entry is None or entry.is_dir():
+            return False
+    return True
+
+
 def _chapters(pkg: _Package, chapter_text: Callable[[bytes], str]) -> Iterator[str]:
-    if "META-INF/encryption.xml" in pkg.entries:
-        raise ArchiveError("EPUB declares protected content", "INGEST_ARCHIVE_ENCRYPTED")
     container = pkg.xml("META-INF/container.xml")
     ref = container.find(f"{_CONTAINER}rootfiles/{_CONTAINER}rootfile")
     if container.tag != _CONTAINER + "container" or ref is None:
@@ -227,6 +268,10 @@ def _chapters(pkg: _Package, chapter_text: Callable[[bytes], str]) -> Iterator[s
     items = {item.get("id", ""): item for item in manifest}
     if book.tag != _OPF + "package" or spine is None or "" in items or len(items) != len(manifest):
         raise ArchiveError("invalid EPUB spine or manifest")
+    if "META-INF/encryption.xml" in pkg.entries and not _epub_font_obfuscation_only(
+        pkg, part, manifest,
+    ):
+        raise ArchiveError("EPUB declares protected content", "INGEST_ARCHIVE_ENCRYPTED")
     for entry in spine.findall(_OPF + "itemref"):
         item = items.get(entry.get("idref", ""))
         if item is None:

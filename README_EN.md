@@ -157,6 +157,8 @@ Use the Web UI file picker or `shoin add 1 ./report.docx` to search and cite bod
 
 The same offline import handles PPTX slide text and speaker notes, XLSX sheet names and cell values, and EPUB chapter text. XLSX formulas are never evaluated; only saved results are indexed. EPUB follows reading order and keeps ruby base text without pronunciation annotations. Images and DRM- or password-protected documents are not supported.
 
+EPUBs with only obfuscated embedded fonts can be imported without reading the fonts. DRM-protected text remains unsupported.
+
 ### Import scans and images (optional)
 
 With local Tesseract and its Japanese and English traineddata (`jpn`, `eng`), Shoin can OCR PNG/JPEG images and PDF pages without a text layer. Put Tesseract on PATH or set `SHOIN_TESSERACT` to its executable path. PDFs also need Poppler's `pdftoppm` on PATH. For example, on macOS, set up the tools with `brew install tesseract tesseract-lang poppler`. Shoin does not download tools or language data.
