@@ -110,6 +110,9 @@ New answers search only current text. Their citations open the version used
 to answer. Text lost before this feature cannot be recovered. For citations
 without a version number, use the saved excerpt and browse the source's history.
 
+Restoring a source or notebook from Trash also restores its saved revisions.
+Items already in Trash before this change do not regain lost revisions.
+
 ### Save recurring questions
 
 Type a question in the chat box and choose **Save question**. Under **Saved
@@ -154,6 +157,8 @@ or weak passphrases against offline guessing.
 ### Import Word documents
 
 Use the Web UI file picker or `shoin add 1 ./report.docx` to search and cite body text, headings, table cells, footnotes, and endnotes offline. Ruby keeps the base text without pronunciation annotations. Images, headers, footers, legacy `.doc` files, and password-protected files are not supported.
+
+Tracked table-row deletions are excluded; inserted rows are included.
 
 The same offline import handles PPTX slide text and speaker notes, XLSX sheet names and cell values, and EPUB chapter text. XLSX formulas are never evaluated; only saved results are indexed. EPUB follows reading order and keeps ruby base text without pronunciation annotations. Images and DRM- or password-protected documents are not supported.
 

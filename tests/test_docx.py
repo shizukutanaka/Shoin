@@ -8,7 +8,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 from shoin.cli import main
 from shoin.ingest import IngestError, extract_file
-from shoin.pipeline import _NoEmbed
+from shoin.pipeline import _NoEmbed, index_source
 from shoin.qa import ask
 from shoin.search import retrieve
 from shoin.store import Store
@@ -83,6 +83,32 @@ class CitationReplay(_NoEmbed):
 
 
 class TestDocx(unittest.TestCase):
+    def test_tracked_table_row_deletion_does_not_enter_japanese_search(self) -> None:
+        with TemporaryDirectory() as tmp, Store(":memory:") as store:
+            path = Path(tmp) / "非常時連絡網.docx"
+            path.write_bytes(make_docx(
+                document=f'<w:document xmlns:w="{NS}"><w:body><w:tbl>'
+                '<w:tr><w:trPr><w:del w:id="1" w:author="総務"/></w:trPr>'
+                '<w:tc><w:p><w:r><w:t>廃止連絡先は第一管理室です。</w:t>'
+                '<w:footnoteReference w:id="1"/></w:r></w:p></w:tc></w:tr>'
+                '<w:tr><w:trPr><w:ins w:id="2" w:author="総務"/></w:trPr>'
+                '<w:tc><w:p><w:r><w:t>最新連絡先は夜間受付です。</w:t></w:r></w:p></w:tc></w:tr>'
+                '<w:tr><w:trPr><w:trPrChange w:id="3" w:author="総務">'
+                '<w:trPr><w:del w:id="4" w:author="総務"/></w:trPr></w:trPrChange></w:trPr>'
+                '<w:tc><w:p><w:r><w:t>連絡は内線へ。</w:t></w:r></w:p></w:tc></w:tr>'
+                '</w:tbl></w:body></w:document>',
+                footnotes=f'<w:footnotes xmlns:w="{NS}"><w:footnote w:id="1">'
+                '<w:p><w:r><w:t>廃止済みの内線番号。</w:t></w:r></w:p></w:footnote></w:footnotes>',
+            ))
+            current = "最新連絡先は夜間受付です。"
+            self.assertEqual(extract_file(path).text, current + "\n\n連絡は内線へ。")
+            nb = store.create_notebook("防災")
+            index_source(store, nb.id, str(path))
+            self.assertEqual(retrieve(store, nb.id, "第一管理室", k=1), [])
+            [hit] = retrieve(store, nb.id, "夜間受付", k=1)
+            self.assertIn(current, hit.text)
+            self.assertNotIn("廃止", hit.text)
+
     def test_cli_import_search_and_cite_japanese_docx(self) -> None:
         with TemporaryDirectory() as tmp:
             path = Path(tmp) / "防災.docx"
