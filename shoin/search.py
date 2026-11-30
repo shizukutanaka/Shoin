@@ -838,6 +838,8 @@ def bm25_search(
     expr = fts_query(clean_query)
     fts_hits: list[Hit] = []
     if expr:
+        pattern = _negative_pattern(negs)
+        exclusion = pattern.pattern if pattern is not None else None
         rows = store.conn.execute(
             "SELECT c.id, c.source_id, c.text, c.context, c.seq,"
             f" bm25(chunks_fts, {_CTX_BM25_WEIGHT}, 1.0) AS rank"
@@ -846,8 +848,10 @@ def bm25_search(
             " WHERE chunks_fts MATCH ? AND (? IS NULL OR s.notebook_id = ?)"
             " AND (json_array_length(?) = 0"
             " OR s.id IN (SELECT value FROM json_each(?)))"
+            " AND (? IS NULL OR NOT (shoin_search_matches(?, c.text)"
+            " OR shoin_search_matches(?, c.context)))"
             " ORDER BY rank, c.id LIMIT ?",
-            (expr, notebook_id, notebook_id, *scope_params, k),
+            (expr, notebook_id, notebook_id, *scope_params, exclusion, exclusion, exclusion, k),
         ).fetchall()
         fts_hits.extend(
             Hit(
@@ -867,8 +871,6 @@ def bm25_search(
             for t in _search_terms(clean_query)
             for v in _search_variants(t)
         ):
-            if negs:
-                fts_hits = _apply_neg_filter(fts_hits, negs)
             return fts_hits
     # LIKE-scan fallback: covers short queries and any terms with len < 3 that
     # fts_query skips.  Pushing the filter into SQL means every chunk in the notebook
@@ -893,7 +895,7 @@ def bm25_search(
             # fts_hits or negs-only: same early return as before.  A positive
             # term that produced no needle ('a -cd') is an unmatchable
             # positive, not a negation-only query — keep the empty answer.
-            return _apply_neg_filter(fts_hits, negs) if negs else fts_hits
+            return fts_hits
         # Negation-only query ('-dogs'): no positive term to match, but the
         # corpus is bounded — "everything except X" is a meaningful scan here
         # even though web-scale engines refuse it.  Silently returning []
@@ -1124,8 +1126,8 @@ def _needle_score(text: str, context: str, needles: list[str]) -> float:
     )
 
 
-def _apply_neg_filter(hits: list[Hit], negs: list[str]) -> list[Hit]:
-    """Remove hits whose text or context contains any negated term (case-insensitive).
+def _negative_pattern(negs: list[str]) -> re.Pattern[str] | None:
+    """Match any negated spelling in normalized, case-folded text or context.
 
     Context is checked for the same reason it is now searched and scored: a chunk
     can be retrieved *because of* its breadcrumb, so `-term` must be able to
@@ -1138,10 +1140,6 @@ def _apply_neg_filter(hits: list[Hit], negs: list[str]) -> list[Hit]:
     be able to suppress a ﾃﾞｰﾀ-only document.  This does widen `-term` slightly —
     `-GPU` now also excludes a ＧＰＵ-only chunk — which is the intended reading of
     an exclusion, and the symmetric counterpart of the widened positive match.
-
-    Each hit's text and context are NFKC-folded once, not once per negated term:
-    the fold is the expensive part (a full chunk body) and does not depend on
-    which needle it is tested against.
 
     ASCII negated terms match as whole WORDS, not substrings: exclusion is
     irreversible, so its overreach is the asymmetric harm of positive-match
@@ -1162,40 +1160,33 @@ def _apply_neg_filter(hits: list[Hit], negs: list[str]) -> list[Hit]:
     variants keep whole-word boundaries (a `-documents` stem still spares
     'documentation'), everything else keeps substring semantics.
     """
-    folded_negs = [unicodedata.normalize("NFKC", n).casefold() for n in negs]
-    checks: list[tuple[str | None, re.Pattern[str] | None]] = []
-    for n in folded_negs:
-        ascii_words: list[str] = []
+    ascii_words: set[str] = set()
+    substrings: set[str] = set()
+    for n in (normalize_search(neg).casefold() for neg in negs):
         for v in term_variants(n):
-            fv = unicodedata.normalize("NFKC", v).casefold()
+            fv = normalize_search(v).casefold()
             if re.fullmatch(r"[0-9A-Za-z_]+", fv):
-                if fv not in ascii_words:
-                    ascii_words.append(fv)
+                ascii_words.add(fv)
             else:
-                checks.append((fv, None))
-        if ascii_words:
-            # Longest first so a stem variant can't shadow the full term.
-            words = sorted(ascii_words, key=len, reverse=True)
-            checks.append(
-                (None, re.compile(
-                    rf"(?<![0-9A-Za-z_])(?:{'|'.join(re.escape(w) for w in words)})(?![0-9A-Za-z_])"
-                ))
-            )
-    out: list[Hit] = []
-    for h in hits:
-        folded_text = unicodedata.normalize("NFKC", h.text).casefold()
-        folded_ctx = unicodedata.normalize("NFKC", h.context).casefold()
-        drop = False
-        for s, w in checks:
-            if w is not None:
-                drop = bool(w.search(folded_text)) or bool(w.search(folded_ctx))
-            elif s is not None and (s in folded_text or s in folded_ctx):
-                drop = True
-            if drop:
-                break
-        if not drop:
-            out.append(h)
-    return out
+                substrings.add(fv)
+    if not ascii_words and not substrings:
+        return None
+    branches = [re.escape(s) for s in sorted(substrings)]
+    if ascii_words:
+        words = "|".join(re.escape(w) for w in sorted(ascii_words))
+        branches.append(rf"(?<![0-9A-Za-z_])(?:{words})(?![0-9A-Za-z_])")
+    return re.compile("|".join(branches))
+
+
+def _apply_neg_filter(hits: list[Hit], negs: list[str]) -> list[Hit]:
+    pattern = _negative_pattern(negs)
+    if pattern is None:
+        return hits
+    return [
+        h for h in hits
+        if not pattern.search(normalize_search(h.text).casefold())
+        and not pattern.search(normalize_search(h.context).casefold())
+    ]
 
 
 # --- pseudo-relevance feedback (PRF) --------------------------------------
