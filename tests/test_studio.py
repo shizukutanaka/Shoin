@@ -1104,6 +1104,25 @@ class CliTest(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertIn("ノートがありません", out)
 
+    def test_add_directory_indexes_csv_and_preserves_it_in_notebook_import(self) -> None:
+        llm = FakeLLM()
+        with tempfile.TemporaryDirectory() as td:
+            db = str(Path(td) / "shoin.db")
+            root = Path(td) / "docs"
+            root.mkdir()
+            text = '品目,在庫\n"ボルト,大",17'
+            (root / "inventory.csv").write_bytes(text.encode("utf-8-sig"))
+            self._run(["--db", db, "notebook", "new", "Inventory"], llm)
+
+            rc, out, err = self._run(["--db", db, "add", "1", str(root)], llm)
+            self.assertEqual(rc, 0, err)
+            self.assertIn("✓ inventory.csv", out)
+            with Store(db) as store:
+                restored = store.import_notebook(store.export_notebook(1))
+                source, = store.sources_for_notebook(restored.id)
+                self.assertEqual(source.kind, "csv")
+                self.assertIn('"ボルト,大",17', store.chunks_for_source(source.id)[0].text)
+
     def test_add_directory_expands_and_resyncs(self) -> None:
         """v0.2.748: `add <nb> <dir>` ingests every supported file under the
         folder (dot-entries and unsupported extensions skipped), and a re-run
