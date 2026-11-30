@@ -1,0 +1,39 @@
+"""Offline import of HTML documents with Japanese encoding declarations."""
+
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from shoin.ingest import extract_file
+from shoin.pipeline import _NoEmbed, index_source
+from shoin.qa import ask
+from shoin.store import Store
+
+
+class TestHtmlImport(unittest.TestCase):
+    def test_declared_legacy_japanese_html_is_searchable_and_citable(self) -> None:
+        passage = "夜間の受け付けは北口の管理室です。"
+        title = "夜間の受付案内"
+        for encoding, meta in (
+            ("iso2022_jp", '<meta charset="ISO-2022-JP">'),
+            ("euc_jp", '<meta http-equiv="Content-Type" content="text/html; charset=EUC-JP">'),
+        ):
+            with self.subTest(encoding=encoding), TemporaryDirectory() as tmp, Store() as store:
+                path = Path(tmp) / "夜間受付.html"
+                path.write_bytes((
+                    '<!doctype html><html lang="ja"><head><!-- <meta charset="utf-8"> -->'
+                    f"{meta}<title>{title}</title></head><body><p>{passage}</p></body></html>"
+                ).encode(encoding))
+                extracted = extract_file(path)
+                self.assertEqual((extracted.title, extracted.text), (title, passage))
+                nb = store.create_notebook("施設案内")
+                index_source(store, nb.id, str(path))
+                result = ask(store, _NoEmbed(), nb.id, "管理室", persist=False, use_history=False)
+                self.assertIn(f"[S1] …{passage}", result.text)
+
+    def test_unicode_bom_takes_precedence_over_legacy_meta(self) -> None:
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "案内.html"
+            html = '<meta charset="EUC-JP"><p>管理室はこちらです。</p>'
+            path.write_bytes(html.encode("utf-8-sig"))
+            self.assertEqual(extract_file(path).text, "管理室はこちらです。")

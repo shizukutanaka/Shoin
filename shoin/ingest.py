@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from html.parser import HTMLParser
 from io import BytesIO
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 from xml.etree import ElementTree as ET
 
@@ -961,7 +962,7 @@ def extract_file(path: Path | str) -> Extracted:
         except ArchiveError as exc:
             raise IngestError(exc.code, f"{p.name}: {exc}") from exc
     elif kind == "html":
-        html_title, text = html_to_text(_decode(data))
+        html_title, text = html_to_text(_decode_local_html(data))
         title = html_title or title
     elif kind == "vtt":
         text = _vtt_to_text(data)
@@ -997,6 +998,44 @@ def _charset_from_ctype(ctype: str) -> str | None:
         if len(kv) == 2 and kv[0].strip().lower() == "charset":
             return kv[1].strip().strip('"').strip("'")
     return None
+
+
+class _HTMLCharset(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.charset: str | None = None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag != "meta" or self.charset:
+            return
+        meta = dict(attrs)
+        self.charset = meta.get("charset")
+        if self.charset is None and (meta.get("http-equiv") or "").casefold() == "content-type":
+            self.charset = _charset_from_ctype(meta.get("content") or "")
+
+
+_JAPANESE_HTML_CODECS = MappingProxyType({
+    "iso-2022-jp": "iso2022_jp",
+    "csiso2022jp": "iso2022_jp",
+    "euc-jp": "euc_jp",
+    "x-euc-jp": "euc_jp",
+    "cseucpkdfmtjapanese": "euc_jp",
+    "shift_jis": "cp932",
+    "shift-jis": "cp932",
+    "sjis": "cp932",
+    "windows-31j": "cp932",
+})
+
+
+def _decode_local_html(data: bytes) -> str:
+    if data.startswith((b"\xef\xbb\xbf", b"\xff\xfe", b"\xfe\xff", b"\x00\x00\xfe\xff")):
+        return _decode(data)
+    meta = _HTMLCharset()
+    for segment in data[:1024].split(b">")[:-1]:
+        meta.feed(segment.decode("latin-1") + ">")
+        if meta.charset:
+            break
+    return _decode(data, _JAPANESE_HTML_CODECS.get((meta.charset or "").strip().casefold()))
 
 
 def extract_url(url: str) -> Extracted:
