@@ -1729,7 +1729,9 @@ class _Handler(BaseHTTPRequestHandler):
                         "source_text_tokens", _QA_SOURCE_TEXT_TOKENS
                     )
                 )
-                context = build_context(store, hits, budget_tokens=nb_budget)
+                context = build_context(
+                    store, hits, budget_tokens=nb_budget, query=retrieval_q
+                )
             store.add_message(nb_id, "user", question, "{}")
 
             try:
