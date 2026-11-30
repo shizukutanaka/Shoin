@@ -9177,6 +9177,43 @@ class TestUncitedSentences(unittest.TestCase):
         text = "That detail is not in the source provided."
         self.assertEqual(uncited_sentences(text), [])
 
+    def test_short_numeric_answer_without_valid_citation_warns(self) -> None:
+        from shoin.citation import make_report
+
+        sources = ["The Ginkgo Festival had 340 attendees in 2023."]
+        for text in ("[2] 340", "[１] 340", "340", "−3.5", "５％。"):
+            with self.subTest(text=text):
+                report = make_report(text, ["Festival"], source_bodies=sources)
+                self.assertEqual(report["cited"], [])
+                self.assertEqual(report["confirmed"], [])
+                self.assertEqual(report["uncited"], [text])
+                self.assertNotIn("uncited_supported_source", report)
+
+        cited = make_report("340 [S1]", ["Festival"], source_bodies=sources)
+        self.assertEqual(cited["cited"], [1])
+        self.assertNotIn("uncited", cited)
+
+    def test_short_numeric_claim_after_citation_still_warns(self) -> None:
+        from shoin.citation import uncited_sentences
+
+        self.assertEqual(uncited_sentences("The event was in June [S1] 340"), ["340"])
+        self.assertEqual(uncited_sentences("The event was in June. [S1] 340"), ["340"])
+
+    def test_ignores_equivalent_absence_phrasings(self) -> None:
+        from shoin.citation import uncited_sentences
+
+        for text in (
+            "2024年の来場者数は記載されていません。",
+            "2024年の来場者数は記載されていない。",
+            "2024年の来場者数は記載なし。",
+            "The 2024 count is not provided.",
+            "The 2024 count isn't provided.",
+            "The 2024 count isn’t provided.",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(uncited_sentences(text), [])
+                self.assertEqual(uncited_sentences(f"{text} 340"), ["340"])
+
     def test_ignores_question_sentences(self) -> None:
         """A question asserts nothing and must not be flagged as an unsupported
         claim. The faq/study_guide Studio kinds prompt the LLM for 5-8 questions
@@ -17630,9 +17667,9 @@ _EXCEPT_CATALOG = {
 _DYNAMIC_COMPILE_CATALOG = {
     # +1 by the v0.2.750 accel import in chunk.py.
     "chunk.py:213",
-    "citation.py:663", "citation.py:667", "citation.py:679",
-    "citation.py:680", "citation.py:717", "citation.py:730",
-    "citation.py:1127", "citation.py:1534", "citation.py:1775",
+    "citation.py:669", "citation.py:673", "citation.py:685",
+    "citation.py:686", "citation.py:723", "citation.py:736",
+    "citation.py:1133", "citation.py:1540", "citation.py:1781",
     # +2 by the v0.2.750 import block (accel / sqlite3).
     "search.py:78",
     # shifted +153 by the v0.2.662 synonym-table block (952 -> 1105);
@@ -23473,7 +23510,7 @@ class TestResidualGuards(unittest.TestCase):
         baseline: dict[str, list[int]] = {
             # +1 by the v0.2.750 accel import in chunk.py (212 -> 213).
             "chunk.py": [213],
-            "citation.py": [663, 667, 679, 680, 730, 1127, 1534, 1775],
+            "citation.py": [669, 673, 685, 686, 736, 1133, 1540, 1781],
             # +1: _CJK_RUN_RE interpolates _CJK_WORD_NEG_CLASS, a module
             # constant character class — same static-constant category as
             # the other sites (v0.2.650 suggestion oracle). Both search.py
