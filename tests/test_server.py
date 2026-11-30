@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import http.client
+import io
 import json
 import os
 import re
@@ -15,6 +16,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import wave
+import xml.etree.ElementTree as ET
+import zipfile
 from collections.abc import Iterator
 from pathlib import Path
 from unittest.mock import patch
@@ -1534,6 +1537,62 @@ class ServerTest(unittest.TestCase):
             self.assertEqual(status, 409)
             self.assertEqual(json.loads(data)["error"]["code"], "AUDIO_BUSY")
             synthesize.assert_not_called()
+
+    def test_answer_export_from_stream_preserves_japanese_citation(self) -> None:
+        _, nb = self._json("POST", "/api/notebooks", {"name": "防災"})
+        nb_id = nb["id"]
+        excerpt = "中央倉庫の鍵は青い保管箱にあります。"
+        status, _, uploaded = self._req(
+            "POST", f"/api/notebooks/{nb_id}/upload",
+            f"# 防災手順\n\n{excerpt}".encode(),
+            {"X-Filename": urllib.parse.quote("倉庫.md")},
+        )
+        self.assertEqual(status, 201)
+        question = "中央倉庫の鍵はどこですか？"
+        answer = "中央倉庫の鍵は青い保管箱にあります [S1]。"
+        with patch.object(self.llm, "reply_parts", [answer]):
+            status, _, raw = self._req(
+                "POST", f"/api/notebooks/{nb_id}/ask", json.dumps({"question": question}).encode(),
+                {"Content-Type": "application/json"},
+            )
+        self.assertEqual(status, 200)
+        done = next(data for kind, data in parse_sse(raw.decode()) if kind == "done")
+        message_id = done["message_id"]
+        with Store(str(Path(self.tmp.name) / "s.db")) as store:
+            row, _ = store.get_answer(int(str(nb_id)), int(str(message_id)))
+            self.assertEqual(json.loads(row["citation_report"])["answer_question"], question)
+            store.delete_source(json.loads(uploaded)["source"]["id"])
+
+        path = f"/api/notebooks/{nb_id}/messages/{message_id}/export"
+        status, headers, md = self._req("GET", path)
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            headers["Content-Disposition"],
+            f'attachment; filename="answer-{nb_id}-{message_id}.md"',
+        )
+        for expected in (question, answer, "### [S1]", "倉庫.md (§ 防災手順)", excerpt, "✓"):
+            self.assertIn(expected, md.decode())
+
+        status, headers, docx = self._req("GET", path + "?format=docx")
+        self.assertEqual(status, 200)
+        self.assertTrue(headers["Content-Type"].endswith("wordprocessingml.document"))
+        with zipfile.ZipFile(io.BytesIO(docx)) as package:
+            self.assertEqual(set(package.namelist()), {
+                "[Content_Types].xml", "_rels/.rels", "word/document.xml",
+            })
+            xml = ET.fromstring(package.read("word/document.xml"))
+            text = "\n".join(node.text or "" for node in xml.findall(".//{*}t"))
+            for expected in (question, answer, "[S1]", "倉庫.md (§ 防災手順)", excerpt, "✓"):
+                self.assertIn(expected, text)
+        self.assertEqual(self._req("GET", path + "?format=pdf")[0], 400)
+        _, other = self._json("POST", "/api/notebooks", {"name": "人事"})
+        other_path = f"/api/notebooks/{other['id']}/messages/{message_id}/export"
+        status, error = self._json("GET", other_path)
+        self.assertEqual(status, 404)
+        self.assertEqual(
+            error["error"],
+            {"code": "ANSWER_NOT_FOUND", "message": f"answer {message_id} not found"},
+        )
 
     def test_export_invalid_format_returns_400(self) -> None:
         """Unknown export format must return 400 VALIDATION_FIELD_FORMAT_INVALID."""

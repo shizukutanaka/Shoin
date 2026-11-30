@@ -17,7 +17,7 @@ import os
 import sqlite3
 import time
 import unicodedata
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -3070,6 +3070,32 @@ class Store:
                 f"notebook {notebook_id} was deleted during message insertion",
             ) from e
         return int(cur.lastrowid or 0)
+
+    def add_answer(
+        self, notebook_id: int, question: str, body: str, report: Mapping[str, object]
+    ) -> int:
+        return self.add_message(
+            notebook_id, "assistant", body, json.dumps({**report, "answer_question": question})
+        )
+
+    def get_answer(
+        self, notebook_id: int, message_id: int
+    ) -> tuple[sqlite3.Row, str]:
+        with self.read_snapshot():
+            self.get_notebook(notebook_id)
+            row = self.conn.execute(
+                "SELECT body, citation_report FROM messages"
+                " WHERE notebook_id=? AND id=? AND role='assistant' AND body<>''",
+                (notebook_id, message_id),
+            ).fetchone()
+            if row is None:
+                raise StoreError("ANSWER_NOT_FOUND", f"answer {message_id} not found")
+            previous = self.conn.execute(
+                "SELECT role, body FROM messages WHERE notebook_id=? AND id<?"
+                " ORDER BY id DESC LIMIT 1",
+                (notebook_id, message_id),
+            ).fetchone()
+        return row, str(previous["body"]) if previous and previous["role"] == "user" else ""
 
     def count_messages(self, notebook_id: int) -> int:
         row = self.conn.execute(

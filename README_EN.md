@@ -165,6 +165,16 @@ local voice, for example `shoin serve --piper-model ./voice.onnx` or
 `shoin serve --voicevox-speaker 3`. Open a notebook with a saved briefing and
 select **Download audio (WAV)**. The button is hidden unless audio is enabled.
 
+### Save an answer with citations
+
+Use the links below a Web UI answer to save just that answer as **Markdown** or **Word (.docx)**. The report includes the question, answer, verification results, and references keyed to the original labels (`[S1]`, etc.), with source titles, pages or sections, and evidence excerpts. Excerpts come from the saved answer, not the current version of a source. Older answers use the immediately preceding question if available, and missing data is marked as not recorded. The Word report uses simple text formatting.
+
+```sh
+shoin messages list 1                              # Find the assistant message ID
+shoin messages export 1 12 > report.md
+shoin messages export 1 12 --format docx > report.docx
+```
+
 ### Search behavior (Japanese text)
 
 Hybrid search: BM25 (FTS5 trigram) + vectors. Variations in Japanese orthography are absorbed automatically at search time:

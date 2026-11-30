@@ -156,6 +156,16 @@ Web UI で音声を取得するには、`shoin serve --piper-model ./voice.onnx`
 `shoin serve --voicevox-speaker 3` で起動し、Studio の保存済みブリーフィングで
 **音声をダウンロード (WAV)** を選んでください。音声設定なしで起動した場合、ボタンは表示されません。
 
+### 回答を引用付きで保存する
+
+Web UI の回答の下から、その回答だけを **Markdown** または **Word (.docx)** で保存できます。質問、回答、引用検証の結果、`[S1]` などの番号に対応する資料名・ページまたは節・根拠の抜粋を含みます。抜粋は回答時の記録から取得するため、元資料を更新しても差し替わりません。古い回答では直前の質問を使用し、記録がなければ「記録なし」と表示します。Word 版はテキスト中心の文書です。
+
+```sh
+shoin messages list 1                              # assistant の回答 ID を確認
+shoin messages export 1 12 > report.md
+shoin messages export 1 12 --format docx > report.docx
+```
+
 ### 検索の挙動(日本語)
 
 BM25(FTS5トライグラム)+ ベクトルのハイブリッド検索。日本語の表記ゆれを検索時に自動で吸収する:
