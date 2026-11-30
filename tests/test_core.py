@@ -7800,6 +7800,30 @@ class TestCitation(unittest.TestCase):
         self.assertIn(1, confirmed, "S1 must be confirmed (high overlap)")
         self.assertIn(2, misattributed, "S2 must be misattributed (co-cited but low overlap)")
 
+    def test_line_leading_citation_binds_to_claim_on_its_line(self) -> None:
+        from shoin.citation import make_report
+
+        first = "臨時バスは東駅を08:10に出発する。"
+        second = "臨時バスは西駅を08:45に出発する。"
+        titles, bodies = ["東駅", "西駅"], [first, second]
+        text = f"[S1] {first}\n[S2] {second}"
+        report = make_report(text, titles, source_bodies=bodies)
+        self.assertEqual(report["confirmed"], [1, 2])
+        self.assertNotIn("numeric_mismatch", report)
+        self.assertNotIn("uncited", report)
+
+        wrong = make_report(text.replace("08:45", "08:55"), titles, source_bodies=bodies)
+        self.assertEqual(wrong["numeric_mismatch"], [2])
+        self.assertEqual(wrong["confirmed"], [1])
+
+        trailing = make_report(f"{first}\n[S1]\n{second} [S2]", titles, source_bodies=bodies)
+        self.assertEqual(trailing["confirmed"], [1, 2])
+        self.assertNotIn("uncited", trailing)
+
+        same_line = make_report(f"{first} [S1] {second} [S2]", titles, source_bodies=bodies)
+        self.assertEqual(same_line["confirmed"], [1, 2])
+        self.assertNotIn("uncited", same_line)
+
     def test_verify_grounding_citation_after_period_space_confirmed(self) -> None:
         """Citation placed after '. ' must be verified, not silently dropped.
 
@@ -17743,9 +17767,9 @@ _EXCEPT_CATALOG = {
 _DYNAMIC_COMPILE_CATALOG = {
     # +1 by the v0.2.750 accel import in chunk.py.
     "chunk.py:213",
-    "citation.py:669", "citation.py:673", "citation.py:685",
-    "citation.py:686", "citation.py:723", "citation.py:736",
-    "citation.py:1133", "citation.py:1540", "citation.py:1781",
+    "citation.py:670", "citation.py:674", "citation.py:686",
+    "citation.py:687", "citation.py:724", "citation.py:737",
+    "citation.py:1134", "citation.py:1541", "citation.py:1782",
     "qa.py:268",  # Alternation of escaped query terms with fixed ASCII boundaries.
     # +2 by the v0.2.750 import block (accel / sqlite3).
     "search.py:79",
@@ -23589,7 +23613,7 @@ class TestResidualGuards(unittest.TestCase):
         baseline: dict[str, list[int]] = {
             # +1 by the v0.2.750 accel import in chunk.py (212 -> 213).
             "chunk.py": [213],
-            "citation.py": [669, 673, 685, 686, 736, 1133, 1540, 1781],
+            "citation.py": [670, 674, 686, 687, 737, 1134, 1541, 1782],
             # +1: _CJK_RUN_RE interpolates _CJK_WORD_NEG_CLASS, a module
             # constant character class — same static-constant category as
             # the other sites (v0.2.650 suggestion oracle). Both search.py

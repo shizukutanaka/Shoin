@@ -60,6 +60,7 @@ from __future__ import annotations
 import difflib
 import re
 import unicodedata
+from collections.abc import Iterator
 from types import MappingProxyType
 from typing import NotRequired, TypedDict
 
@@ -523,7 +524,7 @@ def verify_grounding(
     # still be verified against the sentence they annotate.
     prev_claim = ""
     unconfirmed: set[int] = set()
-    for raw in _SENTENCE_SPLIT_RE.split(text):
+    for raw, line_start in _citation_fragments(text):
         sentence = raw.strip()
         if not sentence:
             continue
@@ -544,7 +545,7 @@ def verify_grounding(
         # _leading_markers assigns them prev_claim, not this fragment's text.
         # Snapshot before prev_claim advances to this fragment's own claim.
         lead = (
-            _leading_markers(sentence, nums)
+            _leading_markers(sentence, nums, line_start)
             if claim and prev_claim
             else set()
         )
@@ -1039,7 +1040,7 @@ def numeric_mismatches(text: str, source_texts: dict[int, str]) -> list[int]:
     src_rate = {n: _rate_values(t) for n, t in src_norm.items()}
     out: set[int] = set()
     prev_claim = ""
-    for raw in _SENTENCE_SPLIT_RE.split(text):
+    for raw, line_start in _citation_fragments(text):
         sentence = raw.strip()
         if not sentence:
             continue
@@ -1050,7 +1051,7 @@ def numeric_mismatches(text: str, source_texts: dict[int, str]) -> list[int]:
                 prev_claim = bare
             continue
         claim_text = bare or prev_claim
-        lead = _leading_markers(sentence, nums) if claim_text and prev_claim else set()
+        lead = _leading_markers(sentence, nums, line_start) if claim_text and prev_claim else set()
         lead_claim = prev_claim
         if bare:
             prev_claim = bare
@@ -1271,7 +1272,7 @@ def unit_mismatches(text: str, source_texts: dict[int, str]) -> list[int]:
     src_units = {n: _unit_pairs(t) for n, t in src_norm.items()}
     out: set[int] = set()
     prev_claim = ""
-    for raw in _SENTENCE_SPLIT_RE.split(text):
+    for raw, line_start in _citation_fragments(text):
         sentence = raw.strip()
         if not sentence:
             continue
@@ -1282,7 +1283,7 @@ def unit_mismatches(text: str, source_texts: dict[int, str]) -> list[int]:
                 prev_claim = bare
             continue
         claim_text = bare or prev_claim
-        lead = _leading_markers(sentence, nums) if claim_text and prev_claim else set()
+        lead = _leading_markers(sentence, nums, line_start) if claim_text and prev_claim else set()
         lead_claim = prev_claim
         if bare:
             prev_claim = bare
@@ -1379,7 +1380,7 @@ def quote_mismatches(
     src_bg = {n: _bigrams(t) for n, t in src_norm.items()}
     out: set[int] = set()
     prev_claim = ""
-    for raw in _SENTENCE_SPLIT_RE.split(text):
+    for raw, line_start in _citation_fragments(text):
         sentence = raw.strip()
         if not sentence:
             continue
@@ -1390,7 +1391,7 @@ def quote_mismatches(
                 prev_claim = bare
             continue
         claim_text = bare or prev_claim
-        lead = _leading_markers(sentence, nums) if claim_text and prev_claim else set()
+        lead = _leading_markers(sentence, nums, line_start) if claim_text and prev_claim else set()
         lead_claim = prev_claim
         if bare:
             prev_claim = bare
@@ -1605,7 +1606,7 @@ def negation_mismatches(text: str, source_texts: dict[int, str]) -> list[int]:
     src_ant = {n: [_ant_signs(s) for s in sents] for n, sents in src_sents.items()}
     out: set[int] = set()
     prev_claim = ""
-    for raw in _SENTENCE_SPLIT_RE.split(text):
+    for raw, line_start in _citation_fragments(text):
         sentence = raw.strip()
         if not sentence:
             continue
@@ -1616,7 +1617,7 @@ def negation_mismatches(text: str, source_texts: dict[int, str]) -> list[int]:
                 prev_claim = bare
             continue
         claim_text = bare or prev_claim
-        lead = _leading_markers(sentence, nums) if claim_text and prev_claim else set()
+        lead = _leading_markers(sentence, nums, line_start) if claim_text and prev_claim else set()
         lead_claim = prev_claim
         if bare:
             prev_claim = bare
@@ -1853,16 +1854,32 @@ _LEAD_CITE_RUN = re.compile(r"^(\[[^\[\]]{0,80}\](?:\s{0,4}\[[^\[\]]{0,80}\])*)"
 _FORWARD_BIND_RE = re.compile(r"^\s*(?:によると|によれば|では)")
 
 
-def _leading_markers(sentence: str, nums: list[int]) -> set[int]:
+def _citation_fragments(text: str) -> Iterator[tuple[str, bool]]:
+    line_start = True
+    for fragment in _SENTENCE_SPLIT_RE.split(text):
+        yield fragment, line_start
+        if fragment:
+            line_start = fragment.endswith("\n")
+
+
+def _binds_forward(sentence: str, end: int, line_start: bool) -> bool:
+    tail = sentence[end:]
+    return _FORWARD_BIND_RE.match(tail) is not None or (
+        line_start and _has_claim(tail) and not extract_citations(tail)
+    )
+
+
+def _leading_markers(sentence: str, nums: list[int], line_start: bool) -> set[int]:
     """Citation numbers in a fragment's leading marker run.
 
     Every citation check must agree on which claim a marker annotates —
     the v0.2.77-79 duplicated-heuristic drift lesson — so the backward
     convention lives here once: a marker opening a fragment trails the
     PREVIOUS claim ("A. [S1] B."), unless a forward idiom binds it to its
-    own fragment's text ("[S1]によると…")."""
+    own fragment's text ("[S1]によると…" or a cited claim starting its
+    own line)."""
     lm = _LEAD_CITE_RUN.match(sentence)
-    if lm is None or _FORWARD_BIND_RE.match(sentence[lm.end() :]) is not None:
+    if lm is None or _binds_forward(sentence, lm.end(), line_start):
         return set()
     return {int(x) for x in _SNUM_RE.findall(lm.group(1)) if int(x) in nums}
 
@@ -1901,7 +1918,7 @@ def uncited_sentences(text: str) -> list[str]:
     # code, indent after content = lazy continuation" rule.
     nls = 0  # consecutive newline-separator fragments
     prev_blank = True  # file start counts as blank for the CommonMark rule
-    for raw in _SENTENCE_SPLIT_RE.split(text):
+    for raw, line_start in _citation_fragments(text):
         sentence = raw.strip()
         if not sentence:
             if "\n" in raw:
@@ -1953,12 +1970,12 @@ def uncited_sentences(text: str) -> list[str]:
             forward = (
                 lm is not None
                 and _SNUM_RE.search(lm.group(1))
-                and _FORWARD_BIND_RE.match(sentence[lm.end() :]) is not None
+                and _binds_forward(sentence, lm.end(), line_start)
             )
             if (
                 lm is not None
                 and _SNUM_RE.search(lm.group(1))
-                and _FORWARD_BIND_RE.match(sentence[lm.end() :]) is None
+                and not forward
             ):
                 # "claim. [S1] next." splits into "claim." + "[S1] next." — the
                 # leading marker resolves the pending claim, and the text after
