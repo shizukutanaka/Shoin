@@ -313,6 +313,28 @@ def _epub_font_obfuscation_only(
     return True
 
 
+def _epub_html_item(
+    items: dict[str, ET.Element], item_id: str, resolved: dict[str, ET.Element | None],
+) -> ET.Element | None:
+    visited: set[str] = set()
+    chapter = None
+    while item_id and item_id not in visited:
+        if item_id in resolved:
+            chapter = resolved[item_id]
+            break
+        item = items.get(item_id)
+        if item is None:
+            break
+        visited.add(item_id)
+        if item.get("media-type") in ("application/xhtml+xml", "text/html"):
+            chapter = item
+            break
+        item_id = item.get("fallback", "")
+    for item_id in visited:
+        resolved[item_id] = chapter
+    return chapter
+
+
 def _chapters(pkg: _Package, chapter_text: Callable[[bytes], str]) -> Iterator[str]:
     container = pkg.xml("META-INF/container.xml")
     ref = container.find(f"{_CONTAINER}rootfiles/{_CONTAINER}rootfile")
@@ -329,12 +351,14 @@ def _chapters(pkg: _Package, chapter_text: Callable[[bytes], str]) -> Iterator[s
         pkg, part, manifest,
     ):
         raise ArchiveError("EPUB declares protected content", "INGEST_ARCHIVE_ENCRYPTED")
+    resolved: dict[str, ET.Element | None] = {}
     for entry in spine.findall(_OPF + "itemref"):
-        item = items.get(entry.get("idref", ""))
-        if item is None:
+        item_id = entry.get("idref", "")
+        if item_id not in items:
             raise ArchiveError("missing EPUB spine item")
-        if item.get("media-type") in ("application/xhtml+xml", "text/html"):
-            yield chapter_text(pkg.read(_target(part, item.get("href", ""))))
+        chapter = _epub_html_item(items, item_id, resolved)
+        if chapter is not None:
+            yield chapter_text(pkg.read(_target(part, chapter.get("href", ""))))
 
 
 def archive_to_text(data: bytes, kind: str, chapter_text: Callable[[bytes], str]) -> str:

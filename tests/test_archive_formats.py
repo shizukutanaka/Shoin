@@ -6,6 +6,8 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 from zipfile import ZIP_DEFLATED, ZipFile
 
+from pypdf import PdfWriter
+
 from shoin.cli import main
 from shoin.ingest import IngestError, extract_file
 from shoin.pipeline import _NoEmbed
@@ -190,7 +192,55 @@ def sample_epub(
     return _zip(members)
 
 
+def _epub_with_spine_fallback(*, broken: bool = False) -> bytes:
+    passage = "非常用発電機の鍵は防災室にあります。"
+    with ZipFile(BytesIO(sample_epub(passage))) as book:
+        members = {name: book.read(name).decode() for name in book.namelist()}
+    fallback = "foreign" if broken else "b"
+    spine = '<itemref idref="foreign"/>'
+    if broken:
+        spine += '<itemref idref="a"/>'
+    members["OPS/book.opf"] = members["OPS/book.opf"].replace(
+        "</manifest>",
+        '<item id="foreign" media-type="application/pdf" href="handbook.pdf" fallback="alternate"/>'
+        f'<item id="alternate" media-type="application/pdf" href="alternate.pdf"'
+        f' fallback="{fallback}"/>'
+        "</manifest>",
+    ).replace('<itemref idref="b"/><itemref idref="a"/>', spine)
+    output = BytesIO(_zip(members))
+    writer = PdfWriter()
+    writer.add_blank_page(width=200, height=200)
+    foreign_pdf = BytesIO()
+    writer.write(foreign_pdf)
+    with ZipFile(output, "a", ZIP_DEFLATED) as book:
+        for name in ("handbook.pdf", "alternate.pdf"):
+            book.writestr(f"OPS/{name}", foreign_pdf.getvalue())
+    return output.getvalue()
+
+
 class TestArchiveFormats(unittest.TestCase):
+    def test_epub_import_indexes_japanese_spine_fallback(self) -> None:
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "停電時手順.epub"
+            path.write_bytes(_epub_with_spine_fallback())
+            passage = "非常用発電機の鍵は防災室にあります。"
+            self.assertEqual(extract_file(path).text, passage)
+            db = str(Path(tmp) / "index.sqlite3")
+            with Store(db) as store:
+                nb = store.create_notebook("停電時手順").id
+            with redirect_stdout(StringIO()):
+                self.assertEqual(main(["--db", db, "add", str(nb), str(path)], _NoEmbed()), 0)
+            with Store(db) as store:
+                hits = retrieve(store, nb, "非常用発電機の鍵", k=1)
+                self.assertEqual(len(hits), 1)
+                self.assertIn(passage, hits[0].text)
+
+    def test_epub_spine_fallback_cycle_does_not_lose_readable_chapter(self) -> None:
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "蔵書.epub"
+            path.write_bytes(_epub_with_spine_fallback(broken=True))
+            self.assertEqual(extract_file(path).text, "蔵書は和紙で修復しました。")
+
     def test_japanese_date_search_finds_xlsx_calendar_values(self) -> None:
         for date_1904 in (False, True):
             with self.subTest(date_1904=date_1904), TemporaryDirectory() as tmp:
