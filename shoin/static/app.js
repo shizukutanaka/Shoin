@@ -40,6 +40,7 @@ const I18N = {
     "reindex.ok":"{n}/{total} チャンクを再埋め込みしました",
     "chat.export_md":"回答を Markdown で保存","chat.export_docx":"回答を Word で保存",
     "viewer.excerpt":"参照箇所","viewer.full_src":"ソース全文を表示","viewer.section":"節:","viewer.cited_chunk":"引用箇所","viewer.match_label":"検出:","viewer.match_fts":"全文","viewer.match_vec":"意味","viewer.match_lex":"語彙",
+    "viewer.saved_excerpt_only":"保存された抜粋のみ。元のソースはこのノートブックにありません。",
     "src.refresh":"更新","src.refresh.ok":"ソースを更新しました",
     "src.versions":"版の履歴と変更","src.replace":"改訂ファイルを選択",
     "src.version":"版 {rev}","src.diff.none":"保存済みの旧版がありません。",
@@ -122,6 +123,7 @@ const I18N = {
     "reindex.ok":"Re-embedded {n}/{total} chunks",
     "chat.export_md":"Save answer as Markdown","chat.export_docx":"Save answer as Word",
     "viewer.excerpt":"Supporting passage","viewer.full_src":"View full source","viewer.section":"Section:","viewer.cited_chunk":"cited here","viewer.match_label":"found:","viewer.match_fts":"full-text","viewer.match_vec":"semantic","viewer.match_lex":"lexical",
+    "viewer.saved_excerpt_only":"Saved excerpt only. The original source is not in this notebook.",
     "src.refresh":"Refresh","src.refresh.ok":"Source refreshed",
     "src.versions":"Versions and changes","src.replace":"Choose revised file",
     "src.version":"Version {rev}","src.diff.none":"No previous revision saved.",
@@ -635,7 +637,7 @@ function renderWithSeals(container, text, report){
 }
 let _sealSeq = 0;
 async function openSeal(n, srcMap, idMap, excerpts, contexts, chunkIds, details, revisions){
-  // Prefer the authoritative source_id_map (avoids title collisions); fall back to title scan.
+  const seq = ++_sealSeq;
   const sid = idMap && idMap[`S${n}`];
   const title = srcMap[`S${n}`];
   const excerpt = (excerpts && excerpts[`S${n}`]) || null;
@@ -644,16 +646,21 @@ async function openSeal(n, srcMap, idMap, excerpts, contexts, chunkIds, details,
   const detail = (details && details[`S${n}`]) || null;
   if (sid){ showSource(sid, title || `S${n}`, excerpt, section, cited, detail, revisions?.[`S${n}`]); return; }
   const candidates = [];
-  for (const [id, info] of srcIndex){ if (info.title === title) candidates.push(id); }
+  if (idMap == null){
+    for (const [id, info] of srcIndex){ if (info.title === title) candidates.push(id); }
+  }
   if (candidates.length === 1){ showSource(candidates[0], title, excerpt, section, cited, detail); return; }
-  if (!candidates.length){ if (title) toast(title); return; }
+  if (!candidates.length){
+    if (excerpt) showSource(null, title || `S${n}`, excerpt, section, null, detail, revisions?.[`S${n}`]);
+    else if (title) toast(title);
+    return;
+  }
   // Title collision (only reachable on pre-source_id_map reports): the first
   // match is not necessarily the cited source, and opening the wrong one is
   // silent misattribution on the surface built to prevent it.  When the stored
   // excerpt is available, pick the candidate whose chunks actually contain it —
   // the same provable check renderFullSource applies to chunk ids (v0.2.230).
   // _sealSeq guards the async probes against a second seal click racing in.
-  const seq = ++_sealSeq;
   if (excerpt){
     for (const id of candidates){
       try{
@@ -774,6 +781,10 @@ async function showSource(id, title, excerpt, section, citedIds, detail, pinnedR
     // Show the retrieved passage immediately — no network round-trip needed.
     vt.append(el("div","excerpt-label", t("viewer.excerpt")));
     vt.append(el("div","excerpt", excerpt));
+    if (id == null) vt.append(el("div","section-label", t("viewer.saved_excerpt_only")));
+    $("#viewer").classList.add("open");
+    $("#viewerClose").focus();
+    if (id == null) return;
     // Lazy-load the full source text only when the user expands the details.
     const det = document.createElement("details"); det.className="full-src";
     const sum = document.createElement("summary"); sum.textContent = t("viewer.full_src");
@@ -798,8 +809,6 @@ async function showSource(id, title, excerpt, section, citedIds, detail, pinnedR
       }
     });
     vt.append(det);
-    $("#viewer").classList.add("open");
-    $("#viewerClose").focus();
   } else {
     // No excerpt (old persisted message or Studio output): fetch immediately.
     try{
