@@ -1130,6 +1130,7 @@ class _Handler(BaseHTTPRequestHandler):
         except IngestError as exc:
             reasons = {
                 "INGEST_BINARY": "This file appears to be binary, not text.",
+                "INGEST_ARCHIVE_ENCRYPTED": "Save an unprotected copy of this document.",
                 "INGEST_DOCX_ENCRYPTED": "Save an unprotected copy as a Word .docx file.",
                 "INGEST_EMPTY": "No text could be extracted from this file.",
                 "INGEST_FETCH_FAILED": "The uploaded file could not be read.",

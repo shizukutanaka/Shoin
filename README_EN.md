@@ -6,7 +6,7 @@ Your own private study, kept on your machine. A NotebookLM alternative that shel
 
 ## Features
 
-- **Notebooks**: Bundle PDF / Word (.docx) / Markdown / TXT / CSV / HTML / WebVTT / URL sources and get answers grounded strictly in that set
+- **Notebooks**: Bundle PDF / Word (.docx) / PowerPoint (.pptx) / Excel (.xlsx) / EPUB / Markdown / TXT / CSV / HTML / WebVTT / URL sources and get answers grounded strictly in that set
 - **Cited answers + mechanical citation verification**: Click a `[S1]` / `[S2]` in an answer to jump to the original passage — the cited chunk itself is highlighted, with its section name and detection path (full-text / semantic). The checks cover (1) source numbers that don't exist, (2) a "grounding confirmed" mark from lexical support, (3) wrong-number detection via a strong match to a *different* source (with the likely correct source suggested), and (4) uncited assertions (a sentence that matches a source is distinguished as a missing citation, again with the likely source). Numbers (magnitude shorthand / kanji numerals / spelled-out English / 歩合 / rate notation / era-name years), units, negation flips, tampered verbatim quotes, self-contradictions inside an answer, and repetition degeneration are also machine-checked. Knowing the limits of lexical signals (a synonym paraphrase cannot be judged), the checks only speak up when they are confident, so a correct answer is never falsely accused. No LLM required, zero dependencies
 - **Studio outputs**: Generate briefings / study guides / FAQs / timelines / mind maps from your sources. Each output can be saved as a note in one click
 - **Notes**: Free-form memos per notebook. Studio outputs can also be turned into notes
@@ -126,6 +126,8 @@ or weak passphrases against offline guessing.
 ### Import Word documents
 
 Use the Web UI file picker or `shoin add 1 ./report.docx` to search and cite body text, headings, table cells, footnotes, and endnotes offline. Ruby keeps the base text without pronunciation annotations. Images, headers, footers, legacy `.doc` files, and password-protected files are not supported.
+
+The same offline import handles PPTX slide text and speaker notes, XLSX sheet names and cell values, and EPUB chapter text. XLSX formulas are never evaluated; only saved results are indexed. EPUB follows reading order and keeps ruby base text without pronunciation annotations. Images and DRM- or password-protected documents are not supported.
 
 ### Import YouTube captions
 

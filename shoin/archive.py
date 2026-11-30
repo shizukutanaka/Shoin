@@ -1,0 +1,262 @@
+"""Bounded, offline extraction from EPUB and Open XML packages."""
+
+from __future__ import annotations
+
+import io
+import posixpath
+import urllib.parse
+import zipfile
+import zlib
+from collections.abc import Callable, Iterator
+from xml.etree import ElementTree as ET
+
+from .config import MAX_UPLOAD_BYTES
+
+_PACKAGE = "{http://schemas.openxmlformats.org/package/2006/relationships}"
+_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+_STRICT_REL = "http://purl.oclc.org/ooxml/officeDocument/relationships"
+_CONTAINER = "{urn:oasis:names:tc:opendocument:xmlns:container}"
+_OPF = "{http://www.idpf.org/2007/opf}"
+
+
+class ArchiveError(Exception):
+    def __init__(self, message: str, code: str = "INGEST_PARSE_FAILED") -> None:
+        super().__init__(message)
+        self.code = code
+
+
+class _MetadataTree(ET.TreeBuilder):
+    def doctype(self, name: str, pubid: str | None, system: str | None) -> None:
+        raise ArchiveError("archive XML must not contain a DTD")
+
+
+class _Package:
+    def __init__(self, archive: zipfile.ZipFile) -> None:
+        self.archive = archive
+        self.remaining = MAX_UPLOAD_BYTES
+        entries = archive.infolist()
+        if len(entries) > 4096:
+            raise ArchiveError("too many archive entries", "INGEST_FILE_TOO_LARGE")
+        self.entries = {info.filename: info for info in entries}
+        if len(self.entries) != len(entries):
+            raise ArchiveError("duplicate archive member")
+        if any(info.flag_bits & 1 for info in entries):
+            raise ArchiveError("encrypted ZIP members", "INGEST_ARCHIVE_ENCRYPTED")
+
+    def read(self, path: str) -> bytes:
+        info = self.entries.get(path)
+        if info is None or info.is_dir():
+            raise ArchiveError(f"missing archive member: {path}")
+        if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+            raise ArchiveError("unsupported archive compression")
+        if info.file_size > self.remaining:
+            raise ArchiveError("expanded archive text exceeds 10 MiB", "INGEST_FILE_TOO_LARGE")
+        with self.archive.open(info) as stream:
+            data = stream.read(self.remaining + 1)
+        self.remaining -= len(data)
+        if self.remaining < 0:
+            raise ArchiveError("expanded archive text exceeds 10 MiB", "INGEST_FILE_TOO_LARGE")
+        return data
+
+    def xml(self, path: str) -> ET.Element:
+        return ET.fromstring(self.read(path), parser=ET.XMLParser(target=_MetadataTree()))
+
+
+def _target(base: str, href: str) -> str:
+    uri = urllib.parse.urlsplit(href)
+    path = urllib.parse.unquote(uri.path, errors="strict")
+    if uri.scheme or uri.netloc or uri.query or not path or "\\" in path or "\x00" in path:
+        raise ArchiveError("document links must point to local archive members")
+    resolved = posixpath.normpath(posixpath.join(posixpath.dirname(base), path)).lstrip("/")
+    if resolved in (".", "..") or resolved.startswith("../"):
+        raise ArchiveError("document link escapes the archive")
+    return resolved
+
+
+def _relationships(pkg: _Package, part: str) -> dict[str, ET.Element]:
+    directory, name = posixpath.split(part)
+    root = pkg.xml(posixpath.join(directory, "_rels", name + ".rels"))
+    rows = root.findall(_PACKAGE + "Relationship")
+    result = {el.get("Id", ""): el for el in rows}
+    if root.tag != _PACKAGE + "Relationships" or "" in result or len(result) != len(rows):
+        raise ArchiveError("invalid package relationships")
+    return result
+
+
+def _related(rel: ET.Element, part: str, kind: str) -> str:
+    if (
+        rel.get("Type") not in (_REL + "/" + kind, _STRICT_REL + "/" + kind)
+        or rel.get("TargetMode", "Internal") != "Internal"
+    ):
+        raise ArchiveError(f"invalid {kind} relationship")
+    return _target(part, rel.get("Target", ""))
+
+
+def _find_related(
+    links: dict[str, ET.Element], part: str, kind: str, *, required: bool = False,
+) -> str:
+    matches = [
+        link for link in links.values()
+        if link.get("Type") in (_REL + "/" + kind, _STRICT_REL + "/" + kind)
+    ]
+    if len(matches) > 1 or (required and not matches):
+        raise ArchiveError(f"invalid {kind} relationship count")
+    return _related(matches[0], part, kind) if matches else ""
+
+
+def _ns(root: ET.Element, name: str, transitional: str, strict: str) -> str:
+    for namespace in (transitional, strict):
+        prefix = "{" + namespace + "}"
+        if root.tag == prefix + name:
+            return prefix
+    raise ArchiveError(f"invalid {name} member")
+
+
+def _link(links: dict[str, ET.Element], item: ET.Element) -> ET.Element:
+    ident = item.get("{" + _REL + "}id") or item.get("{" + _STRICT_REL + "}id") or ""
+    rel = links.get(ident)
+    if rel is None:
+        raise ArchiveError("missing package relationship")
+    return rel
+
+
+def _drawing_text(root: ET.Element, ns: str) -> Iterator[str]:
+    for paragraph in root.iter(ns + "p"):
+        text = "".join(
+            "\n" if item.tag == ns + "br" else (item.text or "")
+            for item in paragraph.iter() if item.tag in (ns + "t", ns + "br")
+        ).strip()
+        if text:
+            yield text
+
+
+def _slides(pkg: _Package) -> Iterator[str]:
+    part = _find_related(_relationships(pkg, ""), "", "officeDocument", required=True)
+    presentation = pkg.xml(part)
+    ns = _ns(presentation, "presentation",
+             "http://schemas.openxmlformats.org/presentationml/2006/main",
+             "http://purl.oclc.org/ooxml/presentationml/main")
+    drawing = (
+        "{http://purl.oclc.org/ooxml/drawingml/main}" if "purl.oclc.org" in ns
+        else "{http://schemas.openxmlformats.org/drawingml/2006/main}"
+    )
+    links = _relationships(pkg, part)
+    for ref in presentation.findall(f"{ns}sldIdLst/{ns}sldId"):
+        slide = _related(_link(links, ref), part, "slide")
+        root = pkg.xml(slide)
+        if root.tag != ns + "sld":
+            raise ArchiveError("invalid slide member")
+        yield from _drawing_text(root, drawing)
+        directory, name = posixpath.split(slide)
+        if posixpath.join(directory, "_rels", name + ".rels") not in pkg.entries:
+            continue
+        notes = _find_related(_relationships(pkg, slide), slide, "notesSlide")
+        if notes:
+            root = pkg.xml(notes)
+            if root.tag != ns + "notes":
+                raise ArchiveError("invalid speaker notes member")
+            for shape in root.iter(ns + "sp"):
+                ph = shape.find(f"{ns}nvSpPr/{ns}nvPr/{ns}ph")
+                if ph is None or ph.get("type") == "body":
+                    yield from _drawing_text(shape, drawing)
+
+
+def _rich_string(item: ET.Element, ns: str) -> str:
+    return "".join(
+        (child.text or "") if child.tag == ns + "t" else child.findtext(ns + "t", "")
+        for child in item if child.tag in (ns + "t", ns + "r")
+    )
+
+
+def _sheets(pkg: _Package) -> Iterator[str]:
+    part = _find_related(_relationships(pkg, ""), "", "officeDocument", required=True)
+    workbook = pkg.xml(part)
+    ns = _ns(workbook, "workbook",
+             "http://schemas.openxmlformats.org/spreadsheetml/2006/main",
+             "http://purl.oclc.org/ooxml/spreadsheetml/main")
+    links = _relationships(pkg, part)
+    shared = _find_related(links, part, "sharedStrings")
+    strings: list[str] = []
+    if shared:
+        table = pkg.xml(shared)
+        if table.tag != ns + "sst":
+            raise ArchiveError("invalid shared strings member")
+        strings = [_rich_string(item, ns) for item in table.findall(ns + "si")]
+    for sheet in workbook.findall(f"{ns}sheets/{ns}sheet"):
+        name = sheet.get("name", "").strip()
+        if not name:
+            raise ArchiveError("missing sheet name")
+        rel = _link(links, sheet)
+        if rel.get("Type") in (_REL + "/chartsheet", _STRICT_REL + "/chartsheet"):
+            chart = pkg.xml(_related(rel, part, "chartsheet"))
+            if chart.tag != ns + "chartsheet":
+                raise ArchiveError("invalid chart sheet member")
+            yield name
+            continue
+        root = pkg.xml(_related(rel, part, "worksheet"))
+        if root.tag != ns + "worksheet":
+            raise ArchiveError("invalid worksheet member")
+        yield name
+        for cell in root.iterfind(f"{ns}sheetData/{ns}row/{ns}c"):
+            kind = cell.get("t")
+            value = cell.findtext(ns + "v", "")
+            if kind == "s":
+                index = int(value)
+                if not 0 <= index < len(strings):
+                    raise ArchiveError("invalid shared string index")
+                value = strings[index]
+            elif kind == "inlineStr":
+                inline = cell.find(ns + "is")
+                value = _rich_string(inline, ns) if inline is not None else ""
+            if value:
+                ref = cell.get("r")
+                yield f"{ref}: {value}" if ref else value
+
+
+def _chapters(pkg: _Package, chapter_text: Callable[[bytes], str]) -> Iterator[str]:
+    if "META-INF/encryption.xml" in pkg.entries:
+        raise ArchiveError("EPUB declares protected content", "INGEST_ARCHIVE_ENCRYPTED")
+    container = pkg.xml("META-INF/container.xml")
+    ref = container.find(f"{_CONTAINER}rootfiles/{_CONTAINER}rootfile")
+    if container.tag != _CONTAINER + "container" or ref is None:
+        raise ArchiveError("missing EPUB package document")
+    part = _target("", ref.get("full-path", ""))
+    book = pkg.xml(part)
+    spine = book.find(_OPF + "spine")
+    manifest = book.findall(f"{_OPF}manifest/{_OPF}item")
+    items = {item.get("id", ""): item for item in manifest}
+    if book.tag != _OPF + "package" or spine is None or "" in items or len(items) != len(manifest):
+        raise ArchiveError("invalid EPUB spine or manifest")
+    for entry in spine.findall(_OPF + "itemref"):
+        item = items.get(entry.get("idref", ""))
+        if item is None:
+            raise ArchiveError("missing EPUB spine item")
+        if item.get("media-type") in ("application/xhtml+xml", "text/html"):
+            yield chapter_text(pkg.read(_target(part, item.get("href", ""))))
+
+
+def archive_to_text(data: bytes, kind: str, chapter_text: Callable[[bytes], str]) -> str:
+    if kind in ("pptx", "xlsx") and data.startswith(bytes.fromhex("D0CF11E0A1B11AE1")):
+        raise ArchiveError(
+            "password-protected or legacy Office document", "INGEST_ARCHIVE_ENCRYPTED",
+        )
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            pkg = _Package(archive)
+            sections = (
+                _slides(pkg) if kind == "pptx" else _sheets(pkg) if kind == "xlsx"
+                else _chapters(pkg, chapter_text)
+            )
+            result = []
+            remaining = MAX_UPLOAD_BYTES
+            for section in sections:
+                remaining -= len(section) + 2
+                if remaining < 0:
+                    raise ArchiveError("extracted text exceeds 10 MiB", "INGEST_FILE_TOO_LARGE")
+                if section.strip():
+                    result.append(section)
+            return "\n\n".join(result)
+    except (
+        zipfile.BadZipFile, zlib.error, EOFError, ET.ParseError, LookupError, ValueError,
+    ) as exc:
+        raise ArchiveError(f"invalid {kind.upper()} archive or document metadata") from exc

@@ -1,0 +1,218 @@
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from io import BytesIO, StringIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+from zipfile import ZIP_DEFLATED, ZipFile
+
+from shoin.cli import main
+from shoin.ingest import IngestError, extract_file
+from shoin.pipeline import _NoEmbed
+from shoin.search import retrieve
+from shoin.store import Store
+
+_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+_PACKAGE = "http://schemas.openxmlformats.org/package/2006/relationships"
+_PPT = "http://schemas.openxmlformats.org/presentationml/2006/main"
+_DRAWING = "http://schemas.openxmlformats.org/drawingml/2006/main"
+_XLS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+
+
+def _zip(members: dict[str, str]) -> bytes:
+    with BytesIO() as output:
+        with ZipFile(output, "w", ZIP_DEFLATED) as archive:
+            for name, text in members.items():
+                archive.writestr(name, text)
+        return output.getvalue()
+
+
+def _rels(*links: tuple[str, str, str]) -> str:
+    return (
+        f'<Relationships xmlns="{_PACKAGE}">'
+        + "".join(
+            f'<Relationship Id="{ident}" Type="{_REL}/{kind}" Target="{target}"/>'
+            for ident, kind, target in links
+        )
+        + "</Relationships>"
+    )
+
+
+def sample_pptx() -> bytes:
+    def slide(text: str) -> str:
+        return (
+            f'<p:sld xmlns:p="{_PPT}" xmlns:a="{_DRAWING}"><p:cSld><p:spTree>'
+            f'<p:sp><p:txBody><a:p><a:r><a:t>{text}</a:t></a:r></a:p></p:txBody></p:sp>'
+            '</p:spTree></p:cSld></p:sld>'
+        )
+
+    return _zip({
+        "_rels/.rels": _rels(("main", "officeDocument", "ppt/presentation.xml")),
+        "ppt/presentation.xml": (
+            f'<p:presentation xmlns:p="{_PPT}" xmlns:r="{_REL}"><p:sldIdLst>'
+            '<p:sldId id="256" r:id="second"/><p:sldId id="257" r:id="first"/>'
+            '</p:sldIdLst></p:presentation>'
+        ),
+        "ppt/_rels/presentation.xml.rels": _rels(
+            ("first", "slide", "slides/slide1.xml"), ("second", "slide", "/ppt/slides/slide2.xml")
+        ),
+        "ppt/slides/slide1.xml": slide("連絡先は管理課です。"),
+        "ppt/slides/slide2.xml": slide("避難経路をご案内します。"),
+        "ppt/slides/_rels/slide2.xml.rels": _rels(
+            ("notes", "notesSlide", "../notesSlides/notesSlide7.xml")
+        ),
+        "ppt/notesSlides/notesSlide7.xml": (
+            f'<p:notes xmlns:p="{_PPT}" xmlns:a="{_DRAWING}"><p:cSld><p:spTree>'
+            '<p:sp><p:nvSpPr><p:nvPr><p:ph type="body"/></p:nvPr></p:nvSpPr>'
+            '<p:txBody><a:p><a:r><a:t>北階段を使います。</a:t></a:r></a:p></p:txBody></p:sp>'
+            '<p:sp><p:nvSpPr><p:nvPr><p:ph type="sldNum"/></p:nvPr></p:nvSpPr>'
+            '<p:txBody><a:p><a:r><a:t>不要なページ番号</a:t></a:r></a:p></p:txBody></p:sp>'
+            '</p:spTree></p:cSld></p:notes>'
+        ),
+    })
+
+
+def sample_xlsx() -> bytes:
+    return _zip({
+        "_rels/.rels": _rels(("main", "officeDocument", "xl/workbook.xml")),
+        "xl/workbook.xml": (
+            f'<workbook xmlns="{_XLS}" xmlns:r="{_REL}"><sheets>'
+            '<sheet name="備品台帳" sheetId="2" r:id="inventory"/>'
+            '<sheet name="保管場所" sheetId="1" r:id="location"/>'
+            '</sheets></workbook>'
+        ),
+        "xl/_rels/workbook.xml.rels": _rels(
+            ("location", "worksheet", "worksheets/sheet1.xml"),
+            ("inventory", "worksheet", "worksheets/sheet2.xml"),
+            ("strings", "sharedStrings", "sharedStrings.xml"),
+        ),
+        "xl/sharedStrings.xml": (
+            f'<sst xmlns="{_XLS}"><si><r><t>予備</t></r><r><t>電源</t></r>'
+            '<rPh sb="0" eb="2"><t>よび</t></rPh></si></sst>'
+        ),
+        "xl/worksheets/sheet2.xml": (
+            f'<worksheet xmlns="{_XLS}"><sheetData><row>'
+            '<c r="A1" t="s"><v>0</v></c>'
+            '<c r="C1"><f>2+2</f><v>9</v></c><c r="D1"><f>6+6</f></c>'
+            '</row></sheetData></worksheet>'
+        ),
+        "xl/worksheets/sheet1.xml": (
+            f'<worksheet xmlns="{_XLS}"><sheetData><row><c r="B1" t="inlineStr">'
+            '<is><t>中央倉庫</t></is></c></row></sheetData></worksheet>'
+        ),
+    })
+
+
+def sample_epub(
+    second: str = "開館時刻は午前九時です。", *, protected: bool = False,
+) -> bytes:
+    members = {
+        "mimetype": "application/epub+zip",
+        "META-INF/container.xml": (
+            '<container xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+            '<rootfiles><rootfile full-path="OPS/book.opf"'
+            ' media-type="application/oebps-package+xml"/></rootfiles></container>'
+        ),
+        "OPS/book.opf": (
+            '<package xmlns="http://www.idpf.org/2007/opf"><manifest>'
+            '<item id="a" media-type="application/xhtml+xml" href="text/a.xhtml"/>'
+            '<item id="b" media-type="application/xhtml+xml" href="text/b%20page.xhtml"/>'
+            '<item id="nav" media-type="application/xhtml+xml" href="navigation.xhtml"/>'
+            '</manifest><spine><itemref idref="b"/><itemref idref="a"/></spine></package>'
+        ),
+        "OPS/text/a.xhtml": (
+            '<html xmlns="http://www.w3.org/1999/xhtml"><body><p>蔵書は'
+            '<ruby>和紙<rp>（</rp><rt>わし</rt><rp>）</rp></ruby>で修復しました。'
+            '</p></body></html>'
+        ),
+        "OPS/text/b page.xhtml": (
+            f'<html xmlns="http://www.w3.org/1999/xhtml"><body><p>{second}</p></body></html>'
+        ),
+        "OPS/navigation.xhtml": "<html><body>索引には含めない</body></html>",
+    }
+    if protected:
+        members["META-INF/encryption.xml"] = "<encryption/>"
+    return _zip(members)
+
+
+class TestArchiveFormats(unittest.TestCase):
+    def test_extracts_japanese_text_in_document_order(self) -> None:
+        for ext, data, text in (
+            (
+                "pptx", sample_pptx(),
+                "避難経路をご案内します。\n\n北階段を使います。\n\n連絡先は管理課です。",
+            ),
+            (
+                "xlsx", sample_xlsx(),
+                "備品台帳\n\nA1: 予備電源\n\nC1: 9\n\n保管場所\n\nB1: 中央倉庫",
+            ),
+            ("epub", sample_epub(), "開館時刻は午前九時です。\n\n蔵書は和紙で修復しました。"),
+        ):
+            with self.subTest(ext=ext), TemporaryDirectory() as tmp:
+                path = Path(tmp) / f"資料.{ext}"
+                path.write_bytes(data)
+                result = extract_file(path)
+                self.assertEqual((result.kind, result.title, result.text), (ext, path.name, text))
+
+    def test_folder_import_and_watch_refresh(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = root / "index.sqlite3"
+            folder = root / "documents"
+            folder.mkdir()
+            (folder / "案内.pptx").write_bytes(sample_pptx())
+            (folder / "備品.xlsx").write_bytes(sample_xlsx())
+            book = folder / "蔵書.epub"
+            book.write_bytes(sample_epub())
+            with Store(db) as store:
+                nb = store.create_notebook("資料")
+            with redirect_stdout(StringIO()):
+                args = ["--db", str(db), "add", str(nb.id), str(folder)]
+                self.assertEqual(main(args, _NoEmbed()), 0)
+            with Store(db) as store:
+                cases = (("北階段", "pptx"), ("予備電源", "xlsx"), ("和紙で修復", "epub"))
+                for query, kind in cases:
+                    hit = retrieve(store, nb.id, query, k=1)[0]
+                    self.assertEqual(store.get_source(hit.source_id).kind, kind)
+                source_ids = [s.id for s in store.sources_for_notebook(nb.id)]
+            book.write_bytes(sample_epub("開館時刻は午前十時です。"))
+            with redirect_stdout(StringIO()):
+                self.assertEqual(
+                    main(["--db", str(db), "watch", str(nb.id), str(folder), "--once"], _NoEmbed()),
+                    0,
+                )
+            with Store(db) as store:
+                self.assertEqual([s.id for s in store.sources_for_notebook(nb.id)], source_ids)
+                hit = retrieve(store, nb.id, "午前十時", k=1)[0]
+                self.assertIn("開館時刻は午前十時です。", hit.text)
+
+    def test_rejects_corrupt_protected_and_oversized_archives(self) -> None:
+        for ext, data, code in (
+            ("pptx", b"not a zip", "INGEST_PARSE_FAILED"),
+            ("xlsx", bytes.fromhex("D0CF11E0A1B11AE1"), "INGEST_ARCHIVE_ENCRYPTED"),
+            ("epub", sample_epub(protected=True), "INGEST_ARCHIVE_ENCRYPTED"),
+            ("pptx", _zip({"_rels/.rels": "<!DOCTYPE example><example/>"}), "INGEST_PARSE_FAILED"),
+            ("epub", sample_epub("長文" * 2048), "INGEST_FILE_TOO_LARGE"),
+        ):
+            with self.subTest(ext=ext, code=code), TemporaryDirectory() as tmp:
+                path = Path(tmp) / f"資料.{ext}"
+                path.write_bytes(data)
+                with patch("shoin.archive.MAX_UPLOAD_BYTES", 2048):
+                    with self.assertRaises(IngestError) as ctx:
+                        extract_file(path)
+                self.assertEqual(ctx.exception.code, code)
+                self.assertIn(path.name, str(ctx.exception))
+
+    def test_direct_cli_import_mentions_corrupt_filename(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = root / "index.sqlite3"
+            path = root / "破損.xlsx"
+            path.write_bytes(b"not a zip")
+            with Store(db) as store:
+                nb = store.create_notebook("資料")
+            with redirect_stderr(StringIO()) as err:
+                args = ["--db", str(db), "add", str(nb.id), str(path)]
+                self.assertEqual(main(args, _NoEmbed()), 1)
+            self.assertIn(path.name, err.getvalue())
+            self.assertIn("INGEST_PARSE_FAILED", err.getvalue())
