@@ -16212,6 +16212,51 @@ class TestCLIMessagesList(unittest.TestCase):
         finally:
             os.unlink(db_file)
 
+    def test_messages_export_preserves_question_and_sparse_citation_labels(self) -> None:
+        import io
+        import os
+        from unittest.mock import patch
+
+        from shoin.cli import main
+        from shoin.store import Store
+
+        db_file = self._db()
+        try:
+            with Store(db_file) as store:
+                nb_id = store.create_notebook("引継ぎ").id
+                store.add_message(nb_id, "user", "本来の質問")
+                store.add_message(nb_id, "user", "並行して送った別の質問")
+                answer_id = store.add_answer(nb_id, "本来の質問", "25台 [S3]。[S9]", {
+                    "source_map": {"S1": "未引用", "S3": "棚卸表"},
+                    "source_contexts": {"S3": "Page 4"},
+                    "source_excerpts": {"S3": "予備機は20台。"},
+                    "numeric_mismatch": [3],
+                    "invalid": [9],
+                })
+                legacy_question = store.add_message(nb_id, "user", "旧形式の質問")
+                legacy_answer = store.add_message(nb_id, "assistant", "旧形式の回答")
+
+            cmd = ["--db", db_file, "messages", "export", str(nb_id)]
+            out = io.StringIO()
+            with patch("sys.stdout", out), patch.dict(os.environ, {"SHOIN_LANG": "ja"}):
+                self.assertEqual(main([*cmd, str(answer_id)]), 0)
+            text = out.getvalue()
+            for expected in ("本来の質問", "25台 [S3]。[S9]", "### [S3]", "棚卸表 (§ Page 4)",
+                             "予備機は20台。", "⚠数値が出典に無し: S3", "⚠検証失敗: S9"):
+                self.assertIn(expected, text)
+            for omitted in ("並行して送った別の質問", "未引用", "### [S9]"):
+                self.assertNotIn(omitted, text)
+            with patch("sys.stdout", io.StringIO()) as out:
+                self.assertEqual(main([*cmd, str(legacy_answer)]), 0)
+                self.assertIn("旧形式の質問", out.getvalue())
+            with patch("sys.stderr", io.StringIO()):
+                self.assertNotEqual(main([*cmd, str(legacy_question)]), 0)
+            with patch("sys.stdout") as out:
+                self.assertEqual(main([*cmd, str(answer_id), "--format", "docx"]), 0)
+                self.assertTrue(out.buffer.write.call_args.args[0].startswith(b"PK"))
+        finally:
+            os.unlink(db_file)
+
     def test_messages_list_empty_notebook_prints_hint(self) -> None:
         import io
         import os
@@ -17770,7 +17815,7 @@ _DYNAMIC_COMPILE_CATALOG = {
     "citation.py:670", "citation.py:674", "citation.py:686",
     "citation.py:687", "citation.py:724", "citation.py:737",
     "citation.py:1134", "citation.py:1541", "citation.py:1782",
-    "qa.py:268",  # Alternation of escaped query terms with fixed ASCII boundaries.
+    "qa.py:267",  # Alternation of escaped query terms with fixed ASCII boundaries.
     # +2 by the v0.2.750 import block (accel / sqlite3).
     "search.py:79",
     # shifted +153 by the v0.2.662 synonym-table block (952 -> 1105);
@@ -17791,6 +17836,7 @@ _DYNAMIC_COMPILE_CATALOG = {
 }
 _ERROR_CODE_CATALOG = {
     # store.py raises (StoreError)
+    "ANSWER_NOT_FOUND",
     "CHUNK_NOT_FOUND",
     "EMBEDDING_INVALID",
     # v0.2.654: trash restore refuses to merge over an occupied id.
@@ -20105,7 +20151,7 @@ class TestResidualGuards(unittest.TestCase):
                 "_EN_BIG", "_SCALE_FAMILIES", "_UNIT_ALIASES", "_ANT",
             },
             "cli.py": {"_STRINGS"},
-            "export.py": {"_STRINGS", "_BIB_ESC", "_RIS_TYPE"},
+            "export.py": {"_STRINGS", "_BIB_ESC", "_RIS_TYPE", "ANSWER_MIME"},
             "ingest.py": {"_EXT_KIND"},
             "qa.py": {"_STRINGS", "_QUERY_VEC_CACHE"},
             # v0.2.746: _TAIL_CHAR_CLASS — _tail()'s per-char branch-class
@@ -20117,7 +20163,7 @@ class TestResidualGuards(unittest.TestCase):
             # category as qa._QUERY_VEC_CACHE (immutable values, lock-
             # serialized check-and-evict for ThreadingHTTPServer).
             "search.py": {"_BIGRAM_CACHE"},
-            "server.py": {"_STRINGS", "_EXPORT_MIME", "_EXPORT_EXT"},
+            "server.py": {"_STRINGS", "_EXPORT_MIME", "_EXPORT_EXT", "_ANSWER_EXT"},
             "store.py": {"MIGRATIONS", "_NB_SETTING_BOUNDS"},
             "studio.py": {"_INSTRUCTIONS", "_STRINGS"},
         }
@@ -20166,9 +20212,8 @@ class TestResidualGuards(unittest.TestCase):
 
         1. Dynamic-execution / deserialization primitives — eval, exec,
            compile, __import__, globals()/locals() mutation, pickle,
-           marshal, subprocess/os.system/os.popen, ctypes. The only
-           permitted launch is the CLI's fixed, shell-free Piper audio
-           synthesis call; anything else is a new execution surface.
+           marshal, subprocess/os.system/os.popen, ctypes. Only the
+           shell-free Piper audio and bounded local OCR launch sites are allowed.
 
         2. Mutable default arguments — `def f(x=[], y={})` binds ONE list/
            dict shared across every call; the classic aliasing bug that
@@ -20214,6 +20259,7 @@ class TestResidualGuards(unittest.TestCase):
         expected_exit_sites = {"cli.py": 1, "__main__.py": 1}
         exit_sites: dict[str, int] = {}
         piper_calls = 0
+        ocr_calls = 0
         problems: list[str] = []
         n_funcs = 0
         for path in sorted(shoin_dir.glob("*.py")):
@@ -20226,7 +20272,7 @@ class TestResidualGuards(unittest.TestCase):
                 elif isinstance(node, ast.ImportFrom) and node.module:
                     imported.add(node.module.split(".")[0])
             bad_imports = imported & banned_mods
-            if path.name == "audio.py":
+            if path.name in ("audio.py", "ocr.py"):
                 bad_imports.discard("subprocess")
             if path.name == "encryption.py":
                 bad_imports.discard("warnings")  # reject getpass's echoed-input fallback
@@ -20272,6 +20318,16 @@ class TestResidualGuards(unittest.TestCase):
                                 )
                             ):
                                 piper_calls += 1
+                            elif (
+                                path.name == "ocr.py"
+                                and ast.unparse(node) == (
+                                    "subprocess.run(command, stdin=subprocess.DEVNULL, "
+                                    "stdout=stdout, stderr=subprocess.DEVNULL, "
+                                    "env=ocr_process_env(), "
+                                    "check=True, timeout=seconds)"
+                                )
+                            ):
+                                ocr_calls += 1
                             else:
                                 problems.append(
                                     f"{path.name}:{node.lineno}: {root_name}.{f.attr}()"
@@ -20311,6 +20367,7 @@ class TestResidualGuards(unittest.TestCase):
                     )
         self.assertEqual(problems, [], f"dangerous constructs: {problems}")
         self.assertEqual(piper_calls, 1)
+        self.assertEqual(ocr_calls, 1)
         self.assertEqual(
             exit_sites,
             expected_exit_sites,
@@ -20468,7 +20525,7 @@ class TestResidualGuards(unittest.TestCase):
 
         declared = _ERROR_CODE_CATALOG
         taxonomy = re.compile(
-            r"^(?:CHUNK|EMBEDDING|ENCRYPTION|INGEST|METHOD|NOTEBOOK|NOTE|ROUTE|"
+            r"^(?:ANSWER|CHUNK|EMBEDDING|ENCRYPTION|INGEST|METHOD|NOTEBOOK|NOTE|ROUTE|"
             r"SECURITY|SOURCE|STUDIO|SYSTEM|TRASH|VALIDATION)_[A-Z_]+$"
             # +TRASH family: undo-log archive rows are a first-class
             # resource (v0.2.654) — its TRASH_NOT_FOUND belongs to the
@@ -20533,6 +20590,7 @@ class TestResidualGuards(unittest.TestCase):
         tree = ast.parse(path.read_text(encoding="utf-8"))
         problems: list[str] = []
         n_sites = 0
+        route_ids = {"nb_id", "src_id", "message_id"}
 
         def safe_value(v: ast.expr) -> bool:
             if isinstance(v, ast.Constant):
@@ -20550,7 +20608,7 @@ class TestResidualGuards(unittest.TestCase):
                     and inner.func.id in {"len", "int"}
                 ):
                     return True  # integer output cannot contain CRLF
-                if isinstance(inner, ast.Name) and inner.id in {"nb_id", "src_id"}:
+                if isinstance(inner, ast.Name) and inner.id in route_ids:
                     return True  # route-regex ints
                 return False
             if isinstance(v, ast.Subscript):
@@ -20562,7 +20620,7 @@ class TestResidualGuards(unittest.TestCase):
                     if not isinstance(part, ast.FormattedValue):
                         continue
                     inner = part.value
-                    if isinstance(inner, ast.Name) and inner.id in {"nb_id", "src_id"}:
+                    if isinstance(inner, ast.Name) and inner.id in route_ids:
                         continue  # route-regex ints
                     if isinstance(inner, ast.Subscript):
                         continue  # closed lookup maps
@@ -21423,6 +21481,7 @@ class TestResidualGuards(unittest.TestCase):
             #     the setup wizard is the first writer of config.json, and
             #     ~/.config/shoin may not exist on a first run.
             "server.py": 3,  # upload staging and cleanup, plus private WAV staging
+            "ocr.py": 4,  # Staging directory, input, language list, and raster cleanup.
             "store.py": 7,   # mkdir x2 + os.open(O_CREAT,0600) x2 + os.chmod x3
                              # (init 4; backup_to dest-parent + fd + mode 3)
         }
@@ -21581,6 +21640,10 @@ class TestResidualGuards(unittest.TestCase):
             "archive.py": [
                 "(EOFError,ET.ParseError,LookupError,ValueError,zipfile.BadZipFile,zlib.error)",
             ],
+            "ocr.py": [
+                "FileNotFoundError", "subprocess.TimeoutExpired",
+                "(OSError,subprocess.CalledProcessError)", "OSError", "OSError", "OCRError",
+            ],
             "encryption.py": [
                 "FileNotFoundError", "ImportError", "(EOFError,getpass.GetPassWarning)",
                 "FileExistsError", "FileExistsError", "invalid_tag",
@@ -21662,6 +21725,7 @@ class TestResidualGuards(unittest.TestCase):
             "ingest.py": [
                 "(OSError,http.client.HTTPException)",
                 "ArchiveError",  # Map archive failures to filename-bearing ingest errors.
+                "OCRError", "OCRError",  # Keep native text or report the filename.
                 # Corrupt ZIP data or invalid XML maps to INGEST_PARSE_FAILED.
                 "(EOFError,ET.ParseError,LookupError,NotImplementedError,"
                 "ValueError,zipfile.BadZipFile,zlib.error)",
@@ -22002,11 +22066,12 @@ class TestResidualGuards(unittest.TestCase):
             ],
             "encryption.py": ["StoreError"] * 11,
             "evaluate.py": ["ValueError"] * 15,
-            "export.py": ["ValueError"],
+            "export.py": ["ValueError", "StoreError"],  # Invalid answer export format.
             # +1: _decode's binary guard (INGEST_BINARY) — v0.2.673.
             # +11: DOCX ZIP/XML limits, package structure, and encrypted input.
-            "ingest.py": ["IngestError"] * 42 + ["zlib.error", "RE-RAISE"],
+            "ingest.py": ["IngestError"] * 43 + ["zlib.error", "RE-RAISE", "RE-RAISE"],
             "archive.py": ["ArchiveError"] * 29,  # Package structure, size and protection guards.
+            "ocr.py": ["OCRError"] * 10 + ["first_error(ref)"],
              # +2: pdf_to_text's page-count + extracted-text bounds —
              #     PDF-internal amplification past the 10MB file cap
              #     (v0.2.716)
@@ -22083,7 +22148,8 @@ class TestResidualGuards(unittest.TestCase):
                 # same programmer-error builtin class, funnels into the
                 # coded boundary at every caller.
                 "ValueError",
-            ] + ["StoreError"] * 100,  # +2: import chunk seq/embedding_norm
+            ] + ["StoreError"] * 101,  # +1: missing or non-answer message lookup
+                                      # +2: import chunk seq/embedding_norm
                                       #     finiteness guards (v0.2.736)
                                       # +6: origin/sha256 writer bounds,
                                       #     _import_str field bound, blob
@@ -22849,6 +22915,7 @@ class TestResidualGuards(unittest.TestCase):
             # v0.2.652: index_source/ask latency spans (structured-log ms
             # fields) — monotonic durations, not clock reads.
             "pipeline.py": ["time.monotonic", "time.monotonic"],
+            "ocr.py": ["time.monotonic", "time.monotonic"],  # OCR deadline and time remaining.
             "qa.py": ["threading.Lock", "time.monotonic", "time.monotonic"],
             # v0.2.745: the bigram-LRU check-and-evict is serialized — same
             # bounded-cache pattern as qa.py's _QUERY_VEC_LOCK.
@@ -22983,6 +23050,7 @@ class TestResidualGuards(unittest.TestCase):
         }
         from_baseline = {
             "audio.py": ["pathlib.Path"],
+            "ocr.py": ["pathlib.Path"],
             "cli.py": ["pathlib.Path"],
             "config.py": ["pathlib.Path"],
             "encryption.py": ["pathlib.Path"],
@@ -23318,6 +23386,7 @@ class TestResidualGuards(unittest.TestCase):
         capability_dotted = {"http.client"}
         baseline = {
             "audio.py": ["http.client", "subprocess"],  # fixed loopback VOICEVOX / local Piper
+            "ocr.py": ["subprocess"],
             "ingest.py": ["http.client", "socket", "ssl"],
             "llm.py": ["http.client"],
         }

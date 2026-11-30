@@ -319,6 +319,14 @@ def ui_lang() -> str:
     return _get("SHOIN_LANG", "ja")
 
 
+def tesseract_binary() -> str:
+    return _get("SHOIN_TESSERACT", "tesseract") or "tesseract"
+
+
+def ocr_process_env() -> dict[str, str]:
+    return {**os.environ, "OMP_THREAD_LIMIT": "1"}
+
+
 def theme_css_path() -> Path:
     """User theme stylesheet, served verbatim at /api/theme.css (v0.2.643).
 

@@ -121,6 +121,12 @@ Web UI のファイル選択または `shoin add 1 ./資料.docx` で、Word の
 
 同じ方法で、PPTX のスライド本文と発表者ノート、XLSX のシート名とセル値、EPUB の章本文を取り込めます。XLSX の数式は評価せず、保存済みの結果がある場合だけ取り込みます。EPUB は読書順で、ルビは親文字のみを残します。画像、DRM・パスワード保護された文書は対象外です。
 
+### スキャンした PDF や画像を取り込む（オプション）
+
+ローカルの Tesseract と日本語・英語の学習データ（`jpn`・`eng`）があれば、PNG・JPEG と PDF のテキスト層がないページを OCR で取り込めます。Tesseract を PATH に追加するか、`SHOIN_TESSERACT` に実行ファイルのパスを指定してください。PDF には Poppler の `pdftoppm` も PATH に必要です。macOS での導入例は `brew install tesseract tesseract-lang poppler` です。Shoin はツールや学習データをダウンロードしません。
+
+ファイル選択または `shoin add 1 ./スキャン.pdf` で取り込めます。PDF の既存テキストは OCR しません。OCR は1ファイルにつき最大20ページ・60秒で、引用には `Page 2 (OCR)` のように実ページ番号が付きます。認識された文字や数字は原本で確認してください。未処理ページがあると警告されます。
+
 ### YouTube の字幕を取り込む
 
 YouTube Studio などから書き出した WebVTT (`.vtt`) ファイルを、Web UI の
@@ -155,6 +161,16 @@ VOICEVOX エンジン自身のローカル HTTP アクセスログには、読�
 Web UI で音声を取得するには、`shoin serve --piper-model ./voice.onnx` または
 `shoin serve --voicevox-speaker 3` で起動し、Studio の保存済みブリーフィングで
 **音声をダウンロード (WAV)** を選んでください。音声設定なしで起動した場合、ボタンは表示されません。
+
+### 回答を引用付きで保存する
+
+Web UI の回答の下から、その回答だけを **Markdown** または **Word (.docx)** で保存できます。質問、回答、引用検証の結果、`[S1]` などの番号に対応する資料名・ページまたは節・根拠の抜粋を含みます。抜粋は回答時の記録から取得するため、元資料を更新しても差し替わりません。古い回答では直前の質問を使用し、記録がなければ「記録なし」と表示します。Word 版はテキスト中心の文書です。
+
+```sh
+shoin messages list 1                              # assistant の回答 ID を確認
+shoin messages export 1 12 > report.md
+shoin messages export 1 12 --format docx > report.docx
+```
 
 ### 検索の挙動(日本語)
 

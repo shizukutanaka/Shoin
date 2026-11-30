@@ -2812,6 +2812,46 @@ console.log("ok")
         rc, out = _run_node(harness)
         self.assertEqual(rc, 0, out)
 
+    def test_answer_export_links_use_the_assistant_message_id(self) -> None:
+        if not shutil.which("node"):
+            self.skipTest("node not available; JS behavior check skipped")
+        src = _script()
+        harness = """
+import assert from "node:assert/strict";
+const node = () => ({children:[], dataset:{}, append(n){this.children.push(n);}});
+const el = (tag, cls, label) => ({...node(), tag, label});
+const t = key => key;
+const chat = {...node(), replaceChildren(){}};
+const $ = id => id === "#chat" ? chat : {};
+const cur = {id:2, messages:[
+  {id:10, role:"user", body:"質問"},
+  {id:11, role:"assistant", body:"回答 [S1]"},
+  {id:12, role:"assistant", body:""},
+]};
+const wraps = [];
+const addMsg = () => {
+  const parentElement = node();
+  wraps.push(parentElement);
+  return {parentElement};
+};
+const wireEarlierPager = () => {};
+""" + _js_block(src, "function appendAnswerExports") + "\n" + _js_block(
+            src, "function renderChatHistory",
+        ) + """
+renderChatHistory();
+assert.equal(wraps[0].children.length, 0);
+assert.equal(wraps[2].children.length, 0);
+const links = wraps[1].children[0].children;
+assert.deepEqual(links.map(a => [a.tag, a.href, a.download, a.dataset.i18n]), [
+  ["a", "/api/notebooks/2/messages/11/export?format=md", "answer-2-11.md", "chat.export_md"],
+  ["a", "/api/notebooks/2/messages/11/export?format=docx", "answer-2-11.docx", "chat.export_docx"],
+]);
+"""
+        rc, out = _run_node(harness)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("appendAnswerExports(wrap, nbId, j.message_id)", src)
+        self.assertIn("appendAnswerExports(bd.parentElement, nbId, last.id)", src)
+
     def test_render_notes_discloses_omitted_notes(self) -> None:
         """v0.2.409: GET /api/notebooks/{id} embeds at most NB_NOTES_LIMIT notes
         and reports notes_omitted. renderNotes must append the disclosure line

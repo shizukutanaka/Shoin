@@ -42,7 +42,7 @@ from .config import (
     ui_lang,
 )
 from .encryption import EncryptedIndex, create_encrypted, is_encrypted, open_encrypted
-from .export import FORMATS, export
+from .export import ANSWER_MIME, FORMATS, export, export_answer
 from .ingest import _EXT_KIND, IngestError
 from .llm import LLMClient, LLMError
 from .log import one_line as _one_line
@@ -198,7 +198,7 @@ _STRINGS: dict[str, dict[str, str]] = {
         "note.empty": "ノートがありません。`shoin note add <書院ID> <題> <本文>` で追加。",
         "add.dir_empty": (
             "✗ {path}: 対応形式のファイルがありません"
-            " (.txt/.csv/.md/.html/.pdf/.docx/.pptx/.xlsx/.epub/.vtt)"
+            " (.txt/.csv/.md/.html/.pdf/.docx/.pptx/.xlsx/.epub/.png/.jpg/.jpeg/.vtt)"
         ),
         "add.unchanged": "= {title}: 変更なし",
         "add.duplicate": "= {path}: 同一内容のソースが既にあります (skip)",
@@ -370,6 +370,7 @@ _STRINGS: dict[str, dict[str, str]] = {
         ),
         "help.messages": "チャット履歴管理",
         "help.messages.clear": "履歴クリア",
+        "help.messages.export": "回答1件を引用付きで出力",
         "help.add_source": "ソース追加(ファイル/フォルダ/URL)",
         "help.encrypt": "データベースの暗号化コピーを作成",
         "help.encrypt.empty": "既存データを移行せず空の暗号化データベースを作成",
@@ -510,7 +511,8 @@ _STRINGS: dict[str, dict[str, str]] = {
         "note.deleted": "Note deleted",
         "note.empty": "No notes. Add one with `shoin note add <notebook_id> <title> <body>`.",
         "add.dir_empty": (
-            "✗ {path}: no supported files (.txt/.csv/.md/.html/.pdf/.docx/.pptx/.xlsx/.epub/.vtt)"
+            "✗ {path}: no supported files"
+            " (.txt/.csv/.md/.html/.pdf/.docx/.pptx/.xlsx/.epub/.png/.jpg/.jpeg/.vtt)"
         ),
         "add.unchanged": "= {title}: unchanged",
         "add.duplicate": "= {path}: identical source already in notebook (skipped)",
@@ -679,6 +681,7 @@ _STRINGS: dict[str, dict[str, str]] = {
         ),
         "help.messages": "Manage chat history",
         "help.messages.clear": "Clear history",
+        "help.messages.export": "Export one answer with citations",
         "help.add_source": "Add sources (files/folders/URLs)",
         "help.encrypt": "Create an encrypted database copy",
         "help.encrypt.empty": "Create an empty encrypted database instead of migrating",
@@ -798,6 +801,10 @@ def _build_parser() -> argparse.ArgumentParser:
     msgs_list.add_argument("notebook_id", type=int)
     msgs_clear = msgssub.add_parser("clear", help=_t("help.messages.clear"))
     msgs_clear.add_argument("notebook_id", type=int)
+    msgs_export = msgssub.add_parser("export", help=_t("help.messages.export"))
+    msgs_export.add_argument("notebook_id", type=int)
+    msgs_export.add_argument("message_id", type=int)
+    msgs_export.add_argument("--format", choices=tuple(ANSWER_MIME), default="md")
 
     add = sub.add_parser("add", help=_t("help.add_source"))
     add.add_argument("notebook_id", type=int)
@@ -1829,6 +1836,12 @@ def _cmd_messages(store: Store, args: argparse.Namespace) -> int:
     elif action == "clear":
         store.clear_messages(int(args.notebook_id))
         print(_t("msg.cleared"))
+    elif action == "export":
+        body = export_answer(store, int(args.notebook_id), int(args.message_id), args.format)
+        if args.format == "md":
+            print(body.decode("utf-8"), end="")
+        else:
+            sys.stdout.buffer.write(body)
     return 0
 
 

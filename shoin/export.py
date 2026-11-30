@@ -1,14 +1,25 @@
-"""Notebook export: Markdown / BibTeX / RIS (REQ-104)."""
+"""Notebook and individual answer export (REQ-104)."""
 
 from __future__ import annotations
 
+import io
 import json
+import re
+import zipfile
+from xml.sax.saxutils import escape
 
-from .citation import COVERAGE_LOW, found_bits
+from .citation import COVERAGE_LOW, extract_citations, found_bits
 from .config import export_credit_enabled, ui_lang
-from .store import Source, Store
+from .store import Source, Store, StoreError
 
 _STRINGS: dict[str, dict[str, str]] = {
+    "answer_question": {"ja": "質問", "en": "Question"},
+    "answer_body": {"ja": "回答", "en": "Answer"},
+    "answer_status": {"ja": "引用検証", "en": "Citation verification"},
+    "answer_no_confirmation": {"ja": "確認結果なし", "en": "No verification result"},
+    "answer_refs": {"ja": "引用文献", "en": "References"},
+    "answer_no_refs": {"ja": "引用文献なし", "en": "No cited sources"},
+    "answer_missing": {"ja": "記録なし", "en": "Not recorded"},
     "sources_section": {"ja": "ソース", "en": "Sources"},
     "notes_section": {"ja": "ノート", "en": "Notes"},
     "studio_section": {"ja": "Studio出力", "en": "Studio Output"},
@@ -57,6 +68,10 @@ def _t(key: str) -> str:
     return _STRINGS[key].get(lang, _STRINGS[key]["en"])
 
 FORMATS = ("md", "bibtex", "ris")
+ANSWER_MIME = {
+    "md": "text/markdown; charset=utf-8",
+    "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+}
 
 
 def _status_line(report: dict[str, object]) -> str:
@@ -159,6 +174,101 @@ def _parse_report(raw: object) -> dict[str, object]:
     except (json.JSONDecodeError, ValueError):
         return {}
     return parsed if isinstance(parsed, dict) else {}
+
+
+def _answer_field(report: dict[str, object], field: str, label: str) -> str:
+    values = report.get(field)
+    value = values.get(label) if isinstance(values, dict) else None
+    return value if isinstance(value, str) else ""
+
+
+def _md_plain(text: str) -> str:
+    return re.sub(r"([\\`*_{}\[\]<>!~|&])", r"\\\1", text)
+
+
+def _answer_markdown(blocks: list[tuple[str, str]]) -> bytes:
+    lines = []
+    for kind, text in blocks:
+        if kind == "heading":
+            lines.append(f"## {text}")
+        elif kind == "reference":
+            lines.append(f"### {text}")
+        elif kind == "quote":
+            lines.append("\n".join("> " + _md_plain(line) for line in text.split("\n")))
+        else:
+            lines.append(text)
+    return ("\n\n".join(lines) + "\n").encode("utf-8")
+
+
+def _answer_docx(blocks: list[tuple[str, str]]) -> bytes:
+    paragraphs = []
+    for kind, text in blocks:
+        for line in text.splitlines() or [""]:
+            line = escape(re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]", "", line))
+            style = '<w:rPr><w:b/></w:rPr>' if kind in ("heading", "reference") else ""
+            indent = '<w:pPr><w:ind w:left="360"/></w:pPr>' if kind == "quote" else ""
+            paragraphs.append(
+                f'<w:p>{indent}<w:r>{style}<w:t xml:space="preserve">{line}</w:t></w:r></w:p>'
+            )
+    output = io.BytesIO()
+    with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as package:
+        package.writestr(
+            "[Content_Types].xml",
+            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.'
+            'relationships+xml"/><Override PartName="/word/document.xml" ContentType='
+            '"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
+            '</Types>',
+        )
+        package.writestr(
+            "_rels/.rels",
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/'
+            '2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>',
+        )
+        package.writestr(
+            "word/document.xml",
+            '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+            "<w:body>" + "".join(paragraphs) + "</w:body></w:document>",
+        )
+    return output.getvalue()
+
+
+def export_answer(store: Store, notebook_id: int, message_id: int, fmt: str = "md") -> bytes:
+    if fmt not in ANSWER_MIME:
+        raise StoreError(
+            "VALIDATION_FIELD_FORMAT_INVALID", f"format must be one of {tuple(ANSWER_MIME)}",
+        )
+    row, legacy_question = store.get_answer(notebook_id, message_id)
+    answer = str(row["body"])
+    report = _parse_report(row["citation_report"])
+    question = report.get("answer_question")
+    if not isinstance(question, str):
+        question = legacy_question or _t("answer_missing")
+    blocks = [
+        ("heading", _t("answer_question")),
+        ("quote", question),
+        ("heading", _t("answer_body")),
+        ("body", answer),
+        ("heading", _t("answer_status")),
+        ("quote", _status_line(report) or _t("answer_no_confirmation")),
+        ("heading", _t("answer_refs")),
+    ]
+    references = 0
+    for number in extract_citations(answer):
+        label = f"S{number}"
+        title = _answer_field(report, "source_map", label)
+        if not title:
+            continue
+        references += 1
+        blocks.append(("reference", f"[{label}]"))
+        section = _answer_field(report, "source_contexts", label)
+        blocks.append(("quote", f"{title} (§ {section})" if section else title))
+        excerpt = _answer_field(report, "source_excerpts", label)
+        blocks.append(("quote", excerpt or _t("answer_missing")))
+    if not references:
+        blocks.append(("quote", _t("answer_no_refs")))
+    return _answer_markdown(blocks) if fmt == "md" else _answer_docx(blocks)
 
 
 def _legend(report: dict[str, object]) -> str:

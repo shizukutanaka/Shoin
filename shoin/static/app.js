@@ -38,6 +38,7 @@ const I18N = {
     "reindex.head":"埋め込み","reindex.btn":"埋め込みを再構築",
     "reindex.hint":"埋め込みモデル変更後に再構築する",
     "reindex.ok":"{n}/{total} チャンクを再埋め込みしました",
+    "chat.export_md":"回答を Markdown で保存","chat.export_docx":"回答を Word で保存",
     "viewer.excerpt":"参照箇所","viewer.full_src":"ソース全文を表示","viewer.section":"節:","viewer.cited_chunk":"引用箇所","viewer.match_label":"検出:","viewer.match_fts":"全文","viewer.match_vec":"意味","viewer.match_lex":"語彙",
     "src.refresh":"更新","src.refresh.ok":"ソースを更新しました",
     "src.rename":"タイトルを編集","src.rename.ok":"タイトルを変更しました",
@@ -53,6 +54,9 @@ const I18N = {
     "search.open":"横断検索","search.title":"すべての書院を検索","search.placeholder":"資料のキーワード…",
     "search.submit":"検索","search.loading":"検索中…","search.empty":"一致する資料がありません。",
     "search.error":"検索できませんでした。もう一度お試しください。","search.notebook":"書院を開く",
+    "err.upload.ingest_ocr_failed":"ローカル OCR で読み取れませんでした。",
+    "err.upload.ingest_ocr_setup":"Tesseract と jpn・eng 学習データをローカルに入れ、PATH に追加するか SHOIN_TESSERACT を設定してください。PDF には Poppler の pdftoppm も PATH に追加してください。",
+    "err.upload.ingest_ocr_timeout":"ローカル OCR が制限時間に達しました。",
     "err.upload.ingest_fetch_failed":"アップロードしたファイルを読み込めませんでした。",
     "err.upload.ingest_file_too_large":"ファイルが取込上限を超えています。",
     "err.upload.ingest_notebook_full":"書院の資料本文が上限に達しています。",
@@ -103,6 +107,7 @@ const I18N = {
     "reindex.head":"Embeddings","reindex.btn":"Rebuild embeddings",
     "reindex.hint":"Rebuild after changing the embedding model",
     "reindex.ok":"Re-embedded {n}/{total} chunks",
+    "chat.export_md":"Save answer as Markdown","chat.export_docx":"Save answer as Word",
     "viewer.excerpt":"Supporting passage","viewer.full_src":"View full source","viewer.section":"Section:","viewer.cited_chunk":"cited here","viewer.match_label":"found:","viewer.match_fts":"full-text","viewer.match_vec":"semantic","viewer.match_lex":"lexical",
     "src.refresh":"Refresh","src.refresh.ok":"Source refreshed",
     "src.rename":"Edit title","src.rename.ok":"Title updated",
@@ -118,6 +123,9 @@ const I18N = {
     "search.open":"Search","search.title":"Search all notebooks","search.placeholder":"Keywords in sources…",
     "search.submit":"Search","search.loading":"Searching…","search.empty":"No matching sources.",
     "search.error":"Could not search. Please try again.","search.notebook":"Open notebook",
+    "err.upload.ingest_ocr_failed":"Local OCR could not read this document.",
+    "err.upload.ingest_ocr_setup":"Install Tesseract with jpn and eng data and add it to PATH or set SHOIN_TESSERACT. For PDFs, also add Poppler's pdftoppm to PATH.",
+    "err.upload.ingest_ocr_timeout":"Local OCR reached the time limit.",
     "err.upload.ingest_fetch_failed":"The uploaded file could not be read.",
     "err.upload.ingest_file_too_large":"This file exceeds the import limits.",
     "err.upload.ingest_notebook_full":"This notebook has reached its source text limit.",
@@ -926,6 +934,18 @@ function addMsg(role, body, report){
   $("#chat").scrollTop = $("#chat").scrollHeight;
   return bd;
 }
+function appendAnswerExports(wrap, notebookId, messageId){
+  const links = el("div","cites", null);
+  for (const format of ["md", "docx"]){
+    const key = "chat.export_" + format;
+    const link = el("a", "btn", t(key));
+    link.dataset.i18n = key;
+    link.href = `/api/notebooks/${notebookId}/messages/${messageId}/export?format=${format}`;
+    link.download = `answer-${notebookId}-${messageId}.${format}`;
+    links.append(link);
+  }
+  wrap.append(links);
+}
 function renderChatHistory(){
   $("#degBadge").hidden = true;
   $("#chat").replaceChildren();
@@ -938,7 +958,10 @@ function renderChatHistory(){
         `/api/notebooks/${cur.id}/messages?offset=${cur.messages.length}`)).json();
       return {arr: cur.messages, rows: pj.messages || [], total: pj.total};
     });
-  (cur.messages||[]).forEach(m=>addMsg(m.role==="user"?"user":"ai", m.body, m.report));
+  (cur.messages||[]).forEach(m=>{
+    const body = addMsg(m.role==="user"?"user":"ai", m.body, m.report);
+    if (m.role==="assistant" && m.body && m.id) appendAnswerExports(body.parentElement, cur.id, m.id);
+  });
   const hasChat = (cur.messages||[]).length > 0;
   $("#chatEmpty").hidden = hasChat;
   $("#clearChat").hidden = !hasChat;
@@ -1091,6 +1114,7 @@ $("#askForm").onsubmit = async e=>{
           const wrap = bd.parentElement, c = el("div","cites");
           reportBadges(c, rpt);
           if (c.children.length) wrap.append(c);
+          if (j.message_id && acc) appendAnswerExports(wrap, nbId, j.message_id);
           $("#chat").scrollTop = $("#chat").scrollHeight;
         }
         else if (ev==="error"){
@@ -1121,6 +1145,7 @@ $("#askForm").onsubmit = async e=>{
             renderWithSeals(bd, acc, last.report || null);
             const c = el("div","cites"); reportBadges(c, last.report || {});
             if (c.children.length) bd.parentElement.append(c);
+            if (last.id && acc) appendAnswerExports(bd.parentElement, nbId, last.id);
             $("#degBadge").hidden = !(last.report && last.report.degraded);
             restored = true;
           }

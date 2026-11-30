@@ -8,7 +8,6 @@ defense). Degrades to a search-only answer when the LLM is unreachable.
 
 from __future__ import annotations
 
-import json
 import re
 import sqlite3
 import sys
@@ -1044,7 +1043,7 @@ def ask(
                 answer = Answer(text, hits, report, degraded=True)
 
         if persist:
-            store.add_message(notebook_id, "assistant", answer.text, json.dumps(answer.report))
+            store.add_answer(notebook_id, question, answer.text, answer.report)
     except Exception:
         # Catch-all by contract, not by accident: every failure escaping
         # ask() — coded or not — is a real usage failure worth one counter

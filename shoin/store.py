@@ -17,7 +17,7 @@ import os
 import sqlite3
 import time
 import unicodedata
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -49,7 +49,14 @@ STUDIO_KINDS = ("briefing", "study_guide", "faq", "timeline", "mindmap")
 # guards writes on it for the same reason as STUDIO_KINDS — export's RIS TY
 # mapping (_RIS_TYPE), the md legend, and the UI badge all consume kind, so a
 # typo'd literal silently degrades exported citations and the source list.
-SOURCE_KINDS = ("txt", "csv", "md", "html", "pdf", "docx", "pptx", "xlsx", "epub", "vtt", "url")
+SOURCE_KINDS = (
+    "txt", "csv", "md", "html", "pdf", "docx", "pptx", "xlsx", "epub", "png", "jpeg", "vtt", "url",
+)
+
+
+def page_chunk_context(title: str, page: str) -> str:
+    title = title.strip()[:_MAX_CONTEXT_CHARS - len(page) - len(" > ")].rstrip()
+    return f"{title} > {page}" if title else page
 
 # Settings-table key prefix for the usage counters written by bump_metrics —
 # the prefix is what usage_metrics scans for, and it keeps product counters
@@ -2191,7 +2198,14 @@ class Store:
         ).fetchall()
         for r in rows:
             ctx = str(r["context"])
-            if ctx == old_title:
+            page = ctx.rpartition(" > ")[2]
+            number = page[5:].removesuffix(" (OCR)")
+            if (
+                page.startswith("Page ") and number and all("0" <= c <= "9" for c in number)
+                and ctx == page_chunk_context(old_title, page)
+            ):
+                new_ctx = page_chunk_context(new_title, page)
+            elif ctx == old_title:
                 new_ctx = new_title
             elif ctx.startswith(prefix):
                 new_ctx = f"{new_title} > {ctx[len(prefix):]}"
@@ -3070,6 +3084,32 @@ class Store:
                 f"notebook {notebook_id} was deleted during message insertion",
             ) from e
         return int(cur.lastrowid or 0)
+
+    def add_answer(
+        self, notebook_id: int, question: str, body: str, report: Mapping[str, object]
+    ) -> int:
+        return self.add_message(
+            notebook_id, "assistant", body, json.dumps({**report, "answer_question": question})
+        )
+
+    def get_answer(
+        self, notebook_id: int, message_id: int
+    ) -> tuple[sqlite3.Row, str]:
+        with self.read_snapshot():
+            self.get_notebook(notebook_id)
+            row = self.conn.execute(
+                "SELECT body, citation_report FROM messages"
+                " WHERE notebook_id=? AND id=? AND role='assistant' AND body<>''",
+                (notebook_id, message_id),
+            ).fetchone()
+            if row is None:
+                raise StoreError("ANSWER_NOT_FOUND", f"answer {message_id} not found")
+            previous = self.conn.execute(
+                "SELECT role, body FROM messages WHERE notebook_id=? AND id<?"
+                " ORDER BY id DESC LIMIT 1",
+                (notebook_id, message_id),
+            ).fetchone()
+        return row, str(previous["body"]) if previous and previous["role"] == "user" else ""
 
     def count_messages(self, notebook_id: int) -> int:
         row = self.conn.execute(

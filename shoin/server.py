@@ -58,7 +58,7 @@ from .config import (
     theme_css_path,
     ui_lang,
 )
-from .export import FORMATS, export
+from .export import ANSWER_MIME, FORMATS, export, export_answer
 from .ingest import IngestError
 from .llm import LLMClient, LLMError
 from .pipeline import (
@@ -150,6 +150,7 @@ _EXPORT_MIME = {
 }
 # BibTeX files are universally expected to have the .bib extension, not .bibtex.
 _EXPORT_EXT = {"md": "md", "bibtex": "bib", "ris": "ris"}
+_ANSWER_EXT = {fmt: fmt for fmt in ANSWER_MIME}
 
 
 def _check_utf8(key: str, value: str) -> None:
@@ -612,6 +613,7 @@ class _Handler(BaseHTTPRequestHandler):
         ("POST", r"^/api/notebooks/(\d+)/merge$", "nb_merge"),
         ("POST", r"^/api/notebooks/import$", "nb_import"),
         ("GET", r"^/api/notebooks/(\d+)/messages$", "nb_messages"),
+        ("GET", r"^/api/notebooks/(\d+)/messages/(\d+)/export$", "answer_export"),
         ("GET", r"^/api/notebooks/(\d+)/notes$", "nb_notes"),
         ("GET", r"^/api/notebooks/(\d+)/sources$", "nb_sources"),
         ("POST", r"^/api/notebooks/(\d+)/sources$", "src_add"),
@@ -1137,6 +1139,12 @@ class _Handler(BaseHTTPRequestHandler):
                 "INGEST_FETCH_FAILED": "The uploaded file could not be read.",
                 "INGEST_FILE_TOO_LARGE": "This file exceeds the import limits.",
                 "INGEST_NOTEBOOK_FULL": "This notebook has reached its source text limit.",
+                "INGEST_OCR_FAILED": "Local OCR could not read this document.",
+                "INGEST_OCR_SETUP": (
+                    "Install Tesseract with jpn and eng data and add it to PATH or set"
+                    " SHOIN_TESSERACT. For PDFs, also add Poppler's pdftoppm to PATH."
+                ),
+                "INGEST_OCR_TIMEOUT": "Local OCR reached the time limit.",
                 "INGEST_PARSE_FAILED": "The file could not be parsed.",
                 "INGEST_PDF_SUPPORT_MISSING": "PDF support is not installed.",
                 "INGEST_UNSUPPORTED_FORMAT": "This file format is not supported.",
@@ -1479,6 +1487,22 @@ class _Handler(BaseHTTPRequestHandler):
             store.delete_note(note_id)
         self._json({"deleted": note_id})
 
+    def _h_answer_export(self, nb_id: int, message_id: int) -> None:
+        fmt = (self._query.get("format") or ["md"])[0]
+        with Store(self.db) as store:
+            body = export_answer(store, nb_id, message_id, fmt)
+        self._headers(
+            200,
+            ANSWER_MIME[fmt],
+            {
+                "Content-Length": str(len(body)),
+                "Content-Disposition": (
+                    f'attachment; filename="answer-{nb_id}-{message_id}.{_ANSWER_EXT[fmt]}"'
+                ),
+            },
+        )
+        self.wfile.write(body)
+
     def _h_export(self, nb_id: int) -> None:
         fmt = (self._query.get("format") or ["md"])[0]
         if fmt == "tree":
@@ -1752,16 +1776,19 @@ class _Handler(BaseHTTPRequestHandler):
             if not hits:
                 no_hit = _qa_t("no_hit")
                 report = make_report(no_hit, [])
+                message_id = None
+                try:
+                    message_id = store.add_answer(nb_id, question, no_hit, report)
+                except Exception:
+                    pass  # notebook deleted or DB error; still finish the stream
                 try:
                     self._sse("meta", {"sources": []})
                     self._sse("delta", {"text": no_hit})
-                    self._sse("done", {"report": dict(report), "degraded": False})
+                    self._sse("done", {
+                        "report": dict(report), "degraded": False, "message_id": message_id,
+                    })
                 except ConnectionError:
-                    pass  # client disconnected; still persist the assistant message below
-                try:
-                    store.add_message(nb_id, "assistant", no_hit, json.dumps(report))
-                except Exception:
-                    pass  # post-SSE persist: notebook deleted or DB error; stream already clean
+                    pass
                 return
 
             try:
@@ -1874,11 +1901,6 @@ class _Handler(BaseHTTPRequestHandler):
             # it like degraded so a clipped answer is not shown as complete.
             if truncated:
                 report["truncated"] = True
-            if not client_gone:
-                try:
-                    self._sse("done", {"report": dict(report), "degraded": degraded})
-                except ConnectionError:
-                    pass
             # Always persist the assistant message — even when full="" (zero-token LLM
             # response, e.g. reasoning models that emit no content, or client disconnect
             # before any tokens).  An empty assistant message is preferable to leaving
@@ -1886,10 +1908,18 @@ class _Handler(BaseHTTPRequestHandler):
             # turns, but list_messages() (page-reload) shows them as unanswered questions.
             # This matches the meta-send disconnect path (lines above) and the
             # build_context error path that both persist empty assistant messages.
+            message_id = None
             try:
-                store.add_message(nb_id, "assistant", full, json.dumps(report))
+                message_id = store.add_answer(nb_id, question, full, report)
             except Exception:
-                pass  # post-SSE persist: notebook deleted or DB error; stream already clean
+                pass  # notebook deleted or DB error; still finish the stream
+            if not client_gone:
+                try:
+                    self._sse("done", {
+                        "report": dict(report), "degraded": degraded, "message_id": message_id,
+                    })
+                except ConnectionError:
+                    pass
 
 
 def make_server(
