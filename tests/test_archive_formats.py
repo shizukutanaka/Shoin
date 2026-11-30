@@ -103,6 +103,24 @@ def sample_xlsx() -> bytes:
     })
 
 
+def _epub_with_protection(*records: tuple[str, str], font_href: str = "fonts/和文.otf") -> bytes:
+    with ZipFile(BytesIO(sample_epub())) as book:
+        members = {name: book.read(name).decode() for name in book.namelist()}
+    font = f'<item id="font" media-type="font/otf" href="{font_href}"/>'
+    members["OPS/book.opf"] = members["OPS/book.opf"].replace("</manifest>", font + "</manifest>")
+    members["OPS/fonts/和文.otf"] = "unused bundled font"
+    entries = [
+        f'<e:EncryptedData><e:EncryptionMethod Algorithm="{algorithm}"/>'
+        f'<e:CipherData><e:CipherReference URI="{path}"/></e:CipherData></e:EncryptedData>'
+        for algorithm, path in records
+    ]
+    members["META-INF/encryption.xml"] = (
+        '<encryption xmlns="urn:oasis:names:tc:opendocument:xmlns:container"'
+        ' xmlns:e="http://www.w3.org/2001/04/xmlenc#">' + "".join(entries) + "</encryption>"
+    )
+    return _zip(members)
+
+
 def sample_epub(
     second: str = "開館時刻は午前九時です。", *, protected: bool = False,
 ) -> bytes:
@@ -136,6 +154,44 @@ def sample_epub(
 
 
 class TestArchiveFormats(unittest.TestCase):
+    def test_epub_with_obfuscated_japanese_font_imports_readable_chapters(self) -> None:
+        target = "OPS/fonts/%E5%92%8C%E6%96%87.otf"
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "館内手順.epub"
+            path.write_bytes(sample_epub())
+            expected = extract_file(path).text
+            for algorithm in ("http://www.idpf.org/2008/embedding", "http://ns.adobe.com/pdf/enc#RC"):
+                with self.subTest(algorithm=algorithm):
+                    path.write_bytes(_epub_with_protection((algorithm, target)))
+                    self.assertEqual(extract_file(path).text, expected)
+
+            db = str(Path(tmp) / "index.sqlite3")
+            with Store(db) as store:
+                nb = store.create_notebook("図書館").id
+            with redirect_stdout(StringIO()):
+                self.assertEqual(main(["--db", db, "add", str(nb), str(path)], _NoEmbed()), 0)
+            with Store(db) as store:
+                hit = retrieve(store, nb, "和紙で修復", k=1)[0]
+                self.assertIn("蔵書は和紙で修復しました。", hit.text)
+
+    def test_epub_with_protected_chapter_or_unknown_method_is_still_rejected(self) -> None:
+        font_algorithm = "http://www.idpf.org/2008/embedding"
+        chapter = "OPS/text/a.xhtml"
+        font = "OPS/fonts/%E5%92%8C%E6%96%87.otf"
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "保護された本.epub"
+            cases = (
+                (((font_algorithm, font), (font_algorithm, chapter)), "fonts/和文.otf"),
+                ((("http://www.w3.org/2001/04/xmlenc#aes128-cbc", font),), "fonts/和文.otf"),
+                (((font_algorithm, chapter),), "text/a.xhtml"),
+            )
+            for records, href in cases:
+                with self.subTest(records=records, href=href):
+                    path.write_bytes(_epub_with_protection(*records, font_href=href))
+                    with self.assertRaises(IngestError) as ctx:
+                        extract_file(path)
+                    self.assertEqual(ctx.exception.code, "INGEST_ARCHIVE_ENCRYPTED")
+
     def test_extracts_japanese_text_in_document_order(self) -> None:
         for ext, data, text in (
             (
