@@ -203,14 +203,14 @@ query → [BM25 (FTS5)] ─┐          ※原クエリ+LLM書換の複数phrasi
 根拠: hallucinated attributionは機械検出可能(arXiv:2412.18004)、answer-level指標はpartial failureを隠すためclaim-level検証が必要。
 
 1. **範囲チェック**: 生成完了後 `\[S(\d+)\]` を全抽出、実在ソース数 n と照合 → 範囲外引用を `invalid` としてフラグ
-2. **根拠確認**: 引用文とソース本文の文字bigram重複が閾値(0.30)以上なら `confirmed`
-3. **誤帰属検出**: 引用文が引用元ではなく**別の**ソースに強く一致(gap 0.20以上)する場合 `misattributed` としてフラグ + 最尤の正出典を `misattributed_suggested` で提示
+2. **根拠確認**: 同じ引用番号に警告がなく、正規化した引用文がソース本文に連続して現れるか、英語の短縮形・字形・文頭の日付の読点や日本語の文末の敬体/常体などの違いだけで出典の一文と一致する場合に `confirmed`。文言の一致は意味の正しさの保証ではなく、言い換えは一致しないだけで誤りとしない
+3. **誤帰属検出**: 引用文が引用元にはなく**別の**ソースの文に一致する場合、または別のソースとの文字bigram重複が閾値(0.30)と差分(0.20)を満たす場合、`misattributed` としてフラグ + 候補を `misattributed_suggested` で提示
 4. **無出典断定検出**: 引用が一切ない断定文を `uncited` としてフラグ。出典内一致する文は引用欠落 `uncited_supported` として区別し最尤出典を `uncited_supported_source` で提示。「ソースに記載なし」等の明示的免責文・構造行・列挙導入・フェンス/インデントコードは除外
    - マーカー帰属規約(v0.2.576-583): 文splitで断片先頭に落ちた `[S#]` run は自断片でなく直前claimへ帰属(全検査で `_leading_markers` 経路に統一)、断片末尾の未被覆面(最終マーカー以降のclaim)も評価対象、前向き熟語(によると/によれば/では)は先頭空白を許容し束縛済みclaimは重複フラグしない、中断片の熟語束縛(`A[S1]によるとB`)は帰属が曖昧なため沈黙原則で断片ごと黙止。同一S番号が先行マーカーと後続マーカーの両方で出現する形状(`[S1] B [S1]`)はlead claimとsegment出現のunionで評価——`n in lead`短絡で後続出現の誤帰属・捏造数値・単位不一致・引用不一致・否定反転が全検査を回避する経路を閉塞(v0.2.601)
 5. **数値一致** `numeric_mismatch`: 出典に無い数値の主張を検出。倍率/漢数字/英数詞/歩合/率表記/同族単位換算/元号(令和6年≡2024年)を展開して等価値は非フラグ。小数の末尾を省いた表記（63.5% → 63%）は許容するが、数値の一部分が一致するだけでは根拠としない（125人 → 25人は警告）。文言が似ていても、数値警告のある引用は根拠確認済みとしない
-6. **逐語引用** `quote_mismatch`: 「…」/"…" の引用が**別の**ソースに逐語一致=誤帰属の文字列証明。引用元自身の言い換えに引用符を被せた改竄引用も検出
-7. **単位一致** `unit_mismatch`: 数値は出典にあるが単位が非互換(100km vs 100m等)
-8. **否定反転** `negation_mismatch`: 出典文言を極性反転/反義語・程度語すり替えた主張
+6. **逐語引用** `quote_mismatch`: 「…」/"…"/“…” の引用が**別の**ソースに逐語一致=誤帰属の文字列証明。引用元自身の言い換えに引用符を被せた改竄引用も検出
+7. **単位一致** `unit_mismatch`: 数値は出典にあるが単位が非互換(100 km vs 100 m、100 m vs 100 mm 等)。既知の単位では数値との間の空白を許容
+8. **否定反転** `negation_mismatch`: 出典文言を極性反転/反義語・程度語すり替えた主張。英語の without は文全体の否定とはみなさず、同じ文言で with と入れ替わった場合に検出
 9. **自己矛盾** `self_contradiction`: 同一回答内(および history= でターン横断)の極性矛盾
 10. **繰返し退化** `degenerate`: 回答内の逐語≥3回反復——小規模LLM特有のループ失敗
 11. `citation_report`: `{cited, invalid, coverage, source_map, source_id_map, confirmed, misattributed(+misattributed_suggested), uncited(+uncited_supported, +uncited_supported_source), numeric_mismatch, quote_mismatch, unit_mismatch, negation_mismatch, self_contradiction, degenerate, degraded, truncated, source_excerpts, source_contexts, source_chunk_ids, source_detail}`。`truncated`はLLM応答の`finish_reason="length"`(トークン上限での停止)を写す生成側シグナル(検査ではない)。集約スコアは持たない(同義語言い換えと誤帰属を字句信号だけでは区別できないため、確信できる場合のみ提示)

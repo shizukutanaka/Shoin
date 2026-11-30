@@ -8328,6 +8328,21 @@ class TestUnitMismatches(unittest.TestCase):
         text = "採用率は63%だった。[S1]"
         self.assertEqual(unit_mismatches(text, {1: "採用率は63%だった。"}), [])
 
+    def test_known_spaced_units_and_distinct_prefix_units(self) -> None:
+        from shoin.citation import unit_mismatches
+
+        for claim, source, expected in (
+            ("100 km", "100 m", [1]),
+            ("100 m", "100 mm", [1]),
+            ("100 km", "100km", []),
+            ("100 m", "100 participants", []),
+        ):
+            with self.subTest(claim=claim, source=source):
+                self.assertEqual(
+                    unit_mismatches(f"The measured value was {claim} [S1].", {1: source}),
+                    expected,
+                )
+
     def test_magnitude_counter_swap_flagged(self) -> None:
         """100億円 vs 100万円 — a real 1000× error, not a unit spelling variant."""
         from shoin.citation import unit_mismatches
@@ -8526,6 +8541,19 @@ class TestQuoteMismatches(unittest.TestCase):
         text = "売上は100億円だった[S1]、そして「従業員数は40人だった」と引用している[S2]。"
         self.assertEqual(quote_mismatches(text, sources), [2])
 
+    def test_typographic_quotes_checked_like_ascii_quotes(self) -> None:
+        from shoin.citation import quote_mismatches
+
+        source = {1: 'The director said "the revised schedule is provisional".'}
+        for ending, expected in (("final", [1]), ("provisional", [])):
+            with self.subTest(ending=ending):
+                self.assertEqual(
+                    quote_mismatches(
+                        f"The director said “the revised schedule is {ending}” [S1].", source
+                    ),
+                    expected,
+                )
+
     def test_doctored_quote_cited_source(self) -> None:
         """v0.2.199: a ≥12-char span sharing ≥60% bigrams with the CITED source
         while matching none verbatim is a paraphrase wearing quotes — flag."""
@@ -8684,6 +8712,17 @@ class TestNegationMismatches(unittest.TestCase):
         sources = {1: "the feature can process large datasets."}
         text = "the feature cannot process large datasets [S1]."
         self.assertEqual(negation_mismatches(text, sources), [1])
+
+    def test_without_does_not_negate_a_paraphrased_predicate(self) -> None:
+        from shoin.citation import negation_mismatches, self_contradictions
+
+        claim = "The device charges without a cable [S1]."
+        self.assertEqual(
+            negation_mismatches(claim, {1: "The device supports wireless charging."}), []
+        )
+        source = "The device charges with a cable."
+        self.assertEqual(negation_mismatches(claim, {1: source}), [1])
+        self.assertEqual(self_contradictions(f"{source} {claim}"), [claim])
 
     def test_english_curly_apostrophe_contraction_counts(self) -> None:
         """v0.2.547: typographically correct LLM output uses U+2019 — NFKC
@@ -9381,6 +9420,57 @@ class TestUncitedSentences(unittest.TestCase):
         )
         # Both stay in `uncited` — the split annotates, it does not remove.
         self.assertEqual(len(report["uncited"]), 2)
+
+    def test_report_does_not_confirm_overlapping_but_changed_claims(self) -> None:
+        from shoin.citation import make_report
+
+        for claim, body in (
+            ("Paris is the capital of Germany", "Berlin is the capital of Germany."),
+            ("大阪市は日本の首都である", "東京都は日本の首都である。"),
+            ("All patients reported headaches", "Some patients reported headaches."),
+            ("全ての患者が治療後に頭痛を報告した", "一部の患者が治療後に頭痛を報告した。"),
+            ("The facility opened on 2024-12-10", "The facility opened on 2024-10-12."),
+            ("The trial included 7 sites", "The trial included 8 sites."),
+            ("The temperature was -12°C", "The temperature was 12°C."),
+        ):
+            with self.subTest(claim=claim):
+                cited = make_report(f"{claim} [S1].", ["Doc"], source_bodies=[body])
+                self.assertEqual(cited["confirmed"], [])
+                uncited = make_report(f"{claim}。", ["Doc"], source_bodies=[body])
+                self.assertEqual(uncited["uncited"], [f"{claim}。"])
+                self.assertNotIn("uncited_supported", uncited)
+
+    def test_report_exact_sentence_in_rival_overrides_partial_match(self) -> None:
+        from shoin.citation import make_report
+
+        report = make_report(
+            "Berlin is the capital of Germany [S1].",
+            ["France", "Germany"],
+            source_bodies=["Paris is the capital of France.", "Berlin is the capital of Germany."],
+        )
+        self.assertEqual(report["confirmed"], [])
+        self.assertEqual(report["misattributed"], [1])
+        self.assertEqual(report["misattributed_suggested"], {"S1": "S2"})
+
+    def test_warning_displaces_confirmation_from_another_claim(self) -> None:
+        from shoin.citation import make_report
+
+        for wrong, key in (
+            ("The device does not support wireless charging", "negation_mismatch"),
+            ("The device weighs 125 kg", "unit_mismatch"),
+            ("The device weighs 97 g", "numeric_mismatch"),
+        ):
+            with self.subTest(wrong=wrong):
+                report = make_report(
+                    f"The device is red [S1]. {wrong} [S1].",
+                    ["Device"],
+                    source_bodies=[
+                        "The device is red. The device supports wireless charging. "
+                        "The device weighs 125 g."
+                    ],
+                )
+                self.assertEqual(report[key], [1])
+                self.assertEqual(report["confirmed"], [])
 
     def test_make_report_no_supported_field_without_grounded_uncited(self) -> None:
         """With no lexically-matching uncited sentence the field is absent."""
@@ -17512,9 +17602,9 @@ _EXCEPT_CATALOG = {
 _DYNAMIC_COMPILE_CATALOG = {
     # +1 by the v0.2.750 accel import in chunk.py.
     "chunk.py:213",
-    "citation.py:580", "citation.py:584", "citation.py:596",
-    "citation.py:597", "citation.py:634", "citation.py:647",
-    "citation.py:1044", "citation.py:1446", "citation.py:1674",
+    "citation.py:663", "citation.py:667", "citation.py:679",
+    "citation.py:680", "citation.py:717", "citation.py:730",
+    "citation.py:1127", "citation.py:1534", "citation.py:1775",
     # +2 by the v0.2.750 import block (accel / sqlite3).
     "search.py:78",
     # shifted +153 by the v0.2.662 synonym-table block (952 -> 1105);
@@ -23350,7 +23440,7 @@ class TestResidualGuards(unittest.TestCase):
         baseline: dict[str, list[int]] = {
             # +1 by the v0.2.750 accel import in chunk.py (212 -> 213).
             "chunk.py": [213],
-            "citation.py": [580, 584, 596, 597, 647, 1044, 1446, 1674],
+            "citation.py": [663, 667, 679, 680, 730, 1127, 1534, 1775],
             # +1: _CJK_RUN_RE interpolates _CJK_WORD_NEG_CLASS, a module
             # constant character class — same static-constant category as
             # the other sites (v0.2.650 suggestion oracle). Both search.py
