@@ -150,6 +150,7 @@ main{display:grid;grid-template-columns:264px 1fr 336px;height:calc(100% - 52px)
   border-radius:12px;padding:3px 11px;cursor:pointer}
 .q-chip:hover{border-color:var(--seiji-ink);color:var(--seiji-ink)}
 #askForm{display:flex;gap:8px}
+.saved-list{max-height:28vh;overflow:auto;overflow-wrap:anywhere}
 #askInput{flex:1}
 #banner{display:none;background:#EFE9DA;border-bottom:1px solid var(--border-strong);
   color:var(--kohaku);font-size:12.5px;padding:6px 14px}

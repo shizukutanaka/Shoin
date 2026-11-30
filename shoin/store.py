@@ -28,6 +28,7 @@ from .config import (
     MAX_BODY_LEN,
     MAX_CHUNKS_PER_NOTEBOOK,
     MAX_NAME_LEN,
+    MAX_QUESTION_LEN,
     MAX_TITLE_LEN,
     NB_SETTING_KEYS,
     NB_SOURCE_TEXT_TOKENS_MAX,
@@ -471,6 +472,20 @@ MIGRATIONS: list[tuple[int, str]] = [
           text TEXT NOT NULL,
           PRIMARY KEY(source_id, rev, seq, id)
         ) WITHOUT ROWID;
+        """,
+    ),
+    (
+        18,
+        """
+        CREATE TABLE IF NOT EXISTS saved_questions(
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          notebook_id INTEGER NOT NULL REFERENCES notebooks(id) ON DELETE CASCADE,
+          question TEXT NOT NULL,
+          last_run_at TEXT,
+          last_text_hash TEXT,
+          last_evidence_hash TEXT,
+          UNIQUE(notebook_id, question)
+        );
         """,
     ),
 ]
@@ -1169,9 +1184,14 @@ class Store:
         return payload
 
     def _notebook_tree_payload(self, notebook_id: int) -> str:
-        return json.dumps(
-            self._notebook_tree_dict(notebook_id), ensure_ascii=False
-        )
+        payload = self._notebook_tree_dict(notebook_id)
+        payload["saved_questions"] = [
+            dict(row) for row in self.conn.execute(
+                "SELECT question, last_run_at, last_text_hash, last_evidence_hash"
+                " FROM saved_questions WHERE notebook_id=? ORDER BY id", (notebook_id,),
+            )
+        ]
+        return json.dumps(payload, ensure_ascii=False)
 
     def _chunk_dicts(self, source_id: int) -> list[dict[str, Any]]:
         """Raw chunk rows for one source with embedding BLOBs base64-tagged.
@@ -1330,7 +1350,8 @@ class Store:
             ) from exc
         if kind == "notebook":
             return self._restore_notebook_tree(
-                nb, sources, chunks, notes, studio_outputs, messages, trash_id
+                nb, sources, chunks, notes, studio_outputs, messages,
+                payload.get("saved_questions", []), trash_id,
             )
         if kind == "source":
             return self._restore_trashed_source(
@@ -1346,6 +1367,7 @@ class Store:
         notes: list[dict[str, Any]],
         studio_outputs: list[dict[str, Any]],
         messages: list[dict[str, Any]],
+        saved_questions: list[dict[str, Any]],
         trash_id: int,
     ) -> dict[str, Any]:
         with self.conn:
@@ -1376,6 +1398,15 @@ class Store:
             # probe checked the notebook id itself).
             self._insert_tree_rows(
                 nb["id"], sources, chunks, notes, studio_outputs, messages
+            )
+            self.conn.executemany(
+                "INSERT INTO saved_questions(notebook_id, question, last_run_at,"
+                " last_text_hash, last_evidence_hash) VALUES(?,?,?,?,?)",
+                (
+                    (nb["id"], row["question"], row["last_run_at"],
+                     row["last_text_hash"], row["last_evidence_hash"])
+                    for row in saved_questions
+                ),
             )
             self.conn.execute("DELETE FROM trash_items WHERE id=?", (trash_id,))
         return {"kind": "notebook", "id": nb["id"], "name": nb["name"]}
@@ -2942,6 +2973,79 @@ class Store:
         blob: Any = r["embedding"]
         emb = unpack_vector(blob) if blob is not None else None
         return Chunk(r["id"], r["source_id"], r["seq"], r["text"], emb)
+
+    def add_saved_question(self, notebook_id: int, question: str) -> int:
+        question = question.strip()
+        if not question:
+            raise StoreError("VALIDATION_REQUIRED_FIELD_MISSING", "missing field: question")
+        if len(question) > MAX_QUESTION_LEN:
+            raise StoreError(
+                "VALIDATION_FIELD_FORMAT_INVALID",
+                f"question too long (max {MAX_QUESTION_LEN} characters)",
+            )
+        _utf8(question, "question")
+        with self.conn:
+            self.conn.execute("BEGIN IMMEDIATE")
+            self.get_notebook(notebook_id)
+            self.conn.execute(
+                "INSERT INTO saved_questions(notebook_id, question) VALUES(?, ?)"
+                " ON CONFLICT(notebook_id, question) DO NOTHING", (notebook_id, question),
+            )
+            row = self.conn.execute(
+                "SELECT id FROM saved_questions WHERE notebook_id=? AND question=?",
+                (notebook_id, question),
+            ).fetchone()
+        return int(row["id"])
+
+    def list_saved_questions(self, notebook_id: int) -> list[dict[str, Any]]:
+        self.get_notebook(notebook_id)
+        return [
+            dict(row) for row in self.conn.execute(
+                "SELECT id, question, last_run_at FROM saved_questions"
+                " WHERE notebook_id=? ORDER BY id", (notebook_id,),
+            )
+        ]
+
+    def _saved_question(self, notebook_id: int, question_id: int) -> sqlite3.Row:
+        row: sqlite3.Row | None = self.conn.execute(
+            "SELECT * FROM saved_questions WHERE notebook_id=? AND id=?",
+            (notebook_id, question_id),
+        ).fetchone()
+        if row is None:
+            raise StoreError("SAVED_QUESTION_NOT_FOUND", f"saved question {question_id} not found")
+        return row
+
+    def saved_question_text(self, notebook_id: int, question_id: int) -> str:
+        return str(self._saved_question(notebook_id, question_id)["question"])
+
+    def delete_saved_question(self, notebook_id: int, question_id: int) -> None:
+        with self.conn:
+            cur = self.conn.execute(
+                "DELETE FROM saved_questions WHERE notebook_id=? AND id=?",
+                (notebook_id, question_id),
+            )
+            if cur.rowcount == 0:
+                raise StoreError(
+                    "SAVED_QUESTION_NOT_FOUND", f"saved question {question_id} not found"
+                )
+
+    def record_saved_question_run(
+        self, notebook_id: int, question_id: int, text_hash: str, evidence_hash: str
+    ) -> tuple[str, dict[str, bool] | None]:
+        with self.conn:
+            self.conn.execute("BEGIN IMMEDIATE")
+            previous = self._saved_question(notebook_id, question_id)
+            timestamp = _now()
+            self.conn.execute(
+                "UPDATE saved_questions SET last_run_at=?, last_text_hash=?, last_evidence_hash=?"
+                " WHERE notebook_id=? AND id=?",
+                (timestamp, text_hash, evidence_hash, notebook_id, question_id),
+            )
+        changed = None if previous["last_run_at"] is None else {
+            "text": previous["last_text_hash"] != text_hash,
+            "evidence": previous["last_evidence_hash"] != evidence_hash,
+        }
+        return timestamp, changed
 
     # --- notes / studio outputs ---
 

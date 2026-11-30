@@ -110,6 +110,20 @@ New answers search only current text. Their citations open the version used
 to answer. Text lost before this feature cannot be recovered. For citations
 without a version number, use the saved excerpt and browse the source's history.
 
+### Save recurring questions
+
+Type a question in the chat box and choose **Save question**. Under **Saved
+questions**, choose **Run again** to get a fresh answer from the notebook's
+current sources. Shoin reports changes to answer wording and to the cited
+excerpts or sections separately. A paraphrase counts as a wording change.
+Retrieval-only or truncated answers do not replace the comparison baseline.
+
+```sh
+shoin saved-questions add 1 "What is the travel allowance?"
+shoin saved-questions list 1
+shoin saved-questions run 1 3    # 3 is the saved question ID
+```
+
 ### Encrypt the index (CLI)
 
 Install the optional extra with `pip install 'shoin[encrypt]'`.

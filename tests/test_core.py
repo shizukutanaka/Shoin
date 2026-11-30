@@ -17815,7 +17815,7 @@ _DYNAMIC_COMPILE_CATALOG = {
     "citation.py:671", "citation.py:675", "citation.py:687",
     "citation.py:688", "citation.py:725", "citation.py:738",
     "citation.py:1135", "citation.py:1542", "citation.py:1783",
-    "qa.py:268",  # Alternation of escaped query terms with fixed ASCII boundaries.
+    "qa.py:270",  # Alternation of escaped query terms with fixed ASCII boundaries.
     # +2 by the v0.2.750 import block (accel / sqlite3).
     "search.py:79",
     # shifted +153 by the v0.2.662 synonym-table block (952 -> 1105);
@@ -17847,6 +17847,7 @@ _ERROR_CODE_CATALOG = {
     "NOTEBOOK_IMPORT_INVALID",
     "NOTEBOOK_NOT_FOUND",
     "NOTE_NOT_FOUND",
+    "SAVED_QUESTION_NOT_FOUND",
     "SOURCE_ALREADY_EXISTS",
     "SOURCE_NOT_FOUND",
     "STUDIO_KIND_INVALID",
@@ -19858,13 +19859,13 @@ class TestResidualGuards(unittest.TestCase):
         (concurrent unserialized generation multiplies memory/compute load on
         the lightweight local endpoint). A new call site without the lock
         fails no test: it works correctly, just unthrottled. Call sites:
-        generate(), suggest_questions(), self._stream_chat(). CLI calls are
+        generate(), suggest_questions(), run_saved_question(), self._stream_chat(). CLI calls are
         single-process by design and live outside this scan."""
         path = Path(__file__).resolve().parent.parent / "shoin" / "server.py"
         # v0.2.723: the questions handler calls the fingerprinted variant —
         # the alternation must cover it or the site escapes this scan.
         call = re.compile(
-            r"\b(generate|suggest_questions(?:_fingerprinted)?)\s*\("
+            r"\b(generate|suggest_questions(?:_fingerprinted)?|run_saved_question)\s*\("
             r"|self\._stream_chat\s*\("
         )
         problems: list[str] = []
@@ -20528,7 +20529,7 @@ class TestResidualGuards(unittest.TestCase):
         declared = _ERROR_CODE_CATALOG
         taxonomy = re.compile(
             r"^(?:ANSWER|CHUNK|EMBEDDING|ENCRYPTION|INGEST|METHOD|NOTEBOOK|NOTE|ROUTE|"
-            r"SECURITY|SOURCE|STUDIO|SYSTEM|TRASH|VALIDATION)_[A-Z_]+$"
+            r"SAVED_QUESTION|SECURITY|SOURCE|STUDIO|SYSTEM|TRASH|VALIDATION)_[A-Z_]+$"
             # +TRASH family: undo-log archive rows are a first-class
             # resource (v0.2.654) — its TRASH_NOT_FOUND belongs to the
             # same *_NOT_FOUND -> 404 taxonomy as every other entity.
@@ -22151,7 +22152,8 @@ class TestResidualGuards(unittest.TestCase):
                 # same programmer-error builtin class, funnels into the
                 # coded boundary at every caller.
                 "ValueError",
-            ] + ["StoreError"] * 102,  # +1: missing historical revision
+            ] + ["StoreError"] * 106,  # +4: saved-question validation and scoped lookup/delete
+                                      # +1: missing historical revision
                                       # +1: missing or non-answer message lookup
                                       # +2: import chunk seq/embedding_norm
                                       #     finiteness guards (v0.2.736)
