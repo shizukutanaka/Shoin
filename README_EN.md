@@ -96,6 +96,20 @@ as well as symlinks. Deleted or renamed files stay indexed at their old paths,
 which `source missing` can list. A rename is considered a new path, but the
 usual deduplication rule skips it if its content is already in the notebook.
 
+### Source revisions and changes
+
+Re-importing the same local path with `shoin add` or `shoin watch` updates
+the source and keeps its previous text. In the Web UI, open a source and use
+**Choose revised file** to replace it with a file of the same format. Open
+**Versions and changes** to read a saved revision or see which passages were
+added or removed in the current version.
+
+`shoin source diff <source_id>` compares the previous version to the
+current one; add `--from-rev <revision>` to compare a specific saved version.
+New answers search only current text. Their citations open the version used
+to answer. Text lost before this feature cannot be recovered. For citations
+without a version number, use the saved excerpt and browse the source's history.
+
 ### Encrypt the index (CLI)
 
 Install the optional extra with `pip install 'shoin[encrypt]'`.

@@ -381,6 +381,9 @@ _STRINGS: dict[str, dict[str, str]] = {
         "help.source": "ソース管理",
         "help.source.refresh": "ソースの再取込 (URL、または元ファイルが残るファイルソース)",
         "help.source.refresh_all": "ノートブック内の全ソースを一括再取込 (cron向け)",
+        "help.source.diff": "過去の版から追加・削除された箇所を表示",
+        "src.diff.none": "保存済みの旧版がありません。",
+        "src.diff.empty": "追加・削除された箇所はありません。",
         "help.source.missing": "指定フォルダ内で元ファイルが見つからないソースを表示 (変更なし)",
         "help.source.weight": "検索重みの設定 (1.0=標準・>1優遇・<1降格・0で下位固定)",
         "help.source.meta": (
@@ -694,6 +697,9 @@ _STRINGS: dict[str, dict[str, str]] = {
             "Re-fetch a source (URL, or a file source whose original file still exists)"
         ),
         "help.source.refresh_all": "Re-fetch every source in a notebook (for cron)",
+        "help.source.diff": "Show added and removed passages since an earlier revision",
+        "src.diff.none": "No previous revision saved.",
+        "src.diff.empty": "No passages added or removed.",
         "help.source.missing": "List missing original files under a folder (read-only)",
         "help.source.weight": (
             "Set search weight (1.0=standard, >1 boosts, <1 demotes, 0 pins to the bottom)"
@@ -840,6 +846,9 @@ def _build_parser() -> argparse.ArgumentParser:
         "refresh", help=_t("help.source.refresh")
     )
     src_ref.add_argument("source_id", type=int)
+    src_diff = srcsub.add_parser("diff", help=_t("help.source.diff"))
+    src_diff.add_argument("source_id", type=int)
+    src_diff.add_argument("--from-rev", type=int)
     src_ra = srcsub.add_parser(
         "refresh-all", help=_t("help.source.refresh_all")
     )
@@ -1918,12 +1927,13 @@ def _cmd_add(store: Store, llm: ChatBackend, args: argparse.Namespace) -> int:
             rc = 1
         items.extend((f, True) for f in files)
     has_dir = any(in_dir for _, in_dir in items)
+    has_local = any(not target.startswith(("http://", "https://")) for target, _ in items)
     known: dict[str, Source] = {}
-    if has_dir:
+    if has_local:
         known = {s.origin: s for s in store.sources_for_notebook(notebook_id)}
     tally = dict.fromkeys(("added", "refreshed", "unchanged", "duplicate", "failed"), 0)
     for target, in_dir in items:
-        src = known.get(os.path.abspath(target)) if in_dir else None
+        src = known.get(os.path.abspath(target))
         status = _add_target(store, llm, notebook_id, target, src, in_dir=in_dir)
         if status == "failed":
             rc = 1
@@ -2209,6 +2219,24 @@ def _cmd_source(store: Store, llm: ChatBackend, args: argparse.Namespace) -> int
         )
         if result.pages_failed:
             print(_t("src.pages_failed", n=str(result.pages_failed)), file=sys.stderr)
+    elif action == "diff":
+        source_id = int(args.source_id)
+        with store.read_snapshot():
+            source = store.get_source(source_id)
+            rev = store.source_diff_revision(source_id, args.from_rev)
+            if rev is None:
+                print(_t("src.diff.none"))
+                return 0
+            print(f"{_one_line(source.title)}: r{rev} → r{source.content_rev}")
+            changed = False
+            for sign, context, text in store.source_passage_changes(source_id, rev):
+                changed = True
+                if context:
+                    print(f"{sign} § {_one_line(context)}")
+                for line in text.splitlines():
+                    print(f"{sign} {_one_line(line)}")
+            if not changed:
+                print(_t("src.diff.empty"))
     elif action == "refresh-all":
         results = refresh_all_sources(store, int(args.notebook_id), llm)
         tally: dict[str, int] = {}

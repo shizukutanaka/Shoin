@@ -41,6 +41,11 @@ const I18N = {
     "chat.export_md":"回答を Markdown で保存","chat.export_docx":"回答を Word で保存",
     "viewer.excerpt":"参照箇所","viewer.full_src":"ソース全文を表示","viewer.section":"節:","viewer.cited_chunk":"引用箇所","viewer.match_label":"検出:","viewer.match_fts":"全文","viewer.match_vec":"意味","viewer.match_lex":"語彙",
     "src.refresh":"更新","src.refresh.ok":"ソースを更新しました",
+    "src.versions":"版の履歴と変更","src.replace":"改訂ファイルを選択",
+    "src.version":"版 {rev}","src.diff.none":"保存済みの旧版がありません。",
+    "src.diff.empty":"追加・削除された箇所はありません。",
+    "src.diff.show":"変更を表示","src.version.open":"本文を開く","src.history.more":"前の版をさらに表示",
+    "src.diff.more":"変更をさらに表示",
     "src.rename":"タイトルを編集","src.rename.ok":"タイトルを変更しました",
     "src.scope":"検索対象","chat.noscope":"検索対象の資料を1つ以上選んでください",
     "banner.offline":"行灯が消えています — LLM未接続。引用検索のみ動作します。",
@@ -110,6 +115,11 @@ const I18N = {
     "chat.export_md":"Save answer as Markdown","chat.export_docx":"Save answer as Word",
     "viewer.excerpt":"Supporting passage","viewer.full_src":"View full source","viewer.section":"Section:","viewer.cited_chunk":"cited here","viewer.match_label":"found:","viewer.match_fts":"full-text","viewer.match_vec":"semantic","viewer.match_lex":"lexical",
     "src.refresh":"Refresh","src.refresh.ok":"Source refreshed",
+    "src.versions":"Versions and changes","src.replace":"Choose revised file",
+    "src.version":"Version {rev}","src.diff.none":"No previous revision saved.",
+    "src.diff.empty":"No passages added or removed.",
+    "src.diff.show":"Show changes","src.version.open":"Open text","src.history.more":"Show earlier versions",
+    "src.diff.more":"Show more changes",
     "src.rename":"Edit title","src.rename.ok":"Title updated",
     "src.scope":"In scope","chat.noscope":"Select at least one source to ask.",
     "banner.offline":"The lantern is out — no LLM connected. Citation search still works.",
@@ -493,7 +503,8 @@ function renderNotebook(){
         try{ await api(`/api/sources/${s.id}`,{method:"DELETE"}); openNotebook(cur.id);}
         catch(e){ toast(e.message); del.disabled = false; } };
       row.append(del);
-      row.onclick = () => { if (tt.querySelector("input.src-rename")) return; showSource(s.id, s.title); };
+      const view = () => showSource(s.id, s.title, null, null, null, null, null, s);
+      row.onclick = () => { if (tt.querySelector("input.src-rename")) return; view(); };
       row.tabIndex = 0;
       row.setAttribute("role", "button");
       row.setAttribute("aria-label", t("a11y.viewsrc") + s.title);
@@ -504,7 +515,7 @@ function renderNotebook(){
         // command run), and Enter inside the in-place rename input would fire
         // showSource mid-commit. Fire only when the row itself is the target.
         if (e.target !== row) return;
-        if (e.key === "Enter" || e.key === " ") { e.preventDefault(); showSource(s.id, s.title); } };
+        if (e.key === "Enter" || e.key === " ") { e.preventDefault(); view(); } };
       list.append(row);
       // Restore an in-progress rename AFTER the row is attached to the live
       // DOM — input.focus() inside startSourceRename() is a no-op on a
@@ -573,6 +584,7 @@ function renderWithSeals(container, text, report){
   const contexts = (report && report.source_contexts) || {};
   const chunkIds = (report && report.source_chunk_ids) || {};
   const details = (report && report.source_detail) || {};
+  const revisions = (report && report.source_revisions) || {};
   // Match a whole bracket group, then pull every S-number inside it so that
   // combined citations like "[S1, S2]" render as two seals (matches backend).
   const reB = /\[([^\[\]]+)\]/g; let last = 0, m;
@@ -596,7 +608,7 @@ function renderWithSeals(container, text, report){
         : confirmed.has(n) ? t("chat.confirmed") + (name ? " — " + nameSec : "")
         : nameSec;
       chip.setAttribute("aria-label", t("a11y.citation") + n + (name ? ": " + nameSec : ""));
-      chip.onclick = () => openSeal(n, srcMap, idMap, excerpts, contexts, chunkIds, details);
+      chip.onclick = () => openSeal(n, srcMap, idMap, excerpts, contexts, chunkIds, details, revisions);
       container.append(chip);
     });
     last = reB.lastIndex;
@@ -604,7 +616,7 @@ function renderWithSeals(container, text, report){
   if (last < text.length) container.append(document.createTextNode(text.slice(last)));
 }
 let _sealSeq = 0;
-async function openSeal(n, srcMap, idMap, excerpts, contexts, chunkIds, details){
+async function openSeal(n, srcMap, idMap, excerpts, contexts, chunkIds, details, revisions){
   // Prefer the authoritative source_id_map (avoids title collisions); fall back to title scan.
   const sid = idMap && idMap[`S${n}`];
   const title = srcMap[`S${n}`];
@@ -612,7 +624,7 @@ async function openSeal(n, srcMap, idMap, excerpts, contexts, chunkIds, details)
   const section = (contexts && contexts[`S${n}`]) || null;
   const cited = (chunkIds && chunkIds[`S${n}`]) || null;
   const detail = (details && details[`S${n}`]) || null;
-  if (sid){ showSource(sid, title || `S${n}`, excerpt, section, cited, detail); return; }
+  if (sid){ showSource(sid, title || `S${n}`, excerpt, section, cited, detail, revisions?.[`S${n}`]); return; }
   const candidates = [];
   for (const [id, info] of srcIndex){ if (info.title === title) candidates.push(id); }
   if (candidates.length === 1){ showSource(candidates[0], title, excerpt, section, cited, detail); return; }
@@ -683,7 +695,7 @@ function renderFullSource(container, chunks, citedIds, excerpt){
 // v0.2.695: the text endpoint caps one response at SRC_TEXT_BYTES_MAX — when
 // `truncated` is set, offer the next page on demand instead of dropping it
 // (every row stays reachable; the disclosure count is honest via `total`).
-function wireSrcTextPager(container, id, j, citedIds, excerpt, sig){
+function wireSrcTextPager(container, id, j, citedIds, excerpt, sig, pinnedRev){
   let next = j.next_offset, total = j.total, left = j.truncated;
   const rev = j.rev;
   if (!left) return;
@@ -695,7 +707,8 @@ function wireSrcTextPager(container, id, j, citedIds, excerpt, sig){
   btn.onclick = async () => {
     btn.disabled = true;
     try{
-      const p = await (await api(`/api/sources/${id}/text?offset=${next}`, {signal:sig})).json();
+      const pin = pinnedRev == null ? "" : `&rev=${pinnedRev}`;
+      const p = await (await api(`/api/sources/${id}/text?offset=${next}${pin}`, {signal:sig})).json();
       if (sig.aborted) return;
       holder.remove();
       // The pager's frame is the first page's snapshot: a refresh replacing
@@ -704,20 +717,22 @@ function wireSrcTextPager(container, id, j, citedIds, excerpt, sig){
       // silently tears the displayed document (v0.2.704, v0.2.706).
       if (p.total !== total || p.rev !== rev){ toast(t("src.changed")); return; }
       appendSourceChunks(container, p.chunks, citedIds, excerpt, true);
-      wireSrcTextPager(container, id, p, citedIds, excerpt, sig);
+      wireSrcTextPager(container, id, p, citedIds, excerpt, sig, pinnedRev);
     }catch(e){
       if (!sig.aborted){ btn.disabled = false; toast(e.message); }
     }
   };
 }
-async function showSource(id, title, excerpt, section, citedIds, detail){
+async function showSource(id, title, excerpt, section, citedIds, detail, pinnedRev, source){
   if (_srcAbort) _srcAbort.abort();
   _srcAbort = new AbortController();
   const sig = _srcAbort.signal;
-  _viewerOpener = document.activeElement;
+  if (!$("#viewer").classList.contains("open")) _viewerOpener = document.activeElement;
   $("#viewerTitle").textContent = title;
   const vt = $("#viewerText");
   vt.replaceChildren();
+  const pin = pinnedRev == null ? "" : `?rev=${pinnedRev}`;
+  const textUrl = `/api/sources/${id}/text` + pin;
   // Section breadcrumb (v0.2.130): shows WHICH section of the source the cited
   // passage came from. Rendered above the excerpt when present; absent for old
   // persisted reports or sources with no heading structure.
@@ -737,6 +752,7 @@ async function showSource(id, title, excerpt, section, citedIds, detail){
     if (found.length) vt.append(el("div","section-label", t("viewer.match_label") + " " + found.join(" + ")));
   }
   if (excerpt){
+    if (pin) vt.append(el("div","section-label", t("src.version").replace("{rev}", pinnedRev)));
     // Show the retrieved passage immediately — no network round-trip needed.
     vt.append(el("div","excerpt-label", t("viewer.excerpt")));
     vt.append(el("div","excerpt", excerpt));
@@ -753,10 +769,10 @@ async function showSource(id, title, excerpt, section, citedIds, detail){
       if (!body){ body = el("div","full-body", "…"); det.append(body); }
       body.textContent = "…";
       try{
-        const j = await (await api(`/api/sources/${id}/text`, {signal:sig})).json();
+        const j = await (await api(textUrl, {signal:sig})).json();
         if (sig.aborted) return;
         renderFullSource(body, j.chunks, citedIds, excerpt);
-        wireSrcTextPager(body, id, j, citedIds, excerpt, sig);
+        wireSrcTextPager(body, id, j, citedIds, excerpt, sig, pinnedRev);
       }catch(e){
         // Failure must clear `loaded` — collapse→reopen is the retry gesture,
         // and keeping the flag set would pin the error text on permanently.
@@ -769,14 +785,109 @@ async function showSource(id, title, excerpt, section, citedIds, detail){
   } else {
     // No excerpt (old persisted message or Studio output): fetch immediately.
     try{
-      const j = await (await api(`/api/sources/${id}/text`, {signal:sig})).json();
+      const j = await (await api(textUrl, {signal:sig})).json();
       if (sig.aborted) return;
       renderFullSource(vt, j.chunks, citedIds);
-      wireSrcTextPager(vt, id, j, citedIds, null, sig);
+      wireSrcTextPager(vt, id, j, citedIds, null, sig, pinnedRev);
+      if (pinnedRev != null) vt.prepend(el("div","section-label", t("src.version").replace("{rev}", pinnedRev)));
+      if (source){
+        const options = el("div","src-more");
+        const versions = el("button","btn", t("src.versions"));
+        versions.onclick = () => showSourceVersions(vt, source, sig);
+        options.append(versions);
+        if (!/^https?:\/\//.test(source.origin)){
+          const replace = el("button","btn", t("src.replace"));
+          replace.onclick = () => chooseSourceReplacement(source, sig);
+          options.append(replace);
+        }
+        vt.prepend(options);
+      }
       $("#viewer").classList.add("open");
       $("#viewerClose").focus();
     }catch(e){ if (!sig.aborted) toast(e.message); }
   }
+}
+async function showSourceVersions(container, source, sig){
+  const id = source.id;
+  const list = el("div",null);
+  const changes = el("div",null);
+  const back = el("button","btn", source.title);
+  back.onclick = () => showSource(id, source.title, null, null, null, null, null, source);
+  container.replaceChildren(back, list, changes);
+  back.focus();
+  const addVersions = async offset => {
+    const j = await (await api(`/api/sources/${id}/versions?offset=${offset}`, {signal:sig})).json();
+    if (sig.aborted) return;
+    if (!j.history.length && !offset) list.append(el("p",null,t("src.diff.none")));
+    for (const rev of j.history){
+      const row = el("div","src-more", t("src.version").replace("{rev}", rev) + " ");
+      const text = el("button","btn", t("src.version.open"));
+      text.onclick = () => showSource(id, source.title, null, null, null, null, rev, source);
+      const diff = el("button","btn", t("src.diff.show"));
+      diff.onclick = () => showSourceDiff(changes, id, rev, sig);
+      row.append(text, diff);
+      list.append(row);
+    }
+    if (j.more){
+      const more = el("button","btn", t("src.history.more"));
+      more.onclick = async () => {
+        more.disabled = true;
+        try{ await addVersions(offset + j.history.length); more.remove(); }
+        catch(e){ if (!sig.aborted){ more.disabled = false; toast(e.message); } }
+      };
+      list.append(more);
+    }
+  };
+  try{ await addVersions(0); }
+  catch(e){ if (!sig.aborted) toast(e.message); }
+}
+async function showSourceDiff(container, id, rev, sig){
+  const body = el("div",null,"…");
+  container.replaceChildren(body);
+  const addPage = async (offset, current) => {
+    const j = await (await api(`/api/sources/${id}/diff?rev=${rev}&offset=${offset}`, {signal:sig})).json();
+    if (sig.aborted || body.parentNode !== container) return;
+    if (!offset){
+      body.replaceChildren(el("p",null,`r${j.from_rev} → r${j.to_rev}`));
+      if (!j.changes.length) body.append(el("p",null,t("src.diff.empty")));
+    }else if (j.to_rev !== current){
+      toast(t("src.changed"));
+      return;
+    }
+    for (const change of j.changes){
+      const text = [change.section, change.text].filter(Boolean).join("\n");
+      body.append(el("div","src-chunk", change.sign + " " + text));
+    }
+    if (j.more){
+      const more = el("button","btn", t("src.diff.more"));
+      more.onclick = async () => {
+        more.disabled = true;
+        try{ await addPage(offset + j.changes.length, j.to_rev); more.remove(); }
+        catch(e){ if (!sig.aborted){ more.disabled = false; toast(e.message); } }
+      };
+      body.append(more);
+    }
+  };
+  try{ await addPage(0); }
+  catch(e){ if (!sig.aborted && body.parentNode === container) body.textContent = e.message; }
+}
+function chooseSourceReplacement(source, sig){
+  const input = document.createElement("input");
+  input.type = "file";
+  input.accept = $("#fileInput").accept;
+  input.onchange = async () => {
+    const f = input.files[0];
+    if (!f || sig.aborted) return;
+    const nbId = cur?.id;
+    try{
+      const j = await (await api(`/api/sources/${source.id}/replace`, {method:"POST",
+        headers:{"X-Filename":encodeURIComponent(f.name),"Content-Type":"application/octet-stream"}, body:f})).json();
+      toast(t("src.refresh.ok") + (j.pages_failed ? " " + t("src.pages_failed").replace("{n}", j.pages_failed) : "") + embedNote(j));
+      if (nbId != null && cur?.id === nbId) openNotebook(nbId);
+      if (!sig.aborted) showSourceVersions($("#viewerText"), source, sig);
+    }catch(err){ toast(uploadErrorMessage(f.name, err)); }
+  };
+  input.click();
 }
 $("#viewerClose").onclick = () => closeViewer();
 $("#viewer").onclick = e => { if (e.target.id==="viewer") closeViewer(); };

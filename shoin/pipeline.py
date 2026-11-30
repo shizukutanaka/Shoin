@@ -384,6 +384,23 @@ def refresh_source(
         extracted = extract_url(src.origin)
     else:
         extracted = extract_file(src.origin)
+    return _replace_source(store, src, extracted, llm)
+
+
+def update_source_file(
+    store: Store, source_id: int, path: str, llm: ChatBackend | None = None,
+) -> IndexResult:
+    src = store.get_source(source_id)
+    extracted = extract_file(path)
+    if src.kind != extracted.kind:
+        raise IngestError("INGEST_UNSUPPORTED_FORMAT", "replacement must use the same file format")
+    return _replace_source(store, src, extracted, llm)
+
+
+def _replace_source(
+    store: Store, src: Source, extracted: Extracted, llm: ChatBackend | None,
+) -> IndexResult:
+    source_id = src.id
     # Guard against SHA-256 collision BEFORE replacing chunks.  Without this check,
     # replace_chunks_for_source commits new chunks and then update_source_sha256 raises
     # SOURCE_ALREADY_EXISTS, leaving the source with new chunks but the old sha256/title —
