@@ -28,6 +28,7 @@ convention. This closes the cheap 80%, honestly labelled.
 
 from __future__ import annotations
 
+import json
 import re
 import shutil
 import subprocess
@@ -36,7 +37,10 @@ import unittest
 from collections.abc import Iterator
 from pathlib import Path
 
+from shoin.pipeline import _NoEmbed
+from shoin.qa import ask
 from shoin.server import _Handler
+from shoin.store import Store
 
 _STATIC_DIR = Path(__file__).resolve().parent.parent / "shoin" / "static"
 _UI = _STATIC_DIR / "index.html"
@@ -2465,6 +2469,84 @@ const excerpt = "前文。引用箇所のテキストはここにある。後続
 """
         )
         rc, out = _run_node(harness + _js_block(src, "async function openSeal"))
+        self.assertEqual(rc, 0, out)
+
+    def test_openSeal_shows_saved_excerpt_after_portable_import(self) -> None:
+        if not shutil.which("node"):
+            self.skipTest("node not available; JS behavior check skipped")
+        passage = "夜間の避難先は中央公民館です。"
+        title = "夜間避難手順"
+        with Store(":memory:") as store:
+            nb = store.create_notebook("防災").id
+            src = store.add_source(nb, "txt", title, "manual.txt", "original")
+            store.add_chunks(src.id, [passage], [f"{title} > 避難先"])
+            result = ask(store, _NoEmbed(), nb, "夜間の避難先は？")
+            self.assertEqual(result.report["source_id_map"], {"S1": src.id})
+            replacement = store.add_source(nb, "txt", title, "different.txt", "replacement")
+            store.add_chunks(replacement.id, ["昼間の集合先は旧体育館です。"])
+            store.delete_source(src.id)
+            imported = store.import_notebook(store.export_notebook(nb)).id
+            [replacement] = store.sources_for_notebook(imported)
+            report = next(
+                json.loads(row["citation_report"]) for row in store.list_messages(imported)
+                if row["role"] == "assistant"
+            )
+        self.assertEqual(report["source_id_map"], {})
+        self.assertIn(passage, report["source_excerpts"]["S1"])
+        self.assertEqual(report["source_contexts"], {"S1": "避難先"})
+        src = _script()
+        harness = r"""
+const mk = () => ({
+  textContent: "", children: [],
+  replaceChildren(){ this.children = [] },
+  append(...nodes){ this.children.push(...nodes) },
+  classList: {contains: () => false, add(){}}, focus(){}, addEventListener(){}
+});
+const els = new Map();
+const $ = selector => {
+  if (!els.has(selector)) els.set(selector, mk());
+  return els.get(selector);
+};
+const document = {activeElement: null, createElement: mk};
+const el = (tag, className, textContent) => ({tag, className, textContent});
+const t = key => key;
+const srcIndex = new Map();
+const requests = [], toasts = [];
+const api = path => { requests.push(path); throw Error("Unexpected full-source lookup") };
+const toast = text => toasts.push(text);
+let _sealSeq = 0, _srcAbort = null, _viewerOpener = null;
+const click = idMap => openSeal(
+  1, report.source_map, idMap, report.source_excerpts,
+  report.source_contexts, report.source_chunk_ids, report.source_detail, report.source_revisions
+);
+const assertSavedExcerpt = () => {
+  const nodes = $("#viewerText").children;
+  if (!nodes.some(n => n.className === "excerpt" && n.textContent === report.source_excerpts.S1))
+    throw Error("Saved citation excerpt was not displayed");
+  if (!nodes.some(n => n.className === "section-label" && n.textContent.endsWith("避難先")))
+    throw Error("Saved citation section was not displayed");
+  if ($("#viewerTitle").textContent !== report.source_map.S1)
+    throw Error("Saved citation title was not displayed");
+  if (!nodes.some(n => n.textContent === "viewer.saved_excerpt_only"))
+    throw Error("The viewer did not explain the missing source");
+  if (nodes.some(n => n.className === "full-src") || requests.length || toasts.length)
+    throw Error("Detached citation should not open a full source");
+};
+await click(report.source_id_map);
+assertSavedExcerpt();
+await click(null);
+assertSavedExcerpt();
+srcIndex.set(replacementId, {title: report.source_map.S1});
+await click(report.source_id_map);
+assertSavedExcerpt();
+"""
+        rc, out = _run_node(
+            f"const report = {json.dumps(report, ensure_ascii=False)};\n"
+            f"const replacementId = {replacement.id};\n"
+            + _js_block(src, "async function openSeal") + "\n"
+            + _js_block(src, "async function showSource") + "\n"
+            + harness
+        )
         self.assertEqual(rc, 0, out)
 
     def test_done_handler_toggles_degraded_pane_badge(self) -> None:
