@@ -22914,6 +22914,7 @@ class TestResidualGuards(unittest.TestCase):
         }
 
         baseline = {
+            "archive.py": ["date", "date", "date.fromordinal"],  # Fixed Excel epochs, no clock.
             "cli.py": ["time.sleep"],  # foreground folder-watch polling
             # v0.2.639: geometric backoff between _post retries.
             "llm.py": ["time.sleep"],
@@ -23055,6 +23056,7 @@ class TestResidualGuards(unittest.TestCase):
             "signal", "io", "select", "multiprocessing", "gc",
         }
         from_baseline = {
+            "archive.py": ["datetime.date"],  # Calendar conversion of saved XLSX values.
             "audio.py": ["pathlib.Path"],
             "ocr.py": ["pathlib.Path"],
             "cli.py": ["pathlib.Path"],
