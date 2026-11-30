@@ -60,8 +60,9 @@ class TestPdfMargins(unittest.TestCase):
             path.write_bytes(data)
             nb = store.create_notebook("operations")
             index_source(store, nb.id, str(path))
-            hits = retrieve(store, nb.id, "What is the alternate control room for site 8?")
-            context = build_context(store, hits, budget_tokens=350)
+            question = "What is the alternate control room for site 8?"
+            hits = retrieve(store, nb.id, question)
+            context = build_context(store, hits, budget_tokens=350, query=question)
             excerpts = context.source_bodies
             self.assertIn("ZX-81", "\n".join(excerpts))
             self.assertNotIn(_HEADER, "\n".join(excerpts))
