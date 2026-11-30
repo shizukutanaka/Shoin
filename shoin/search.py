@@ -26,6 +26,7 @@ import unicodedata
 from collections import OrderedDict
 from collections.abc import Iterator, Sequence
 from collections.abc import Set as AbstractSet
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 
 from . import accel
@@ -1357,68 +1358,65 @@ def cosine(a: list[float], b: list[float]) -> float:
     return _cosine_prepared(a, _vec_norm(a), b)
 
 
-def _vector_search_accel(
+def _rank_vector_rows(
     store: Store,
     notebook_id: int | None,
     query_vec: list[float],
     k: int,
     scope_params: list[str],
-) -> list[Hit] | None:
-    """vector_search via the Rust kernel, or None to run the Python scan.
+) -> list[tuple[int, float]]:
+    def _scan() -> sqlite3.Cursor:
+        cur = store.conn.cursor()
+        cur.row_factory = None
+        return cur.execute(
+            "SELECT c.id, c.embedding, c.embedding_norm FROM chunks c"
+            " JOIN sources s ON s.id = c.source_id"
+            " WHERE (? IS NULL OR s.notebook_id = ?) AND c.embedding IS NOT NULL"
+            " AND (json_array_length(?) = 0"
+            " OR s.id IN (SELECT value FROM json_each(?)))",
+            (notebook_id, notebook_id, *scope_params),
+        )
 
-    The kernel receives a narrowed projection (id, embedding, norm) as a
-    lazy row stream and returns the ranked winners; only those <=k rows
-    are then hydrated with the wide columns. The Python scan below
-    materializes a Hit (full text included) for every embedded chunk
-    before nlargest discards all but k, which at notebook scale is most
-    of the cost this path exists to remove. Degenerate rows mirror the
-    Python degrade-and-skip: a non-bytes blob or a non-numeric stored
-    norm is skipped by the row stream here; everything subtler (odd
-    blob length, dimension mismatch, zero/non-finite/non-positive
-    score) is the kernel's own mirror of _cosine_with_norms, and the
-    scores it returns are bit-identical to the Python ones.
-    """
-    cur = store.conn.execute(
-        "SELECT c.id, c.embedding, c.embedding_norm FROM chunks c"
-        " JOIN sources s ON s.id = c.source_id"
-        " WHERE (? IS NULL OR s.notebook_id = ?) AND c.embedding IS NOT NULL"
-        " AND (json_array_length(?) = 0"
-        " OR s.id IN (SELECT value FROM json_each(?)))",
-        (notebook_id, notebook_id, *scope_params),
-    )
+    def _native_rows() -> Iterator[tuple[int, bytes, float | None]]:
+        for cid, blob, norm in _scan():
+            if isinstance(blob, bytes) and (norm is None or isinstance(norm, (int, float))):
+                yield cid, blob, norm
 
-    def _rows() -> Iterator[tuple[int, bytes, float | None]]:
-        for r in cur:
-            blob = r["embedding"]
-            if not isinstance(blob, bytes):
-                continue
-            raw_norm = r["embedding_norm"]
-            if raw_norm is None:
-                norm: float | None = None
-            elif isinstance(raw_norm, (int, float)):
-                norm = float(raw_norm)
-            else:
-                continue
-            yield int(r["id"]), blob, norm
+    ranked = accel.vector_topk(query_vec, _native_rows(), k)
+    if ranked is not None:
+        return ranked
 
-    ranked = accel.vector_topk(query_vec, _rows(), k)
-    if ranked is None:
-        return None
+    query_norm = _vec_norm(query_vec)
+
+    def _positive_scores() -> Iterator[tuple[int, float]]:
+        for cid, blob, norm in _scan():
+            vec = array.array("f")
+            try:
+                vec.frombytes(blob)
+                vec_norm = _vec_norm(vec) if norm is None else float(norm)
+            except (ValueError, TypeError):
+                continue  # Corrupt embedding or norm; BM25 still covers this row.
+            score = _cosine_with_norms(query_vec, query_norm, vec, vec_norm)
+            if score > 0.0:
+                yield cid, score
+
+    return heapq.nlargest(k, _positive_scores(), key=lambda candidate: candidate[1])
+
+
+def _hydrate_vector_hits(store: Store, ranked: list[tuple[int, float]]) -> list[Hit]:
     if not ranked:
         return []
-    ids = [cid for cid, _score in ranked]
-    marks = ",".join("?" for _ in ids)
     fetched = store.conn.execute(
         "SELECT c.id, c.source_id, c.text, c.context, c.seq FROM chunks c"
-        f" WHERE c.id IN ({marks})",
-        ids,
+        " WHERE c.id IN (SELECT value FROM json_each(?))",
+        (json.dumps([cid for cid, _score in ranked]),),
     ).fetchall()
     by_id = {int(r["id"]): r for r in fetched}
     hits: list[Hit] = []
     for cid, score in ranked:
         r = by_id.get(cid)
         if r is None:
-            continue  # row deleted between the scan and hydration
+            continue
         hits.append(
             Hit(
                 r["id"],
@@ -1440,69 +1438,15 @@ def vector_search(
     k: int,
     source_ids: list[int] | None = None,
 ) -> list[Hit]:
-    if not query_vec:
+    if not query_vec or k <= 0:
         return []
-    # Streamed, not fetchall(): only the top k survive, so there is no reason to
-    # hold every row and every Hit in memory at once. At the documented
-    # MAX_CHUNKS_PER_NOTEBOOK that materialization cost ~184 MB of allocation for
-    # a single query (measured, 768-dim vectors) on machines the README sizes at
-    # 4-8 GB total while also hosting the LLM. heapq.nlargest keeps k items and is
-    # defined as sorted(..., key=..., reverse=True)[:k], so ties still resolve in
-    # row order and the returned list is identical to the previous sort-then-slice.
+    # Scan only embeddings, then load the top-k text from the same snapshot.
+    # The bounded heap keeps ties in scan order and excludes non-positive scores.
     scope_params = _source_scope_params(source_ids)
-    accel_hits = _vector_search_accel(store, notebook_id, query_vec, k, scope_params)
-    if accel_hits is not None:
-        return accel_hits
-    cur = store.conn.execute(
-        "SELECT c.id, c.source_id, c.text, c.context, c.seq, c.embedding, c.embedding_norm"
-        " FROM chunks c JOIN sources s ON s.id = c.source_id"
-        " WHERE (? IS NULL OR s.notebook_id = ?) AND c.embedding IS NOT NULL"
-        " AND (json_array_length(?) = 0"
-        " OR s.id IN (SELECT value FROM json_each(?)))",
-        (notebook_id, notebook_id, *scope_params),
-    )
-    # Hoisted out of the per-chunk loop: the query's norm is the same for every
-    # row, and unpacking straight into an array('f') avoids building a 768-float
-    # Python list per chunk. Scores are unchanged (see _cosine_prepared).
-    query_norm = _vec_norm(query_vec)
-
-    def _scored() -> Iterator[Hit]:
-        for r in cur:
-            vec = array.array("f")
-            try:
-                vec.frombytes(r["embedding"])
-                stored_norm = r["embedding_norm"]
-                vec_norm = _vec_norm(vec) if stored_norm is None else float(stored_norm)
-            except (ValueError, TypeError):
-                # A non-NULL embedding that does not decode (byte length not a
-                # multiple of 4, or a non-numeric norm) is a corrupt row — same
-                # degrade-to-no-signal semantics _cosine_with_norms documents
-                # for a mismatched blob. Skipping the row leaves BM25 as the
-                # only leg for this chunk, which is exactly the documented
-                # vector-degraded mode; letting the decode error escape would
-                # crash the whole read path (retrieve -> 500) on one bad BLOB.
-                continue
-            yield Hit(
-                r["id"],
-                r["source_id"],
-                r["text"],
-                0.0,
-                vec=_cosine_with_norms(query_vec, query_norm, vec, vec_norm),
-                context=str(r["context"] or ""),
-                seq=int(r["seq"]),
-            )
-
-    # A cosine <= 0 is "no evidence", not weak evidence — but nlargest() fills
-    # its k slots from whatever rows exist, so a vector leg with zero real
-    # signal (a degenerate/all-zero query vector, embeddings written under a
-    # different dimension after a SHOIN_EMBED_MODEL switch, or a corpus simply
-    # orthogonal to the query) used to inject k row-order-arbitrary chunks into
-    # RRF fusion as if they were ranked vector hits — silently replacing the
-    # documented BM25-only degraded mode with arbitrary-row noise. Only a
-    # positive cosine may hold a rank slot; an empty vector list is exactly
-    # what fusion treats as the BM25-only path.
-    positive = (h for h in _scored() if h.vec > 0.0)
-    return heapq.nlargest(k, positive, key=lambda h: h.vec)
+    snapshot = nullcontext() if store.conn.in_transaction else store.read_snapshot()
+    with snapshot:
+        ranked = _rank_vector_rows(store, notebook_id, query_vec, k, scope_params)
+        return _hydrate_vector_hits(store, ranked)
 
 
 # --- fusion ---------------------------------------------------------------

@@ -127,6 +127,27 @@ class TestAccelDispatch(unittest.TestCase):
             for call in _all_calls():
                 self.assertIsNone(call())
 
+    def test_vector_scan_restarts_after_partial_native_failure(self) -> None:
+        def fail_after_first_row(query, rows, k):
+            next(rows)
+            raise RuntimeError("native scan failed")
+
+        with Store() as store:
+            nb = store.create_notebook("fallback")
+            source = store.add_source(nb.id, "txt", "report", "mem://report", "digest")
+            first, second = store.add_chunks(source.id, ["Best match", "Second match"])
+            store.set_embedding(first, [1.0, 0.0])
+            store.set_embedding(second, [1.0, 1.0])
+            native = mock.Mock(vector_topk=mock.Mock(side_effect=fail_after_first_row))
+            with (
+                mock.patch.object(accel, "_shoin_accel", native),
+                mock.patch.object(accel, "_ENABLED", True),
+            ):
+                hits = search.vector_search(store, nb.id, [1.0, 0.0], k=1)
+            native.vector_topk.assert_called_once()
+            self.assertEqual([(h.chunk_id, h.text, h.vec) for h in hits],
+                             [(first, "Best match", 1.0)])
+
     def test_available_reflects_flag(self) -> None:
         with mock.patch.object(accel, "_ENABLED", True):
             self.assertTrue(accel.available())

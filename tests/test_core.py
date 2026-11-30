@@ -5458,6 +5458,33 @@ class TestSearch(unittest.TestCase):
                 "a hit reached the result list with zero evidence from both legs",
             )
 
+    def test_vector_search_hydrates_winner_from_same_snapshot(self) -> None:
+        from shoin import search
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "vector.db"
+            with Store(path) as reader, Store(path) as writer:
+                nb = reader.create_notebook("snapshot")
+                src = reader.add_source(nb.id, "txt", "Report", "mem://report", "digest")
+                _, winner = reader.add_chunks(
+                    src.id, ["Other passage", "Winning passage"], ["First", "Second"]
+                )
+                reader.set_embedding(winner, [1.0, 0.0])
+                hydrate = search._hydrate_vector_hits
+
+                def delete_then_hydrate(store, ranked):
+                    writer.delete_source(src.id)
+                    return hydrate(store, ranked)
+
+                with patch.object(search, "_hydrate_vector_hits", delete_then_hydrate):
+                    hits = search.vector_search(reader, nb.id, [1.0, 0.0], k=1)
+
+                self.assertEqual(
+                    [(h.chunk_id, h.text, h.context, h.seq, h.vec) for h in hits],
+                    [(winner, "Winning passage", "Second", 1, 1.0)],
+                )
+                self.assertEqual(search.vector_search(reader, nb.id, [1.0, 0.0], k=1), [])
+
     def test_vector_search_corrupt_blob_degrades_to_no_signal(self) -> None:
         """v0.2.630: a non-NULL embedding BLOB that does not decode (byte
         length not a multiple of 4 — a corrupt row, e.g. written by an older
@@ -17671,13 +17698,13 @@ _DYNAMIC_COMPILE_CATALOG = {
     "citation.py:686", "citation.py:723", "citation.py:736",
     "citation.py:1133", "citation.py:1540", "citation.py:1781",
     # +2 by the v0.2.750 import block (accel / sqlite3).
-    "search.py:78",
+    "search.py:79",
     # shifted +153 by the v0.2.662 synonym-table block (952 -> 1105);
     # +3 by the v0.2.745 search.py import block (threading/OrderedDict/AbstractSet);
     # +21 by the v0.2.747 LIKE-score CTE comment block in bm25_search;
     # +72 by v0.2.750 (imports +2, the LIKE pool's move into
     # _like_pool_rows/_like_pool_accel below bm25_search).
-    "search.py:1179",
+    "search.py:1180",
     # +1: _CJK_RUN_RE — rf-string over the _CJK_WORD_NEG_CLASS constant
     # character class (v0.2.650 suggestion oracle; shifted to 1935 by
     # the v0.2.662 synonym-table block, to 1965 by the v0.2.742 mmr
@@ -17686,7 +17713,7 @@ _DYNAMIC_COMPILE_CATALOG = {
     # by the v0.2.745 import block + bigram-LRU cache block, to 2040
     # by the v0.2.747 LIKE-score CTE comment block, to 2191 by
     # v0.2.750 (the shifts above plus _vector_search_accel).
-    "search.py:2168",
+    "search.py:2112",
 }
 _ERROR_CODE_CATALOG = {
     # store.py raises (StoreError)
@@ -20716,7 +20743,7 @@ class TestResidualGuards(unittest.TestCase):
         # +153 lines (702 -> 855); +3 more by v0.2.745's import block
         # (855 -> 858); +2 by v0.2.750's import block (858 -> 860).
         self.assertEqual(
-            sites, ["search.py:845"],
+            sites, ["search.py:846"],
             f"MATCH sites drifted: {sites}",
         )
 
@@ -23519,9 +23546,9 @@ class TestResidualGuards(unittest.TestCase):
             # lazy-bigram-fold block, +21 by the v0.2.744 mmr
             # incremental-similarity block, and both sites shifted +21
             # by the v0.2.747 LIKE-score CTE comment block.
-            # v0.2.750: +2 imports (78); the LIKE-pool helper move and
-            # _vector_search_accel shifted the other two (2191 / 1201).
-            "search.py": [78, 2168, 1179],
+            # The vector scan uses nullcontext for an existing snapshot;
+            # the single shared projection also moves the _CJK_RUN_RE site.
+            "search.py": [79, 2112, 1180],
         }
         shoin_dir = Path(__file__).resolve().parent.parent / "shoin"
         actual: dict[str, list[int]] = {}
@@ -23572,7 +23599,7 @@ class TestResidualGuards(unittest.TestCase):
         # +21 by the v0.2.747 LIKE-score CTE comment block (1108 -> 1129);
         # +72 by v0.2.750 (imports + the LIKE-pool helper move, 1129 -> 1201).
         self.assertEqual(
-            escaped_interps, ["search.py:1179"],
+            escaped_interps, ["search.py:1180"],
             "the runtime-term regex path must keep its re.escape",
         )
         self.assertEqual(
