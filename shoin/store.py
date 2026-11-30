@@ -754,6 +754,8 @@ def _remap_report_source_ids(
     report_json: str | None,
     id_map: dict[Any, int],
     chunk_map: dict[Any, int] | None = None,
+    archived_revisions: dict[tuple[int, int], set[int]] | None = None,
+    current_revisions: dict[int, int] | None = None,
 ) -> str | None:
     """Rewrite a citation_report's id pointers through an id remap.
 
@@ -772,8 +774,9 @@ def _remap_report_source_ids(
         return None
     try:
         report = json.loads(report_json)
-        report.pop("source_revisions", None)
+        revisions = report.pop("source_revisions", None)
         sim = report.get("source_id_map")
+        historical: dict[str, set[int]] = {}
         if isinstance(sim, dict):
             mapped: dict[str, int] = {}
             for k, v in sim.items():
@@ -781,18 +784,31 @@ def _remap_report_source_ids(
                 if isinstance(v, int) and not isinstance(v, bool) and v in id_map:
                     mapped[str(k)] = id_map[v]
             report["source_id_map"] = mapped
+            if current_revisions is not None and isinstance(revisions, dict):
+                kept_revisions: dict[str, int] = {}
+                for label in mapped:
+                    rev = revisions.get(label)
+                    if not isinstance(rev, int) or isinstance(rev, bool):
+                        continue
+                    old_id = sim[label]
+                    ids = (archived_revisions or {}).get((old_id, rev))
+                    if ids is not None:
+                        historical[label] = ids
+                    if ids is not None or current_revisions.get(old_id) == rev:
+                        kept_revisions[label] = rev
+                if kept_revisions:
+                    report["source_revisions"] = kept_revisions
         sci = report.get("source_chunk_ids")
         if chunk_map is not None and isinstance(sci, dict):
             mapped_sci: dict[str, list[int]] = {}
             for k, ids in sci.items():
                 if not isinstance(ids, list):
                     continue
+                archived_ids = historical.get(k)
                 kept = [
-                    chunk_map[i]
-                    for i in ids
-                    if isinstance(i, int)
-                    and not isinstance(i, bool)
-                    and i in chunk_map
+                    (i if archived_ids is not None else chunk_map[i])
+                    for i in ids if isinstance(i, int) and not isinstance(i, bool)
+                    and i in (archived_ids if archived_ids is not None else chunk_map)
                 ]
                 if kept:
                     mapped_sci[str(k)] = kept
@@ -1185,6 +1201,7 @@ class Store:
 
     def _notebook_tree_payload(self, notebook_id: int) -> str:
         payload = self._notebook_tree_dict(notebook_id)
+        payload["source_history"] = self._notebook_source_history(notebook_id)
         payload["saved_questions"] = [
             dict(row) for row in self.conn.execute(
                 "SELECT question, last_run_at, last_text_hash, last_evidence_hash"
@@ -1192,6 +1209,14 @@ class Store:
             )
         ]
         return json.dumps(payload, ensure_ascii=False)
+
+    def _notebook_source_history(self, notebook_id: int) -> list[dict[str, Any]]:
+        return [
+            dict(row) for row in self.conn.execute(
+                "SELECT h.* FROM source_history h JOIN sources s ON s.id=h.source_id"
+                " WHERE s.notebook_id=? ORDER BY h.source_id, h.rev, h.seq, h.id", (notebook_id,),
+            )
+        ]
 
     def _chunk_dicts(self, source_id: int) -> list[dict[str, Any]]:
         """Raw chunk rows for one source with embedding BLOBs base64-tagged.
@@ -1351,11 +1376,11 @@ class Store:
         if kind == "notebook":
             return self._restore_notebook_tree(
                 nb, sources, chunks, notes, studio_outputs, messages,
-                payload.get("saved_questions", []), trash_id,
+                payload.get("saved_questions", []), payload.get("source_history"), trash_id,
             )
         if kind == "source":
             return self._restore_trashed_source(
-                src, chunks, nb_id, trash_id, nb_created_at
+                src, chunks, nb_id, trash_id, nb_created_at, payload.get("source_history")
             )
         return self._restore_trashed_note(note, nb_id, trash_id, nb_created_at)
 
@@ -1368,6 +1393,7 @@ class Store:
         studio_outputs: list[dict[str, Any]],
         messages: list[dict[str, Any]],
         saved_questions: list[dict[str, Any]],
+        history: list[dict[str, Any]] | None,
         trash_id: int,
     ) -> dict[str, Any]:
         with self.conn:
@@ -1397,7 +1423,7 @@ class Store:
             # PRIMARY KEY conflict the probes never covered (the only
             # probe checked the notebook id itself).
             self._insert_tree_rows(
-                nb["id"], sources, chunks, notes, studio_outputs, messages
+                nb["id"], sources, chunks, notes, studio_outputs, messages, history=history,
             )
             self.conn.executemany(
                 "INSERT INTO saved_questions(notebook_id, question, last_run_at,"
@@ -1418,6 +1444,7 @@ class Store:
         nb_id: int,
         trash_id: int,
         nb_created_at: str | None,
+        history: list[dict[str, Any]] | None,
     ) -> dict[str, Any]:
         """Source archive restore (v0.2.667): original id inside its parent
         notebook — chunk INSERTs re-fire the FTS triggers, so the source is
@@ -1451,7 +1478,7 @@ class Store:
                 )
             self.conn.execute(
                 "INSERT INTO sources(id, notebook_id, kind, title, origin,"
-                " sha256, added_at, weight, meta) VALUES(?,?,?,?,?,?,?,?,?)",
+                " sha256, added_at, weight, meta, content_rev) VALUES(?,?,?,?,?,?,?,?,?,?)",
                 (
                     src["id"], nb_id, src["kind"], src["title"], src["origin"],
                     src["sha256"], src["added_at"],
@@ -1460,6 +1487,7 @@ class Store:
                     # refusing (same contract as notebook-tree restore).
                     float(src.get("weight", 1.0)),
                     src["meta"],
+                    src.get("content_rev", 0) if history is not None else 0,
                 ),
             )
             for c in chunks:
@@ -1473,6 +1501,8 @@ class Store:
                         c["context"], c["embedding"], c["embedding_norm"],
                     ),
                 )
+            if history:
+                self._insert_source_history(history, {src["id"]: src["id"]})
             self.conn.execute("DELETE FROM trash_items WHERE id=?", (trash_id,))
             self.touch_notebook(nb_id)
         return {"kind": "source", "id": int(src["id"]), "name": str(src["title"])}
@@ -1733,6 +1763,8 @@ class Store:
         notes: list[Any],
         studio_outputs: list[Any],
         messages: list[Any],
+        *,
+        history: list[dict[str, Any]] | None = None,
     ) -> None:
         """Re-insert a serialized notebook tree under FRESH ids.
 
@@ -1826,6 +1858,7 @@ class Store:
                 f" + {incoming} incoming > {MAX_CHUNKS_PER_NOTEBOOK}",
             )
         id_map: dict[Any, int] = {}
+        current_revisions: dict[int, int] | None = {} if history is not None else None
         for s in sources:
             if s["id"] in deduped:
                 owner = dedupe_owner[s["id"]]
@@ -1836,10 +1869,13 @@ class Store:
                 else:
                     id_map[s["id"]] = id_map[owner["id"]]
                 continue
+            rev = int(s.get("content_rev", 0)) if history is not None else 0
+            if current_revisions is not None:
+                current_revisions[s["id"]] = rev
             cur = self.conn.execute(
                 "INSERT INTO sources"
                 "(notebook_id, kind, title, origin, sha256, added_at, weight,"
-                " meta) VALUES(?,?,?,?,?,?,?,?)",
+                " meta, content_rev) VALUES(?,?,?,?,?,?,?,?,?)",
                 (
                     notebook_id, s["kind"], s["title"], s["origin"],
                     s["sha256"], s["added_at"],
@@ -1847,6 +1883,7 @@ class Store:
                     # predating the column import neutral.
                     float(s.get("weight", 1.0)),
                     _meta_text(s.get("meta")),
+                    rev,
                 ),
             )
             id_map[s["id"]] = int(cur.lastrowid or 0)
@@ -1871,13 +1908,18 @@ class Store:
                 _INSERT_NOTE,
                 (notebook_id, n["title"], n["body"], n["created_at"]),
             )
+        archived: dict[tuple[int, int], set[int]] = {}
+        if history:
+            self._insert_source_history(history, id_map)
+            for row in history:
+                archived.setdefault((row["source_id"], row["rev"]), set()).add(row["id"])
         for o in studio_outputs:
             self.conn.execute(
                 _INSERT_STUDIO_OUTPUT,
                 (
                     notebook_id, o["kind"], o["body"],
                     _remap_report_source_ids(
-                        o["citation_report"], id_map, chunk_id_map
+                        o["citation_report"], id_map, chunk_id_map, archived, current_revisions
                     ),
                     o["created_at"],
                 ),
@@ -1888,11 +1930,23 @@ class Store:
                 (
                     notebook_id, m["role"], m["body"],
                     _remap_report_source_ids(
-                        m["citation_report"], id_map, chunk_id_map
+                        m["citation_report"], id_map, chunk_id_map, archived, current_revisions
                     ),
                     m["created_at"],
                 ),
             )
+
+    def _insert_source_history(self, history: list[dict[str, Any]], id_map: dict[Any, int]) -> None:
+        """Restore historical chunk identifiers inside the caller's transaction."""
+        self.conn.executemany(
+            "INSERT INTO source_history(source_id, rev, id, seq, context, text)"
+            " VALUES(?,?,?,?,?,?)",
+            (
+                (id_map[row["source_id"]], row["rev"], row["id"], row["seq"],
+                 row["context"], row["text"])
+                for row in history
+            ),
+        )
 
     def _optimize_fts(self) -> None:
         """Merge FTS5 segments for explicit maintenance only.
@@ -1941,6 +1995,7 @@ class Store:
             self.get_notebook(target_id)
             try:
                 doc = self._notebook_tree_dict(source_id)
+                doc["source_history"] = self._notebook_source_history(source_id)
                 payload = json.dumps(doc, ensure_ascii=False)
                 for c in doc["chunks"]:
                     if c["embedding"] is not None:
@@ -2360,6 +2415,12 @@ class Store:
                     "kind": "source",
                     "source": dict(src_row) if src_row is not None else {},
                     "chunks": self._chunk_dicts(source_id),
+                    "source_history": [
+                        dict(row) for row in self.conn.execute(
+                            "SELECT * FROM source_history WHERE source_id=? ORDER BY rev, seq, id",
+                            (source_id,),
+                        )
+                    ],
                     "nb_created_at": (
                         str(nb_row["created_at"]) if nb_row is not None else None
                     ),

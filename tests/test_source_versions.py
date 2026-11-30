@@ -6,6 +6,8 @@ import unittest
 from pathlib import Path
 
 from shoin.cli import main
+from shoin.qa import ask
+from shoin.search import retrieve
 from shoin.store import Store
 
 
@@ -26,6 +28,64 @@ class LocalLLM:
 
 
 class SourceVersionTest(unittest.TestCase):
+    def test_trash_restore_preserves_japanese_revisions_and_saved_citations(self) -> None:
+        old = "指定避難先は旧体育館です。"
+        new = "指定避難先は中央公民館です。"
+        for scope in ("source", "notebook", "merge"):
+            with self.subTest(scope=scope), Store(":memory:") as store:
+                nb = store.create_notebook("防災").id
+                other = store.create_notebook("別の台帳").id
+                src = store.add_source(nb, "txt", "避難手順", "避難手順.txt", "hash")
+                cid = store.add_chunks(src.id, [old], ["第1章"])[0]
+                llm = LocalLLM()
+                llm.reply = "指定避難先は旧体育館です [S1]。"
+                answer = ask(store, llm, nb, "指定避難先は？")
+                self.assertEqual(answer.report["source_revisions"], {"S1": 0})
+                store.update_chunk_text(cid, new)
+                llm.reply = "指定避難先は中央公民館です [S1]。"
+                ask(store, llm, nb, "指定避難先は？")
+                if scope == "source":
+                    unrelated = store.add_source(
+                        other, "txt", "別資料", "別資料.txt", "other",
+                    )
+                    store.delete_source(src.id)
+                    self.assertEqual(store.add_chunks(unrelated.id, ["別の本文"])[0], cid)
+                elif scope == "notebook":
+                    store.delete_notebook(nb)
+                    # Reuse the deleted source ID in a different notebook.
+                    self.assertEqual(
+                        store.add_source(other, "txt", "別資料", "別資料.txt", "other").id,
+                        src.id,
+                    )
+                else:
+                    store.merge_notebooks(other, nb)
+                store.trash_restore(store.trash_list()[0]["id"])
+
+                [restored] = store.sources_for_notebook(nb)
+                if scope != "source":
+                    self.assertNotEqual(restored.id, src.id)
+                self.assertEqual(restored.content_rev, 1)
+                self.assertEqual(
+                    store.source_revision_rows(restored.id, 0, limit=1, offset=0),
+                    [(cid, 0, old)],
+                )
+                self.assertEqual(
+                    list(store.source_passage_changes(restored.id, 0)),
+                    [("-", "第1章", old), ("+", "第1章", new)],
+                )
+                self.assertEqual(retrieve(store, nb, "旧体育館", k=1), [])
+                self.assertEqual(retrieve(store, nb, "中央公民館", k=1)[0].text, new)
+                reports = [
+                    json.loads(row["citation_report"]) for row in store.list_messages(nb)
+                    if row["role"] == "assistant"
+                ]
+                self.assertEqual([r["source_revisions"] for r in reports], [{"S1": 0}, {"S1": 1}])
+                self.assertEqual([r["source_id_map"] for r in reports], [{"S1": restored.id}] * 2)
+                self.assertEqual(reports[0]["source_chunk_ids"], {"S1": [cid]})
+                if scope != "source":
+                    current_id = reports[1]["source_chunk_ids"]["S1"][0]
+                    self.assertEqual(store.get_chunk(current_id).text, new)
+
     def test_add_and_watch_archive_and_answer_from_current(self) -> None:
         old = "出張規程：日当は三千円です。"
         new = "出張規程：日当は五千円です。"
