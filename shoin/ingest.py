@@ -1,7 +1,7 @@
 """Source ingestion: text extraction for files and URLs with SSRF guards.
 
-Supported kinds: txt, csv, md, html, pdf, docx, vtt, url. All extraction is local; URL fetch
-is the only network path and is restricted to public http(s) hosts.
+All extraction is local; URL fetch is the only network path and is restricted
+to public http(s) hosts.
 """
 
 from __future__ import annotations
@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 from xml.etree import ElementTree as ET
 
+from .archive import ArchiveError, archive_to_text
 from .config import (
     MAX_EXTRACT_CHARS,
     MAX_PDF_PAGES,
@@ -45,6 +46,9 @@ _EXT_KIND = {
     ".htm": "html",
     ".pdf": "pdf",
     ".docx": "docx",
+    ".pptx": "pptx",
+    ".xlsx": "xlsx",
+    ".epub": "epub",
     ".vtt": "vtt",
 }
 
@@ -906,6 +910,11 @@ def extract_file(path: Path | str) -> Extracted:
         text, pages_failed = pdf_to_text(data)
     elif kind == "docx":
         text = _docx_to_text(data)
+    elif kind in ("pptx", "xlsx", "epub"):
+        try:
+            text = archive_to_text(data, kind, _chapter_text)
+        except ArchiveError as exc:
+            raise IngestError(exc.code, f"{p.name}: {exc}") from exc
     elif kind == "html":
         html_title, text = html_to_text(_decode(data))
         title = html_title or title
@@ -930,6 +939,10 @@ def extract_file(path: Path | str) -> Extracted:
     return Extracted(
         kind, title, text, os.path.abspath(os.fspath(p)), _digest(data), pages_failed
     )
+
+
+def _chapter_text(data: bytes) -> str:
+    return html_to_text(_decode(data))[1]
 
 
 def _charset_from_ctype(ctype: str) -> str | None:

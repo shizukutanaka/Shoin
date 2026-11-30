@@ -1341,6 +1341,38 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(results["hits"][0]["source_id"], src_id)
         self.assertEqual(results["hits"][0]["text"], "Whales migrate seasonally.")
 
+    def test_upload_archive_documents_and_report_protected_filename(self) -> None:
+        from test_archive_formats import sample_epub, sample_pptx, sample_xlsx
+
+        _, nb = self._json("POST", "/api/notebooks", {"name": "Offline documents"})
+        nb_id = nb["id"]
+        for ext, data, text in (
+            ("epub", sample_epub(), "蔵書は和紙で修復しました。"),
+            ("pptx", sample_pptx(), "北階段を使います。"),
+            ("xlsx", sample_xlsx(), "A1: 予備電源"),
+        ):
+            with self.subTest(ext=ext):
+                name = f"資料.{ext}"
+                status, _, raw = self._req(
+                    "POST", f"/api/notebooks/{nb_id}/upload", data,
+                    {"X-Filename": urllib.parse.quote(name)},
+                )
+                self.assertEqual(status, 201, raw)
+                source = json.loads(raw)["source"]
+                self.assertEqual(source["title"], name)
+                _, payload = self._json("GET", f"/api/sources/{source['id']}/text")
+                self.assertIn(text, "\n".join(c["text"] for c in payload["chunks"]))
+
+        status, _, raw = self._req(
+            "POST", f"/api/notebooks/{nb_id}/upload", sample_epub(protected=True),
+            {"X-Filename": urllib.parse.quote("保護資料.epub")},
+        )
+        self.assertEqual(status, 400, raw)
+        error = json.loads(raw)["error"]
+        self.assertEqual(error["code"], "INGEST_ARCHIVE_ENCRYPTED")
+        self.assertIn("保護資料.epub", error["message"])
+        self.assertIn("unprotected copy", error["message"])
+
     def test_upload_csv_indexes_cp932_text(self) -> None:
         _, nb = self._json("POST", "/api/notebooks", {"name": "Inventory"})
         text = '備品,保管場所\r\n予備電源,"第8保管庫,北側"\r\n'
