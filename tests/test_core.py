@@ -6922,6 +6922,40 @@ class TestTailCut(unittest.TestCase):
             self.assertTrue(vec_only)
             self.assertTrue(all(h.detail.get("exp") for h in vec_only))
 
+    def test_unspaced_japanese_keeps_both_bm25_sources(self) -> None:
+        cases = (
+            (
+                "青葉ﾎｰﾙと若葉ﾎｰﾙの定員をそれぞれ答えてください。",
+                "青葉ホール 若葉ホール 定員",
+                "青葉ホールの定員は48名です。舞台側の出入口は東です。",
+                "若葉ホールの定員は64名です。舞台側の出入口は西です。",
+            ),
+            (
+                "臨時バスの東駅と西駅の出発時刻をそれぞれ教えてください。",
+                "臨時バス 東駅 西駅",
+                "臨時バスは東駅を08:10に出発する。乗り場は2番。",
+                "臨時バスは西駅を08:45に出発する。乗り場は4番。",
+            ),
+            (
+                "白鳥図書室と緑丘図書室では、どちらが遅く閉まりますか。",
+                "白鳥図書室 緑丘図書室",
+                "白鳥図書室の平日の閉館時刻は17時。土日休館。",
+                "緑丘図書室の平日の閉館時刻は19時。土日休館。",
+            ),
+        )
+        for question, spaced, first, second in cases:
+            with self.subTest(question=question), make_store() as s:
+                nb = s.create_notebook("multi-source")
+                sources = set()
+                for text in (first, second):
+                    src = s.add_source(nb.id, "txt", text, text, text)
+                    s.add_chunks(src.id, [text])
+                    sources.add(src.id)
+                for query in (question, spaced):
+                    hits = retrieve(s, nb.id, query)
+                    self.assertEqual({h.source_id for h in hits}, sources)
+                    self.assertTrue(all(h.detail["lex"] > 0 for h in hits))
+
     def test_retrieve_drops_vector_tail(self) -> None:
         """End-to-end via the vector list: semantically-near chunks sharing
         zero query terms are clipped at the cliff instead of padding the
@@ -17729,7 +17763,7 @@ _DYNAMIC_COMPILE_CATALOG = {
     # by the v0.2.745 import block + bigram-LRU cache block, to 2040
     # by the v0.2.747 LIKE-score CTE comment block, to 2191 by
     # v0.2.750 (the shifts above plus _vector_search_accel).
-    "search.py:2112",
+    "search.py:2136",
 }
 _ERROR_CODE_CATALOG = {
     # store.py raises (StoreError)
@@ -23566,7 +23600,7 @@ class TestResidualGuards(unittest.TestCase):
             # by the v0.2.747 LIKE-score CTE comment block.
             # The vector scan uses nullcontext for an existing snapshot;
             # the single shared projection also moves the _CJK_RUN_RE site.
-            "search.py": [79, 2112, 1180],
+            "search.py": [79, 2136, 1180],
         }
         shoin_dir = Path(__file__).resolve().parent.parent / "shoin"
         actual: dict[str, list[int]] = {}

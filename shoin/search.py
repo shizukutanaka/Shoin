@@ -740,7 +740,7 @@ def fts_query(query: str) -> str:
             if len(variant) < 3:
                 continue
             if cjk_term and variant not in synonyms:
-                grams: list[str] = [variant[i : i + 3] for i in range(len(variant) - 2)]
+                grams = _trigrams(variant)
             else:
                 grams = [variant]
             for g in grams:
@@ -1595,8 +1595,25 @@ def _norm_query_terms(query: str) -> list[list[str]]:
     return [list(g) for g in groups]
 
 
+def _trigrams(term: str) -> list[str]:
+    return [term[i : i + 3] for i in range(len(term) - 2)]
+
+
+def _cjk_fallback_grams(query: str) -> set[str]:
+    grams: set[str] = set()
+    for term in query_terms(normalize_search(query)):
+        if not is_cjk(term[0]):
+            continue
+        synonyms = set(_synonym_variants(term))
+        for variant in _search_variants(term):
+            if len(variant) > 3 and variant not in synonyms:
+                grams.update(_trigrams(variant.casefold()))
+    return grams
+
+
 def _overlap_from_norm(
-    norm_terms: list[list[str]], text: str, idf: dict[str, float] | None = None
+    norm_terms: list[list[str]], text: str, idf: dict[str, float] | None = None,
+    *, fallback_grams: AbstractSet[str] = frozenset(),
 ) -> float:
     """lexical_overlap's core, given already-normalised terms (see rerank()).
 
@@ -1614,6 +1631,10 @@ def _overlap_from_norm(
         for group in norm_terms:
             tf = sum(low.count(v) for v in group)
             score += tf / (tf + 1.0)  # saturate repeated occurrences
+        if not score and fallback_grams:
+            # Partial matches count once per gram and cannot replace whole
+            # terms in IDF or turn adjacent trigrams into proximity evidence.
+            return sum(g in low for g in fallback_grams) / (2 * len(fallback_grams))
         return score / len(norm_terms)
     num = den = 0.0
     for group in norm_terms:
@@ -1721,7 +1742,9 @@ def lexical_overlap(query: str, text: str) -> float:
     halfwidth-matched hit lex=0.0 and then pushed it back down — the v0.2.143
     failure shape, one spelling dimension over.
     """
-    return _overlap_from_norm(_norm_query_terms(query), text)
+    return _overlap_from_norm(
+        _norm_query_terms(query), text, fallback_grams=_cjk_fallback_grams(query)
+    )
 
 
 def rerank(query: str, hits: list[Hit], weight: float = 0.3) -> list[Hit]:
@@ -1760,13 +1783,14 @@ def rerank(query: str, hits: list[Hit], weight: float = 0.3) -> list[Hit]:
     the machinery entirely — every such scoring path is identical to before.
     """
     norm_terms = _norm_query_terms(query)
+    fallback_grams = _cjk_fallback_grams(query)
     multi = len(norm_terms) >= 2
     scored_texts = [f"{h.text}\n{h.context}" if h.context else h.text for h in hits]
     idf = _pool_idf(norm_terms, scored_texts) if multi else None
     for h, scored in zip(hits, scored_texts, strict=True):
-        lex = _overlap_from_norm(norm_terms, scored)
+        lex = _overlap_from_norm(norm_terms, scored, fallback_grams=fallback_grams)
         h.detail["lex"] = lex
-        lexw = _overlap_from_norm(norm_terms, scored, idf) if multi else lex
+        lexw = (_overlap_from_norm(norm_terms, scored, idf) or lex) if multi else lex
         if multi:
             h.detail["lexw"] = lexw
         prox = _proximity_from_norm(norm_terms, scored) if multi else 0.0
