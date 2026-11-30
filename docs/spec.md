@@ -88,6 +88,8 @@ Web API は `GET /api/sources/{id}/versions`、`GET /api/sources/{id}/text?rev={
 Web の改訂ファイルは `POST /api/sources/{id}/replace` に通常のアップロードと同様に送信される。
 `shoin source diff <source_id> [--from-rev <rev>]` でも同じ差分を表示する。
 DBの物理バックアップは履歴を含む。ノートブックの論理エクスポートは現行版と保存済みの引用抜粋を扱う。
+ソース・ノートブックのゴミ箱復元では、削除時に保存した版番号と旧版チャンクを戻す。
+ノートブック復元では、再割当てしたソース ID に引用を結び直し、保存した版への参照を維持する。
 
 **定型質問:** ノートブック単位で質問を保存・一覧・削除・再実行する。
 CLI は `shoin saved-questions {add,list,run,delete}`、Web API は

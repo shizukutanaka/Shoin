@@ -19431,6 +19431,7 @@ class TestResidualGuards(unittest.TestCase):
             "touch_notebook": 1,  # callee — docstring: callers must commit
             "_rewrite_chunk_context_titles": 1,  # runs inside caller's with
             "_archive_source": 1,  # runs inside the revision writer's with
+            "_insert_source_history": 1,  # caller owns the trash restore transaction
             # v0.2.729: +1 for the guarded-write branch — `expected_text`
             # selects `UPDATE ... WHERE id=? AND text=?` vs the unguarded
             # UPDATE, both literal, then the norm UPDATE (3 sites, still
@@ -19510,7 +19511,7 @@ class TestResidualGuards(unittest.TestCase):
     def test_callee_transaction_contract_call_sites_covered(self) -> None:
         """Callee-transacted helpers (`touch_notebook`,
         `_rewrite_chunk_context_titles`, `_set_embedding_pair`,
-        `_insert_tree_rows`, `_optimize_fts`, `_archive_source`) contain
+        `_insert_tree_rows`, `_optimize_fts`, `_archive_source`, `_insert_source_history`) contain
         bare write-executes by design — their docstrings make the CALLER
         own the transaction. The C250 pin checks the callees' statements
         against the allowlist, but cannot see whether every call site
@@ -19526,7 +19527,8 @@ class TestResidualGuards(unittest.TestCase):
         lines = (root / "store.py").read_text(encoding="utf-8").splitlines()
         call = re.compile(
             r"self\.(touch_notebook|_rewrite_chunk_context_titles|"
-            r"_set_embedding_pair|_insert_tree_rows|_optimize_fts|_archive_source)\s*\("
+            r"_set_embedding_pair|_insert_tree_rows|_optimize_fts|"
+            r"_archive_source|_insert_source_history)\s*\("
         )
         method = ""
         in_sig = False  # multi-line signatures close at `) -> T:` (indent 4)
@@ -19578,7 +19580,9 @@ class TestResidualGuards(unittest.TestCase):
                             f"{callee}:{lineno} (called from {caller})"
                         )
                     continue
-                if not covered:
+                if not covered and not (
+                    callee == "_insert_source_history" and caller == "_insert_tree_rows"
+                ):
                     problems.append(f"{callee}:{lineno} (uncovered in {caller})")
         self.assertEqual(
             problems,
@@ -19596,6 +19600,7 @@ class TestResidualGuards(unittest.TestCase):
         self.assertTrue(sites.get("_set_embedding_pair"), "non-vacuous")
         self.assertTrue(sites.get("_optimize_fts"), "non-vacuous")  # v0.2.664
         self.assertTrue(sites.get("_archive_source"), "non-vacuous")
+        self.assertTrue(sites.get("_insert_source_history"), "non-vacuous")
 
     def test_no_nested_with_conn_call_sites(self) -> None:
         """sqlite3's context manager commits on __exit__ — a `with self.conn:`
