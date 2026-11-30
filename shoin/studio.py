@@ -220,6 +220,7 @@ def generate(
     report = make_report(
         body, context.source_titles, context.source_ids, context.source_bodies,
         context.source_contexts, context.source_chunk_ids, context.source_detail,
+        source_revisions=context.source_revisions,
     )
     # finish_reason "length" = output stopped at MAX_TOKENS mid-list — flag it
     # so Studio cards carry the same truncated warning as chat answers.

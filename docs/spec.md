@@ -73,6 +73,16 @@ PDF 取込では、4ページ以上かつ全体の4分の3以上で繰り返す�
 | REQ-105 | CLI | serve/notebook/add/ask/studio/questions/eval/export/messages/reindex/note/source/chunk/health/stats/backup/vacuum/check。UI不要の全自動操作。`shoin check`/`GET /api/check` は PRAGMA integrity_check+foreign_key_check+schema_migrations でDB物理診断を返し、健全rc0/破損・開封不可rc1——health(設定/LLM到達性)とは別面で「ファイル自体の健全性」を報告、unopenableも診断値として返す(v0.2.670)。論理層としてチャンク総数/ベクトル未付与件数も報告し、埋込みモデル設定時に欠落があればreindex案内——取込時toastでしか見えなかったベクトル脚の部分死を永続可視化(v0.2.671)。`shoin vacuum`/`POST /api/vacuum` はFTS5 'optimize'を独立TXで実行後、wal_checkpoint(TRUNCATE)+VACUUMで削除済みページをOSへ返却しdb_bytesのbefore/after/freedを報告——SQLiteは削除済み領域をfreelistへ移すだけで物理縮小しないため、freelist_bytes()で回収可能量を`shoin stats`へ露出(v0.2.669/741)。`python -m shoin`も同一エントリ`cli.main()`へ委譲——ソースツリーからの直接実行が可能(v0.2.459)。配布の最小経路として `scripts/build_pyz.py` がstdlib `zipapp` の単一ファイル `shoin.pyz` を生成——`python3 shoin.pyz <sub>` で全機能が動作(Python 3.11+前提、ネイティブバイナリではない)。zip内静的資産は `pkgutil.get_data` 経由で読取(`__file__`相対Pathはzipメンバで失敗するため、v0.2.668)。利用メトリクス(カウント+ms合計のみ・本文非含有)は`Store.bump_metrics`がsettings表へatomic加算し`GET /api/metrics`/`shoin stats`末尾の利用ブロックへ露出——index.ok/fail/ms/embed_skipとask.count/nohit/degraded/fail/msの8キー、再起動横断(v0.2.653) |
 | REQ-106 | レキシカルリランカ + MMR | 上位候補の多様性確保(冗長チャンク抑制) |
 
+**ソース改訂:** 同一ノートブックの同一ローカルパスの再取込（単一ファイル、フォルダー、watch）ではソースIDを維持する。
+差し替えやチャンク編集は、旧版のチャンクID・順序・本文・区分を `source_history` に保存し、現行テキストと同一トランザクションで更新する。
+旧版は全文・ベクトル検索の対象外。新しい回答とStudio出力は取得時点の `source_revisions` を引用レポートに記録する。
+Web API は `GET /api/sources/{id}/versions`、`GET /api/sources/{id}/text?rev={rev}`、
+`GET /api/sources/{id}/diff?rev={rev}` を提供する。版の一覧と差分には `offset` を指定できる。
+差分は選択した旧版と現行版の索引チャンク本文を比較する（順序だけの変化は対象外）。
+Web の改訂ファイルは `POST /api/sources/{id}/replace` に通常のアップロードと同様に送信される。
+`shoin source diff <source_id> [--from-rev <rev>]` でも同じ差分を表示する。
+DBの物理バックアップは履歴を含む。ノートブックの論理エクスポートは現行版と保存済みの引用抜粋を扱う。
+
 ### P2 (Future / アーキ上の予約)
 
 - 音声概要: `shoin audio <notebook_id> --output <file.wav>` は保存済みの最新 Studio ブリーフィングを、`--model <voice.onnx>` ならローカルの Piper、`--voicevox-speaker <style_id>` ならループバック上の VOICEVOX (`127.0.0.1:50021`) で読み上げる。音声ファイルを新規作成し、元の引用・Studio 出力は変更しない。Web UI の Studio でも `shoin serve --piper-model <voice.onnx>` または `--voicevox-speaker <style_id>` で起動すると、同じブリーフィングの WAV をダウンロードできる。

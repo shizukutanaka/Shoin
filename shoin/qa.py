@@ -200,6 +200,7 @@ class GroundedContext:
     # `lex` records term presence — the "why it was retrieved" half of
     # explainable citation, complementing source_excerpts' "what it said".
     source_detail: list[dict[str, float]] = field(default_factory=list)
+    source_revisions: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass
@@ -437,6 +438,7 @@ def build_context(
     chunk_id_lists: list[list[int]] = []
     parts: list[str] = []
     snums: dict[int, int] = {}
+    revisions: dict[str, int] = {}
     terms = _excerpt_terms(query)
     for idx, source_id in enumerate(order, start=1):
         per_source = (
@@ -445,7 +447,9 @@ def build_context(
             else budget_tokens // n_src
         )
         try:
-            title = store.get_source(source_id).title
+            source = store.get_source(source_id)
+            title = source.title
+            revisions[f"S{idx}"] = source.content_rev
         except StoreError:
             title = f"source-{source_id}"
         titles.append(title)
@@ -552,7 +556,7 @@ def build_context(
     ordered_ids = [sid for sid, _ in sorted(snums.items(), key=lambda x: x[1])]
     return GroundedContext(
         titles, "\n\n".join(parts), hits, snums, ordered_ids, bodies, contexts,
-        chunk_id_lists, details,
+        chunk_id_lists, details, revisions,
     )
 
 
@@ -1013,6 +1017,7 @@ def ask(
                         context.source_contexts,
                         context.source_chunk_ids,
                         context.source_detail,
+                        source_revisions=context.source_revisions,
                         # Prior assistant text lets degenerate_spans catch a
                         # cross-turn parrot loop (same paragraph re-emitted every
                         # turn) that a per-message check structurally cannot see.
@@ -1035,8 +1040,9 @@ def ask(
                     context.source_ids,
                     context.source_bodies,
                     context.source_contexts,
-                        context.source_chunk_ids,
-                        context.source_detail,
+                    context.source_chunk_ids,
+                    context.source_detail,
+                    source_revisions=context.source_revisions,
                     check_uncited=False,
                 )
                 report["degraded"] = True

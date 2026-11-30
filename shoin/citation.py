@@ -256,6 +256,7 @@ class CitationReport(TypedDict):
     # Maps "S1" -> actual source DB id. Present when the caller supplies source_ids,
     # absent on old persisted reports — consumers must guard with .get().
     source_id_map: NotRequired[dict[str, int]]
+    source_revisions: NotRequired[dict[str, int]]
     # Grounding checks (present only when source bodies are supplied):
     #   confirmed         -> S-numbers whose cited sentence is lexically supported
     #   misattributed     -> S-numbers whose cited sentence clearly belongs elsewhere
@@ -2072,6 +2073,7 @@ def make_report(
     source_chunk_ids: list[list[int]] | None = None,
     source_detail: list[dict[str, float]] | None = None,
     *,
+    source_revisions: dict[str, int] | None = None,
     check_uncited: bool = True,
     history: str = "",
 ) -> CitationReport:
@@ -2094,6 +2096,8 @@ def make_report(
         n_sources=n,
         source_map={f"S{i + 1}": t for i, t in enumerate(source_titles)},
     )
+    if source_revisions:
+        report["source_revisions"] = source_revisions
     if source_ids is not None:
         if len(source_ids) != n:
             raise ValueError(
