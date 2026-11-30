@@ -834,12 +834,12 @@ def bm25_search(
     negs = neg_terms(query)
     clean_query = strip_neg_terms(query) if negs else query
     scope_params = _source_scope_params(source_ids)
+    pattern = _negative_pattern(negs)
+    exclusion = pattern.pattern if pattern is not None else None
 
     expr = fts_query(clean_query)
     fts_hits: list[Hit] = []
     if expr:
-        pattern = _negative_pattern(negs)
-        exclusion = pattern.pattern if pattern is not None else None
         rows = store.conn.execute(
             "SELECT c.id, c.source_id, c.text, c.context, c.seq,"
             f" bm25(chunks_fts, {_CTX_BM25_WEIGHT}, 1.0) AS rank"
@@ -900,24 +900,24 @@ def bm25_search(
         # corpus is bounded — "everything except X" is a meaningful scan here
         # even though web-scale engines refuse it.  Silently returning []
         # read as "every chunk contains X", the opposite of the truth.
-        # Same pool cap as the LIKE path; all scores 0, ordered by c.id for
-        # determinism.
+        # All scores are 0; take the first k eligible chunks in ID order.
         rows = store.conn.execute(
             "SELECT c.id, c.source_id, c.text, c.context, c.seq FROM chunks c"
             " JOIN sources s ON s.id = c.source_id"
             " WHERE (? IS NULL OR s.notebook_id = ?)"
             " AND (json_array_length(?) = 0"
             " OR s.id IN (SELECT value FROM json_each(?)))"
+            " AND (? IS NULL OR NOT (shoin_search_matches(?, c.text)"
+            " OR shoin_search_matches(?, c.context)))"
             " ORDER BY c.id LIMIT ?",
-            (notebook_id, notebook_id, *scope_params, max(k * 10, 2000)),
+            (notebook_id, notebook_id, *scope_params, exclusion, exclusion, exclusion, k),
         ).fetchall()
-        pool = [
+        return [
             Hit(r["id"], r["source_id"], str(r["text"]), 0.0,
                 context=str(r["context"] or ""), seq=int(r["seq"]))
             for r in rows
         ]
-        return _apply_neg_filter(pool, negs)[:k]
-    rows = _like_pool_rows(store, notebook_id, scope_params, needles, k)
+    rows = _like_pool_rows(store, notebook_id, scope_params, needles, k, exclusion)
     like_hits: list[Hit] = []
     for r in rows:
         text = str(r["text"])
@@ -944,16 +944,9 @@ def bm25_search(
         # would rank behind an FTS5 chunk with bm25=5.  rrf_fuse() uses rank
         # position (1/(k+rank+1)), so a wrong order here gives wrong RRF scores.
         fts_hits.sort(key=lambda h: h.bm25, reverse=True)
-        if negs:
-            fts_hits = _apply_neg_filter(fts_hits, negs)
         # The LIKE-only path caps at k; cap the merge path for consistency so
         # callers can rely on the k parameter being respected on all code paths.
         return fts_hits[:k]
-    if negs:
-        like_hits = _apply_neg_filter(like_hits, negs)
-    # Filter before capping, exactly as the merge path does above: slicing
-    # [:k] first would starve the result when the top-k hits all carry the
-    # negated term, dropping better-qualified chunks just below the cap.
     return like_hits[:k]
 
 
@@ -963,6 +956,7 @@ def _like_pool_accel(
     scope_params: list[str],
     needles: list[str],
     like_cap: int,
+    exclusion: str | None,
 ) -> list[sqlite3.Row] | None:
     """The LIKE-fallback candidate pool via the Rust kernel, or None.
 
@@ -986,8 +980,10 @@ def _like_pool_accel(
         " JOIN sources s ON s.id = n.source_id"
         " WHERE (? IS NULL OR s.notebook_id = ?)"
         " AND (json_array_length(?) = 0"
-        " OR s.id IN (SELECT value FROM json_each(?)))",
-        (notebook_id, notebook_id, *scope_params),
+        " OR s.id IN (SELECT value FROM json_each(?)))"
+        " AND (? IS NULL OR NOT (shoin_search_matches(?, n.text)"
+        " OR shoin_search_matches(?, n.context)))",
+        (notebook_id, notebook_id, *scope_params, exclusion, exclusion, exclusion),
     ).fetchall()
     triples = [
         (int(r["id"]), str(r["text"]), str(r["context"] or "")) for r in rows
@@ -1014,6 +1010,7 @@ def _like_pool_rows(
     scope_params: list[str],
     needles: list[str],
     k: int,
+    exclusion: str | None,
 ) -> list[sqlite3.Row]:
     """Candidate rows for bm25_search's LIKE fallback, best first.
 
@@ -1022,9 +1019,10 @@ def _like_pool_rows(
     disabled, or failed all land here, with identical results.
     """
     like_cap = max(k * 10, 2000)
-    pooled = _like_pool_accel(store, notebook_id, scope_params, needles, like_cap)
-    if pooled is not None:
-        return pooled
+    if accel.available():
+        pooled = _like_pool_accel(store, notebook_id, scope_params, needles, like_cap, exclusion)
+        if pooled is not None:
+            return pooled
     conditions = " OR ".join(
         "(lt LIKE ? ESCAPE '|' OR context LIKE ? ESCAPE '|')" for _ in needles
     )
@@ -1073,7 +1071,9 @@ def _like_pool_rows(
         " JOIN sources s ON s.id = n.source_id"
         " WHERE (? IS NULL OR s.notebook_id = ?)"
         " AND (json_array_length(?) = 0"
-        " OR s.id IN (SELECT value FROM json_each(?))))"
+        " OR s.id IN (SELECT value FROM json_each(?)))"
+        " AND (? IS NULL OR NOT (shoin_search_matches(?, n.text)"
+        " OR shoin_search_matches(?, n.context))))"
         ", m AS MATERIALIZED ("
         f" SELECT id, context, lt, LENGTH(lt) AS ltlen FROM norm WHERE {conditions})"
         ", ranked AS (SELECT id, "
@@ -1081,7 +1081,10 @@ def _like_pool_rows(
         " SELECT c.id, c.source_id, c.text, c.context, c.seq"
         " FROM ranked JOIN chunks c ON c.id = ranked.id"
         " ORDER BY ranked.score DESC, c.id",
-        [notebook_id, notebook_id, *scope_params, *like_params, *score_params, like_cap],
+        [
+            notebook_id, notebook_id, *scope_params, exclusion, exclusion, exclusion,
+            *like_params, *score_params, like_cap,
+        ],
     ).fetchall()
 
 

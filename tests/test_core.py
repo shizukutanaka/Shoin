@@ -2746,8 +2746,7 @@ class TestChunk(unittest.TestCase):
     def test_negation_only_query_returns_complement(self) -> None:
         """v0.2.538: a negation-only query ('-dogs') means "everything except
         X" over a bounded corpus — silently returning [] read as the
-        opposite of the truth.  The pool is the notebook's chunks capped
-        like the LIKE path, neg-filtered, k-capped."""
+        opposite of the truth.  SQLite applies exclusions before capping at k."""
         s = Store(":memory:")
         nb = s.create_notebook("n")
         src = s.add_source(nb.id, "txt", "doc", "mem://d", "sha1")
@@ -17825,7 +17824,7 @@ _DYNAMIC_COMPILE_CATALOG = {
     # +21 by the v0.2.747 LIKE-score CTE comment block in bm25_search;
     # +72 by v0.2.750 (imports +2, the LIKE pool's move into
     # _like_pool_rows/_like_pool_accel below bm25_search).
-    "search.py:1178",
+    "search.py:1181",
     # +1: _CJK_RUN_RE — rf-string over the _CJK_WORD_NEG_CLASS constant
     # character class (v0.2.650 suggestion oracle; shifted to 1935 by
     # the v0.2.662 synonym-table block, to 1965 by the v0.2.742 mmr
@@ -17834,7 +17833,7 @@ _DYNAMIC_COMPILE_CATALOG = {
     # by the v0.2.745 import block + bigram-LRU cache block, to 2040
     # by the v0.2.747 LIKE-score CTE comment block, to 2191 by
     # v0.2.750 (the shifts above plus _vector_search_accel).
-    "search.py:2127",
+    "search.py:2130",
 }
 _ERROR_CODE_CATALOG = {
     # store.py raises (StoreError)
@@ -23720,7 +23719,7 @@ class TestResidualGuards(unittest.TestCase):
             # by the v0.2.747 LIKE-score CTE comment block.
             # The vector scan uses nullcontext for an existing snapshot;
             # the single shared projection also moves the _CJK_RUN_RE site.
-            "search.py": [79, 2127],
+            "search.py": [79, 2130],
         }
         shoin_dir = Path(__file__).resolve().parent.parent / "shoin"
         actual: dict[str, list[int]] = {}
