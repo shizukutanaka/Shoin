@@ -4,10 +4,10 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from pypdf import PdfWriter
-from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+from pypdf.generic import ArrayObject, DecodedStreamObject, DictionaryObject, NameObject
 
 from shoin.citation import make_report
-from shoin.ingest import pdf_to_text
+from shoin.ingest import extract_file, pdf_to_text
 from shoin.pipeline import index_source
 from shoin.qa import build_context
 from shoin.search import retrieve
@@ -16,7 +16,7 @@ from shoin.store import Store
 _HEADER = "Regional Emergency Response and Evacuation Plan"
 
 
-def _pdf(pages: list[list[tuple[int, str]]]) -> bytes:
+def _pdf(pages: list[list[tuple[int, str]]], *, japanese: bool = False) -> bytes:
     writer = PdfWriter()
     fonts = DictionaryObject({
         NameObject("/F1"): DictionaryObject({
@@ -25,12 +25,28 @@ def _pdf(pages: list[list[tuple[int, str]]]) -> bytes:
             NameObject("/BaseFont"): NameObject("/Helvetica"),
         }),
     })
+    if japanese:
+        fonts[NameObject("/F1")] = DictionaryObject({
+            NameObject("/Type"): NameObject("/Font"),
+            NameObject("/Subtype"): NameObject("/Type0"),
+            NameObject("/BaseFont"): NameObject("/HeiseiKakuGo-W5"),
+            NameObject("/Encoding"): NameObject("/Identity-H"),
+            NameObject("/DescendantFonts"): ArrayObject([DictionaryObject({
+                NameObject("/Type"): NameObject("/Font"),
+                NameObject("/Subtype"): NameObject("/CIDFontType0"),
+                NameObject("/BaseFont"): NameObject("/HeiseiKakuGo-W5"),
+            })]),
+        })
+
+    def encoded(line: str) -> str:
+        return f"<{line.encode('utf-16-be').hex()}>" if japanese else f"({line})"
+
     for rows in pages:
         page = writer.add_blank_page(612, 792)
         page[NameObject("/Resources")] = DictionaryObject({NameObject("/Font"): fonts})
         stream = DecodedStreamObject()
         stream.set_data("\n".join(
-            f"BT /F1 10 Tf 54 {y} Td ({line}) Tj ET" for y, line in rows
+            f"BT /F1 10 Tf 54 {y} Td {encoded(line)} Tj ET" for y, line in rows
         ).encode("ascii"))
         page[NameObject("/Contents")] = writer._add_object(stream)
     with BytesIO() as output:
@@ -39,6 +55,31 @@ def _pdf(pages: list[list[tuple[int, str]]]) -> bytes:
 
 
 class TestPdfMargins(unittest.TestCase):
+    def test_native_japanese_pdf_citations_keep_page_boundaries(self) -> None:
+        first = "各部署で緊急連絡先を確認します。"
+        second = "指定避難先は中央公民館です。"
+        data = _pdf([[(695, first)], [(695, second)]], japanese=True)
+        with TemporaryDirectory() as folder, Store(":memory:") as store:
+            path = Path(folder) / "避難手順.pdf"
+            path.write_bytes(data)
+            self.assertEqual(extract_file(path).text, f"{first}\n\n{second}")
+            nb = store.create_notebook("防災")
+            indexed = index_source(store, nb.id, str(path), title="避難手順" * 60)
+            self.assertEqual(indexed.n_chunks, 2)
+            [page_two] = retrieve(store, nb.id, "中央公民館", k=1)
+            [page_one] = retrieve(store, nb.id, "緊急連絡先", k=1)
+            self.assertEqual(page_two.text, second)
+            ctx = build_context(store, [page_two, page_one], query="中央公民館")
+            self.assertIn(f"§ Page 1\n{first}", ctx.source_bodies[0])
+            self.assertIn(f"§ Page 2\n{second}", ctx.source_bodies[0])
+            report = make_report(
+                "指定避難先は中央公民館です [S1]。",
+                ctx.source_titles, source_bodies=ctx.source_bodies,
+                source_contexts=ctx.source_contexts,
+            )
+            self.assertEqual(report["source_contexts"], {"S1": "Page 2"})
+            self.assertEqual(report["confirmed"], [1])
+
     def test_running_margins_do_not_consume_excerpt_budget(self) -> None:
         pages = [
             [
