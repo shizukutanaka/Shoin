@@ -1108,6 +1108,8 @@ def _docx_elements(root: ET.Element, stop: str, ns: str) -> Iterator[ET.Element]
         element = next(pending[-1], None)
         if element is None:
             pending.pop()
+        elif element.tag == ns + "tr" and element.find(f"{ns}trPr/{ns}del") is not None:
+            continue
         elif element.tag not in omitted:
             yield element
             if element.tag != stop and len(element):
