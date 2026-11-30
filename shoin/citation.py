@@ -1028,6 +1028,7 @@ def numeric_mismatches(text: str, source_texts: dict[int, str]) -> list[int]:
         for n, t in source_texts.items()
     }
     src_nums = {n: _numbers_expanded(t) for n, t in src_norm.items()}
+    src_decimals = {n: [value for value in nums if "." in value] for n, nums in src_nums.items()}
     src_conv = {n: _conv_values(t) for n, t in src_norm.items()}
     src_rate = {n: _rate_values(t) for n, t in src_norm.items()}
     out: set[int] = set()
@@ -1057,8 +1058,8 @@ def numeric_mismatches(text: str, source_texts: dict[int, str]) -> list[int]:
                 claims_n = [claim_text]
             for claim_n in claims_n:
                 # Exact set membership catches expanded magnitudes (32000 ↔ 3.2万);
-                # the substring fallback preserves v0.2.184's rounding tolerance
-                # (claim "63" stays silent inside source "63.5%"); the conversion
+                # Dropping trailing decimal precision is allowed (63 vs 63.5),
+                # but matching part of the integer isn't (25 vs 125). The conversion
                 # check suppresses only when the claim's OWN unit pairs with the
                 # same canonical value in the same family — "300円" against a
                 # source saying "5時間" (→300min) stays flagged because 円 is
@@ -1085,9 +1086,10 @@ def numeric_mismatches(text: str, source_texts: dict[int, str]) -> list[int]:
                     conv: dict[str, set[tuple[int, float]]],
                     rate: set[str],
                 ) -> bool:
+                    decimal_prefix = num if "." in num else num + "."
                     if (
                         num in src_nums[n]
-                        or num in src_norm[n]
+                        or any(value.startswith(decimal_prefix) for value in src_decimals[n])
                         or not conv.get(num, set()).isdisjoint(src_conv[n])
                     ):
                         return False

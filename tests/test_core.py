@@ -3566,6 +3566,49 @@ class TestIngest(unittest.TestCase):
         self.assertIn("本文段落", text)
         self.assertNotIn("bad()", text)
 
+    def test_html_keeps_ruby_base_text_and_following_prose(self) -> None:
+        for html, expected in (
+            (
+                "<p><ruby>観測<rp>（</rp><rt>かんそく</rt><rp>）</rp>"
+                "地点<rt>ちてん</rt></ruby>は屋上です。</p>",
+                "観測地点は屋上です。",
+            ),
+            (
+                "<p><ruby>生態<rp>（<rt>せいたい<rp>）</ruby>"
+                "<ruby>調査<rt>ちょうさ</ruby>は六月に開始します。</p>",
+                "生態調査は六月に開始します。",
+            ),
+            (
+                "<p><ruby><ruby>確認<rt>かくにん</rt></ruby><rt>けんさ<br>てすと"
+                "</rt></ruby>できます。</p>",
+                "確認できます。",
+            ),
+            (
+                "<p><ruby>調査<rt>ちょうさ</p><p>次の段落。</p>",
+                "調査\n次の段落。",
+            ),
+        ):
+            with self.subTest(html=html):
+                self.assertEqual(html_to_text(html), ("", expected))
+
+    def test_index_html_ruby_base_is_searchable_without_embeddings(self) -> None:
+        from shoin.pipeline import index_source
+        from shoin.search import retrieve
+
+        para = (
+            "<ruby>避<rt>ひ</rt>難<rt>なん</rt>経<rt>けい</rt>路<rt>ろ</rt></ruby>"
+            "は北階段です。"
+        )
+        with tempfile.TemporaryDirectory() as tmp, make_store() as store:
+            path = Path(tmp) / "instructions.html"
+            path.write_bytes(f"<title>案内</title><p>{para}</p>".encode("cp932"))
+            nb = store.create_notebook("防災")
+            indexed = index_source(store, nb.id, str(path))
+            hits = retrieve(store, nb.id, "避難経路", k=1)
+
+        self.assertEqual(indexed.n_embedded, 0)
+        self.assertEqual([hit.text for hit in hits], ["避難経路は北階段です。"])
+
     def test_html_title_inside_noscript_does_not_pollute_body(self) -> None:
         """An unclosed <title> inside <noscript> must not route body content to
         title_parts after </noscript> closes the skip context."""
@@ -3894,6 +3937,62 @@ class TestIngest(unittest.TestCase):
             with self.assertRaises(IngestError) as cm:
                 extract_file(p)  # blank page -> no text
             self.assertEqual(cm.exception.code, "INGEST_EMPTY")
+
+    def test_pdf_soft_hyphen_restores_search_without_removing_hard_hyphens(self) -> None:
+        from pypdf import PdfWriter
+        from pypdf.generic import DecodedStreamObject, DictionaryObject, IndirectObject, NameObject
+
+        from shoin.pipeline import index_source
+        from shoin.search import retrieve
+
+        writer = PdfWriter()
+        name = NameObject
+
+        def stream(data: bytes) -> IndirectObject:
+            obj = DecodedStreamObject()
+            obj.set_data(data)
+            return writer._add_object(obj)
+
+        cmap = stream(
+            b"/CIDInit /ProcSet findresource begin 12 dict begin\nbegincmap\n"
+            b"1 begincodespacerange\n<00> <FF>\nendcodespacerange\n"
+            b"1 beginbfchar\n<AD> <00AD>\nendbfchar\nendcmap\nend\nend"
+        )
+        font = DictionaryObject({
+            name("/Type"): name("/Font"),
+            name("/Subtype"): name("/Type1"),
+            name("/BaseFont"): name("/Helvetica"),
+            name("/Encoding"): name("/WinAnsiEncoding"),
+            name("/ToUnicode"): cmap,
+        })
+        for lines in (
+            (rb"thermo\255", b"dynamics and electro-", b"magnetic effects.",
+             rb"micro\255scope and page\255"),
+            (b"boundary.",),
+        ):
+            page = writer.add_blank_page(width=420, height=595)
+            page[name("/Resources")] = DictionaryObject({
+                name("/Font"): DictionaryObject({name("/F1"): font}),
+            })
+            contents = b" Tj T* ".join(b"(" + line + b")" for line in lines)
+            page[name("/Contents")] = stream(
+                b"BT /F1 12 Tf 20 TL 50 550 Td " + contents + b" Tj ET"
+            )
+        with tempfile.TemporaryDirectory() as tmp, make_store() as store:
+            path = Path(tmp) / "report.pdf"
+            with path.open("wb") as f:
+                writer.write(f)
+            extracted = extract_file(path)
+            self.assertEqual(
+                extracted.text,
+                "thermodynamics and electro-\nmagnetic effects.\nmicroscope and page\n\nboundary.",
+            )
+            nb = store.create_notebook("Report")
+            indexed = index_source(store, nb.id, str(path))
+            hits = retrieve(store, nb.id, "thermodynamics", k=1)
+            self.assertEqual(indexed.n_embedded, 0)
+            self.assertEqual([hit.source_id for hit in hits], [indexed.source.id])
+            self.assertIn("thermodynamics", hits[0].text)
 
     # --- SSRF guard ---
 
@@ -6878,6 +6977,24 @@ class TestDebugAid(unittest.TestCase):
 
 
 class TestQA(unittest.TestCase):
+    def test_ask_flags_cited_count_that_only_matches_inside_another_count(self) -> None:
+        from shoin.qa import ask
+
+        class _FixedAnswer:
+            embedding_model = ""
+
+            def chat(self, messages, temperature=0.2):
+                return "The survey counted 25 participants [S1]."
+
+        with make_store() as store:
+            nb = store.create_notebook("Survey notes")
+            src = store.add_source(nb.id, "txt", "Field notes", "mem://notes", "digest")
+            store.add_chunks(src.id, ["The survey counted 125 participants."])
+            answer = ask(store, _FixedAnswer(), nb.id, "How many participants?", persist=False)
+
+        self.assertEqual(answer.report["confirmed"], [])
+        self.assertEqual(answer.report.get("numeric_mismatch"), [1])
+
     def test_history_cite_re_strips_normal_citations(self) -> None:
         """_HISTORY_CITE_RE must strip [S1], [S1, S2], and full-width [Ｓ１] markers."""
         from shoin.qa import _HISTORY_CITE_RE
@@ -7864,6 +7981,23 @@ class TestNumericMismatches(unittest.TestCase):
             numeric_mismatches("採用率は63%だった。[S1]", {1: "採用率は63.5%だった。"}),
             [],
         )
+
+    def test_numeric_match_requires_full_integer_part(self) -> None:
+        from shoin.citation import numeric_mismatches
+
+        for claim, source, expected in (
+            ("12", "125", [1]),
+            ("25", "125", [1]),
+            ("25.5", "125.5", [1]),
+            ("56", "63.56", [1]),
+            ("63.5", "63.56", []),
+        ):
+            with self.subTest(claim=claim, source=source):
+                self.assertEqual(
+                    numeric_mismatches(f"The rate was {claim}% [S1].",
+                                       {1: f"The rate was {source}%."}),
+                    expected,
+                )
 
     def test_kanji_numeral_shorthand_matches(self) -> None:
         """"一万" and "10000" assert the same value — single-kanji shorthand
@@ -17470,7 +17604,7 @@ _DYNAMIC_COMPILE_CATALOG = {
     "chunk.py:213",
     "citation.py:663", "citation.py:667", "citation.py:679",
     "citation.py:680", "citation.py:717", "citation.py:730",
-    "citation.py:1125", "citation.py:1532", "citation.py:1773",
+    "citation.py:1127", "citation.py:1534", "citation.py:1775",
     # +2 by the v0.2.750 import block (accel / sqlite3).
     "search.py:78",
     # shifted +153 by the v0.2.662 synonym-table block (952 -> 1105);
@@ -23306,7 +23440,7 @@ class TestResidualGuards(unittest.TestCase):
         baseline: dict[str, list[int]] = {
             # +1 by the v0.2.750 accel import in chunk.py (212 -> 213).
             "chunk.py": [213],
-            "citation.py": [663, 667, 679, 680, 730, 1125, 1532, 1773],
+            "citation.py": [663, 667, 679, 680, 730, 1127, 1534, 1775],
             # +1: _CJK_RUN_RE interpolates _CJK_WORD_NEG_CLASS, a module
             # constant character class — same static-constant category as
             # the other sites (v0.2.650 suggestion oracle). Both search.py
