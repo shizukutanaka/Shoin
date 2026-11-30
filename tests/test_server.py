@@ -1261,6 +1261,41 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(status, 404)
         self.assertEqual(err["error"]["code"], "SOURCE_NOT_FOUND")  # type: ignore[index]
 
+    def test_saved_question_rerun_checks_current_japanese_evidence(self) -> None:
+        _, nb = self._json("POST", "/api/notebooks", {"name": "出張規程の定型質問"})
+        _, foreign = self._json("POST", "/api/notebooks", {"name": "別のノート"})
+        with Store(self.server.RequestHandlerClass.db) as store:
+            src = store.add_source(nb["id"], "txt", "出張規程", "規程.txt", "test")
+            cid = store.add_chunks(src.id, ["出張規程：日当は三千円です。"])[0]
+        path = f"/api/notebooks/{nb['id']}/saved-questions"
+        question = "出張規程の日当はいくらですか？"
+        status, saved = self._json("POST", path, {"question": question})
+        self.assertEqual(status, 200)
+        qid = saved["id"]
+        self.assertEqual(self._json("GET", path), (
+            200, {"questions": [{"id": qid, "question": question, "last_run_at": None}]},
+        ))
+        status, first = self._json("POST", f"{path}/{qid}/run")
+        self.assertEqual(status, 200)
+        self.assertIsNone(first["changed"])
+        self.assertIsNotNone(first["last_run_at"])
+        self.assertEqual(self._json("PATCH", f"/api/chunks/{cid}", {
+            "text": "出張規程：日当は五千円です。",
+        })[0], 200)
+        status, second = self._json("POST", f"{path}/{qid}/run")
+        self.assertEqual(status, 200)
+        self.assertEqual(second["changed"], {"text": False, "evidence": True})
+        self.assertEqual(
+            second["report"]["source_excerpts"]["S1"],  # type: ignore[index]
+            "出張規程：日当は五千円です。",
+        )
+        self.assertEqual(
+            self._json("POST", f"/api/notebooks/{foreign['id']}/saved-questions/{qid}/run")[0],
+            404,
+        )
+        self.assertEqual(self._json("DELETE", f"{path}/{qid}")[0], 200)
+        self.assertEqual(self._json("GET", path)[1]["questions"], [])
+
     def test_source_replacement_exposes_japanese_history_and_diff(self) -> None:
         _, nb = self._json("POST", "/api/notebooks", {"name": "版の履歴"})
         old = "就業規則：受付は九時です。"

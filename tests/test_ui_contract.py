@@ -3530,6 +3530,54 @@ const closeViewer = () => {};
         rc, out = _run_node(harness)
         self.assertEqual(rc, 0, out)
 
+    def test_saved_question_rerun_renders_evidence_change(self) -> None:
+        if not shutil.which("node"):
+            self.skipTest("node not available; JS behavior check skipped")
+        render = _js_block(_script(), "async function refreshSavedQuestions")
+        harness = """
+import assert from "node:assert/strict";
+const mk = (textContent = "") => ({
+  textContent, children: [], open: true,
+  append(...children){ this.children.push(...children); },
+  replaceChildren(){ this.children = []; this.textContent = ""; }
+});
+const list = mk(), panel = mk(), paths = [];
+const $ = selector => selector === "#savedList" ? list : panel;
+const el = (tag, css, text) => mk(text);
+const t = key => key;
+const cur = {id:5};
+let _savedListSeq = 0;
+const api = async (path, opts = {}) => {
+  paths.push([path, opts.method || "GET"]);
+  const payload = opts.method === "POST"
+    ? {last_run_at:"now", changed:{evidence:true, text:false},
+       answer:"日当は五千円です [S1]。", report:{cited:[1]}}
+    : {questions:[{id:7, question:"出張の日当は？"}]};
+  return {json:async () => payload};
+};
+const renderWithSeals = (el, answer, report) => {
+  assert.deepEqual(report.cited,[1]);
+  el.textContent = answer;
+};
+const reportBadges = () => {};
+""" + render + """
+await refreshSavedQuestions();
+const row = list.children[0];
+assert.equal(row.children[0].textContent, "出張の日当は？");
+await row.children[1].onclick();
+assert.deepEqual(paths, [
+  ["/api/notebooks/5/saved-questions", "GET"],
+  ["/api/notebooks/5/saved-questions/7/run", "POST"]
+]);
+const result = row.children[3];
+assert.equal(result.children[0].textContent, "saved.evidence");
+assert.equal(result.children[1].textContent, "日当は五千円です [S1]。");
+console.log("ok");
+"""
+        rc, out = _run_node(harness)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("ok", out)
+
     def test_source_version_diff_renders_japanese_changes(self) -> None:
         if not shutil.which("node"):
             self.skipTest("node not available; JS behavior check skipped")

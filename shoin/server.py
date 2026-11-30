@@ -86,6 +86,7 @@ from .qa import (
     history_messages,
     prepare_retrieval,
     retrieve_prepared,
+    run_saved_question,
 )
 from .qa import (
     _t as _qa_t,
@@ -634,6 +635,10 @@ class _Handler(BaseHTTPRequestHandler):
         ("POST", r"^/api/notebooks/(\d+)/studio$", "studio"),
         ("POST", r"^/api/notebooks/(\d+)/studio/audio$", "studio_audio"),
         ("GET", r"^/api/notebooks/(\d+)/questions$", "questions"),
+        ("GET", r"^/api/notebooks/(\d+)/saved-questions$", "saved_questions"),
+        ("POST", r"^/api/notebooks/(\d+)/saved-questions$", "saved_question_add"),
+        ("DELETE", r"^/api/notebooks/(\d+)/saved-questions/(\d+)$", "saved_question_delete"),
+        ("POST", r"^/api/notebooks/(\d+)/saved-questions/(\d+)/run$", "saved_question_run"),
         ("POST", r"^/api/notebooks/(\d+)/notes$", "note_add"),
         ("DELETE", r"^/api/notes/(\d+)$", "note_delete"),
         ("DELETE", r"^/api/notebooks/(\d+)/messages$", "nb_clear_chat"),
@@ -1430,6 +1435,29 @@ class _Handler(BaseHTTPRequestHandler):
             {"id": chunk.id, "source_id": chunk.source_id, "seq": chunk.seq,
              "text": chunk.text}
         )
+
+    def _h_saved_questions(self, nb_id: int) -> None:
+        with Store(self.db) as store:
+            self._json({"questions": store.list_saved_questions(nb_id)})
+
+    def _h_saved_question_add(self, nb_id: int) -> None:
+        question = self._require(self._read_json(), "question")
+        with Store(self.db) as store:
+            self._json({"id": store.add_saved_question(nb_id, question)})
+
+    def _h_saved_question_delete(self, nb_id: int, question_id: int) -> None:
+        with Store(self.db) as store:
+            store.delete_saved_question(nb_id, question_id)
+        self._json({"ok": True})
+
+    def _h_saved_question_run(self, nb_id: int, question_id: int) -> None:
+        with Store(self.db) as store:
+            with self.generation_lock:
+                answer, timestamp, changed = run_saved_question(store, self.llm, nb_id, question_id)
+        self._json({
+            "answer": answer.text, "report": dict(answer.report), "degraded": answer.degraded,
+            "last_run_at": timestamp, "changed": changed,
+        })
 
     def _h_studio(self, nb_id: int) -> None:
         kind = self._require(self._read_json(), "kind")

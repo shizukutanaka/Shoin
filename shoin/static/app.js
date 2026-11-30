@@ -73,6 +73,14 @@ const I18N = {
     "chat.hint":"ヒント: -語 で除外検索(例: Python -legacy)。/ で質問へ、1/2/3 でペイン切替",
     "a11y.lang":"言語切替","a11y.upload":"ファイルをアップロード","a11y.url":"URL",
     "a11y.questions":"推奨質問","a11y.delsrc":"ソースを削除","a11y.viewsrc":"ソースを表示: ",
+    "saved.title":"定型質問","saved.add":"質問を保存","saved.run":"再実行","saved.delete":"削除",
+    "saved.empty":"保存した質問はありません。",
+    "saved.draft":"入力欄に保存する質問を入力してください。",
+    "saved.first":"初回の回答を比較基準にしました。",
+    "saved.incomplete":"回答が不完全なため、比較基準は更新されませんでした。",
+    "saved.same":"前回と比べて回答本文と引用根拠に変更はありません。",
+    "saved.text":"前回から回答本文が変わりました。",
+    "saved.evidence":"前回から引用根拠が変わりました。",
     "a11y.citation":"引用 S","a11y.delnote":"ノートを削除","a11y.nbname":"書院名","a11y.ask":"質問","a11y.notetitle":"題","a11y.notebody":"本文"
   },
   en: {
@@ -147,6 +155,14 @@ const I18N = {
     "chat.hint":"Tip: use -word to exclude (e.g. Python -legacy). / focuses, 1/2/3 switches panes",
     "a11y.lang":"Switch language","a11y.upload":"Upload file","a11y.url":"URL",
     "a11y.questions":"Suggested questions","a11y.delsrc":"Delete source","a11y.viewsrc":"View source: ",
+    "saved.title":"Saved questions","saved.add":"Save question","saved.run":"Run again",
+    "saved.delete":"Remove","saved.empty":"No saved questions.",
+    "saved.draft":"Enter a question to save it.",
+    "saved.first":"First answer recorded for comparison.",
+    "saved.incomplete":"The answer was incomplete; the comparison baseline was not updated.",
+    "saved.same":"Answer text and cited evidence are unchanged.",
+    "saved.text":"Answer text changed since the previous run.",
+    "saved.evidence":"Cited evidence changed since the previous run.",
     "a11y.citation":"Citation S","a11y.delnote":"Delete note","a11y.nbname":"Notebook name","a11y.ask":"Question","a11y.notetitle":"Title","a11y.notebody":"Body"
   }
 };
@@ -400,6 +416,8 @@ function startSourceRename(s, tt, row, prefillValue){
   return input;
 }
 function renderNotebook(){
+  const savedPanel = $("#savedQuestions");
+  if (savedPanel) savedPanel.open = false;
   $("#nbTitle").textContent = cur ? `${t("app.title")} — ${cur.name}` : t("app.title");
   $("#srcAdders").hidden = !cur;
   const list = $("#srcList");
@@ -1105,6 +1123,81 @@ async function refreshQuestions(){
     });
   }catch(_e){ /* suggestions are best-effort */ }
 }
+let _savedListSeq = 0;
+async function refreshSavedQuestions(){
+  const list = $("#savedList");
+  list.replaceChildren();
+  const seq = ++_savedListSeq;
+  const nb = cur;
+  if (!nb) return;
+  const active = () => cur === nb && seq === _savedListSeq && $("#savedQuestions").open;
+  try{
+    const j = await (await api(`/api/notebooks/${nb.id}/saved-questions`)).json();
+    if (!active()) return;
+    if (!j.questions.length) list.append(el("p",null,t("saved.empty")));
+    for (const q of j.questions){
+      const row = el("div","msg");
+      const run = el("button","btn",t("saved.run"));
+      const del = el("button","btn",t("saved.delete"));
+      const result = el("div",null);
+      row.append(el("p",null,q.question),run,del,result);
+      list.append(row);
+      run.onclick = async () => {
+        run.disabled = true; del.disabled = true;
+        result.textContent = t("busy");
+        try{
+          const j = await (await api(`/api/notebooks/${nb.id}/saved-questions/${q.id}/run`, {method:"POST"})).json();
+          if (!active()) return;
+          result.replaceChildren();
+          const changed = j.changed;
+          const keys = !j.last_run_at ? ["saved.incomplete"]
+            : !changed ? ["saved.first"]
+            : !changed.text && !changed.evidence ? ["saved.same"]
+            : [changed.text && "saved.text", changed.evidence && "saved.evidence"].filter(Boolean);
+          for (const key of keys) result.append(el("div","section-label",t(key)));
+          const body = el("div","body");
+          renderWithSeals(body,j.answer,j.report);
+          result.append(body);
+          const badges = el("div","cites");
+          reportBadges(badges,j.report);
+          result.append(badges);
+        }catch(e){ if (active()) result.textContent = e.message; }
+        finally{ run.disabled = false; del.disabled = false; }
+      };
+      del.onclick = async () => {
+        run.disabled = true; del.disabled = true;
+        try{
+          await api(`/api/notebooks/${nb.id}/saved-questions/${q.id}`, {method:"DELETE"});
+          if (active()){
+            row.remove();
+            if (!list.children.length) list.append(el("p",null,t("saved.empty")));
+          }
+        }catch(e){ if (active()) toast(e.message); }
+        finally{ run.disabled = false; del.disabled = false; }
+      };
+    }
+  }catch(e){ if (active()) list.textContent = e.message; }
+}
+$("#savedQuestions").ontoggle = () => {
+  if ($("#savedQuestions").open) refreshSavedQuestions();
+  else ++_savedListSeq;
+};
+$("#saveQuestion").onclick = async () => {
+  const nb = cur;
+  if (!nb) return;
+  const question = $("#askInput").value.trim();
+  if (!question){ toast(t("saved.draft")); return; }
+  const btn = $("#saveQuestion");
+  btn.disabled = true;
+  try{
+    await jpost(`/api/notebooks/${nb.id}/saved-questions`, {question});
+    if (cur !== nb) return;
+    const panel = $("#savedQuestions");
+    if (panel.open) refreshSavedQuestions();
+    else panel.open = true;
+  }catch(e){ if (cur === nb) toast(e.message); }
+  finally{ btn.disabled = false; }
+};
 // v0.2.697/698: a cap disclosure is a pager, not dead text — every
 // *_omitted field is accompanied by a GET ...?offset= scan endpoint the
 // UI must actually call, or the rows beyond the cap are unreachable

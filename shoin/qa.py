@@ -8,6 +8,8 @@ defense). Degrades to a search-only answer when the LLM is unreachable.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 import sqlite3
 import sys
@@ -934,6 +936,8 @@ def ask(
     persist: bool = True,
     source_ids: list[int] | None = None,
     on_delta: Callable[[str], None] | None = None,
+    *,
+    use_history: bool = True,
 ) -> Answer:
     """Grounded Q&A over a notebook. Never raises on LLM unavailability.
 
@@ -946,7 +950,7 @@ def ask(
     """
     t0 = time.monotonic()
     try:
-        history = history_messages(store, notebook_id)  # before persisting this turn
+        history = history_messages(store, notebook_id) if use_history else []
         retrieval_q = expand_query(question, history)
         qvec = _query_vector(llm, retrieval_q) if _check_embed_model_ok(store, llm) else None
         # v0.2.720: the grounding corpus is one commit point. retrieve()
@@ -1075,3 +1079,25 @@ def ask(
         ms=ms,
     )
     return answer
+
+
+def run_saved_question(
+    store: Store, llm: ChatBackend, notebook_id: int, question_id: int,
+) -> tuple[Answer, str | None, dict[str, bool] | None]:
+    question = store.saved_question_text(notebook_id, question_id)
+    answer = ask(store, llm, notebook_id, question, persist=False, use_history=False)
+    report = answer.report
+    if answer.degraded or report.get("truncated") or not answer.text.strip():
+        return answer, None, None
+    excerpts = report.get("source_excerpts", {})
+    sections = report.get("source_contexts", {})
+    evidence = sorted(
+        (sections.get(label, ""), excerpts[label])
+        for n in set(report["cited"]) if (label := f"S{n}") in excerpts
+    )
+    timestamp, changed = store.record_saved_question_run(
+        notebook_id, question_id,
+        hashlib.sha256(answer.text.encode()).hexdigest(),
+        hashlib.sha256(json.dumps(evidence, ensure_ascii=False).encode()).hexdigest(),
+    )
+    return answer, timestamp, changed
