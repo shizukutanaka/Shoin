@@ -101,6 +101,8 @@ _DISCLAIMER_MARKERS = (
     "記載がありませ",
     "記載はありませ",
     "記載は見当たら",
+    "記載されていませ",
+    "記載されていない",
     "言及がありませ",
     "言及はありませ",
     "記述がありませ",
@@ -404,13 +406,17 @@ _JA_REGISTER = (
 )
 
 
+def _expand_english_contractions(text: str) -> str:
+    return _EN_CONTRACTION_RE.sub(
+        lambda m: _EN_CONTRACTIONS.get(m[0], m[0]), text.replace("’", "'")
+    )
+
+
 def _light_wording(wording: str) -> str:
     wording = wording.replace("“", '"').replace("”", '"')
     if any(mark in wording for mark in ('"', "「", "」", "『", "』")):
         return wording
-    wording = _EN_CONTRACTION_RE.sub(
-        lambda m: _EN_CONTRACTIONS.get(m[0], m[0]), wording.replace("’", "'")
-    )
+    wording = _expand_english_contractions(wording)
     wording = _EN_DATE_COMMA_RE.sub(r"\1 ", wording)
     for polite, plain in _JA_REGISTER:
         if wording.endswith(polite):
@@ -1825,6 +1831,15 @@ def degenerate_spans(text: str, *, history: str = "") -> list[str]:
 # generic 2-char _bigrams() floor used elsewhere, which is too lenient for this
 # purpose (a 3-char filler word already clears it).
 _MIN_CLAIM_CHARS = 5
+_NUMERIC_ANSWER_RE = re.compile(r"[+\-−]?\d+(?:,\d{3})*(?:\.\d+)?\s*%?")
+
+
+def _is_numeric_answer(bare: str) -> bool:
+    return _NUMERIC_ANSWER_RE.fullmatch(bare.rstrip(".。!！").rstrip()) is not None
+
+
+def _has_claim(bare: str) -> bool:
+    return len(re.sub(r"\s+", "", bare)) >= _MIN_CLAIM_CHARS or _is_numeric_answer(bare)
 
 # A bracket run that OPENS a fragment trails the previous sentence
 # ("claim. [S1] next.") — the same backward convention _segment_claims()
@@ -1897,7 +1912,7 @@ def uncited_sentences(text: str) -> list[str]:
         nls = 0
         nums = extract_citations(sentence)
         bare = _BRACKET_RE.sub(" ", unicodedata.normalize("NFKC", sentence)).strip()
-        has_claim = len(re.sub(r"\s+", "", bare)) >= _MIN_CLAIM_CHARS
+        has_claim = _has_claim(bare)
         is_item = _LIST_PREFIX_RE.match(sentence) is not None
         # A cited enumeration lead-in ("…[S1]：" or "…の通り[S1]。") scopes the
         # contiguous list block it introduces — its citation covers every item.
@@ -1953,7 +1968,7 @@ def uncited_sentences(text: str) -> list[str]:
                 sentence = sentence[lm.end() :].strip()
                 nums = extract_citations(sentence)
                 bare = _BRACKET_RE.sub(" ", unicodedata.normalize("NFKC", sentence)).strip()
-                has_claim = len(re.sub(r"\s+", "", bare)) >= _MIN_CLAIM_CHARS
+                has_claim = _has_claim(bare)
                 lm = None
             if nums:
                 # Every marker covers only the claim segment BEFORE it, so the
@@ -1981,9 +1996,7 @@ def uncited_sentences(text: str) -> list[str]:
                     bare = _BRACKET_RE.sub(
                         " ", unicodedata.normalize("NFKC", sentence)
                     ).strip()
-                    has_claim = (
-                        len(re.sub(r"\s+", "", bare)) >= _MIN_CLAIM_CHARS
-                    )
+                    has_claim = _has_claim(bare)
         # Not a pure citation trailer: any still-pending sentence was never resolved
         # by a trailing citation, so it truly has no citation attached — flag it.
         if pending is not None:
@@ -1995,7 +2008,8 @@ def uncited_sentences(text: str) -> list[str]:
             continue  # enumeration item covered by the cited lead-in
         if not has_claim:
             continue  # too short/trivial to carry a claim worth flagging
-        if any(marker in sentence.casefold() for marker in _DISCLAIMER_MARKERS):
+        disclaimer_text = _expand_english_contractions(sentence.casefold())
+        if any(marker in disclaimer_text for marker in _DISCLAIMER_MARKERS):
             continue  # explicit "not in source" — correct behavior, not a gap
         if _FRAMING_RE.match(bare):
             continue  # describes the answer's structure, not source content
@@ -2142,6 +2156,9 @@ def make_report(
             supported: list[str] = []
             supported_src: dict[str, str] = {}
             for s in uncited:
+                bare = _BRACKET_RE.sub(" ", unicodedata.normalize("NFKC", s)).strip()
+                if _is_numeric_answer(bare):
+                    continue  # The same value in a source may answer a different question.
                 wording = _evidence_text(s)
                 match = next(
                     (i for i, body in enumerate(bodies) if _contains_wording(wording, body)), None
