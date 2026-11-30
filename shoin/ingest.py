@@ -1,6 +1,6 @@
 """Source ingestion: text extraction for files and URLs with SSRF guards.
 
-Supported kinds: txt, md, html, pdf, docx, vtt, url. All extraction is local; URL fetch
+Supported kinds: txt, csv, md, html, pdf, docx, vtt, url. All extraction is local; URL fetch
 is the only network path and is restricted to public http(s) hosts.
 """
 
@@ -38,6 +38,7 @@ from .config import (
 
 _EXT_KIND = {
     ".txt": "txt",
+    ".csv": "csv",
     ".md": "md",
     ".markdown": "md",
     ".html": "html",

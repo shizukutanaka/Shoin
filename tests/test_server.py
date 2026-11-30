@@ -1341,6 +1341,25 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(results["hits"][0]["source_id"], src_id)
         self.assertEqual(results["hits"][0]["text"], "Whales migrate seasonally.")
 
+    def test_upload_csv_indexes_cp932_text(self) -> None:
+        _, nb = self._json("POST", "/api/notebooks", {"name": "Inventory"})
+        text = '備品,保管場所\r\n予備電源,"第8保管庫,北側"\r\n'
+        status, _, raw = self._req(
+            "POST", f"/api/notebooks/{nb['id']}/upload", text.encode("cp932"),
+            {"X-Filename": urllib.parse.quote("備品.CSV")},
+        )
+        self.assertEqual(status, 201, raw)
+        source = json.loads(raw)["source"]
+        self.assertEqual(source["title"], "備品.CSV")
+        _, detail = self._json("GET", f"/api/notebooks/{nb['id']}")
+        self.assertEqual(detail["sources"][0]["kind"], "csv")
+        status, result = self._json(
+            "POST", f"/api/notebooks/{nb['id']}/search", {"question": "予備電源"},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(result["hits"][0]["source_id"], source["id"])
+        self.assertIn('予備電源,"第8保管庫,北側"', result["hits"][0]["text"])
+
     def test_upload_docx_indexes_japanese_text(self) -> None:
         from test_docx import sample_docx
 
