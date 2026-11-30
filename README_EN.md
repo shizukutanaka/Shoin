@@ -183,6 +183,8 @@ shoin messages export 1 12 --format docx > report.docx
 
 ### Search behavior (Japanese text)
 
+Use **Search** in the Web UI header to look for passages across all notebooks, not just the one you have open. Results show the notebook, source, and matching passage. Open the excerpt or go to the owning notebook from any result. The search does not add to chat history and works without a model.
+
 Hybrid search: BM25 (FTS5 trigram) + vectors. Variations in Japanese orthography are absorbed automatically at search time:
 
 - **Width and glyph variants match each other**: full-width kana (データベース) / half-width kana (ﾃﾞｰﾀﾍﾞｰｽ, common in legacy cp932 data) / full-width alphanumerics (ＧＰＵ, ２０２４) / ASCII (GPU) all match. The indexed text is kept verbatim; the query side is expanded into variants (v0.2.144).

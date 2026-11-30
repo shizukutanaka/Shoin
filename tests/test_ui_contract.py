@@ -401,6 +401,95 @@ const mkRes = (ok, status, body, bad) => ({
         rc, out = _run_node(harness)
         self.assertEqual(rc, 0, out)
 
+    def test_global_search_dialog_renders_and_opens_cross_notebook_results(self) -> None:
+        if not shutil.which("node"):
+            self.skipTest("node not available; JS behavior check skipped")
+        html, src = _html(), _script()
+        self.assertIn('<dialog id="globalSearch" aria-labelledby="globalSearchTitle">', html)
+        self.assertRegex(html, r'id="globalSearchOpen"[^>]+aria-haspopup="dialog"')
+        self.assertIn('wireGlobalSearch($("#globalSearch"), $("#globalSearchOpen")', src)
+        harness = """
+import assert from "node:assert/strict";
+const t = key => key;
+const el = (tag, cls, text) => ({
+  tag, cls, textContent:text ?? "", children:[], dataset:{},
+  append(...nodes){ this.children.push(...nodes); },
+  replaceChildren(){ this.children = []; },
+  focus(){ focused = this; },
+});
+let focused, openedSource, openedNotebook;
+const showSource = (...args) => { openedSource = args; };
+const openNotebook = id => { openedNotebook = id; };
+const requests = [];
+const api = (url, options) => new Promise((resolve, reject) => {
+  assert.equal(url, "/api/search");
+  assert.equal(options.method, "POST");
+  requests.push({options, resolve, reject});
+});
+const dialog = {
+  open:false,
+  showModal(){ this.open = true; },
+  close(){ this.open = false; this.onclose(); },
+  addEventListener(name, fn){ assert.equal(name, "close"); this.onclose = fn; },
+};
+const [trigger, closeButton, form, input, status, results] = Array.from({length:6}, () => el());
+const reply = (i, hits) => requests[i].resolve({json:async () => ({hits})});
+const submit = value => {
+  input.value = value;
+  return form.onsubmit({preventDefault(){}});
+};
+""" + _js_block(src, "function renderGlobalSearchHits") + "\n" + _js_block(
+            src, "function wireGlobalSearch",
+        ) + """
+(async () => {
+  wireGlobalSearch(dialog, trigger, closeButton, form, input, status, results);
+  trigger.onclick();
+  assert.equal(focused, input);
+  await submit("   ");
+  assert.equal(requests.length, 0);
+  const stale = submit("古い検索");
+  assert.equal(status.textContent, "search.loading");
+  const current = submit(" 中央倉庫 ");
+  assert.equal(requests[0].options.signal.aborted, true);
+  assert.deepEqual(JSON.parse(requests[1].options.body), {question:"中央倉庫"});
+  const hits = [
+    {notebook_id:4, source_id:14, notebook:"設備", title:"保全台帳",
+     text:"中央倉庫の北側", section:"備品"},
+    {notebook_id:9, source_id:17, notebook:"総務", title:"<資料>",
+     text:"中央倉庫の鍵", section:"防災"},
+  ];
+  reply(1, hits); await current;
+  reply(0, []); await stale;
+  assert.equal(status.textContent, "");
+  assert.equal(results.children.length, 2);
+  const [preview, notebook] = results.children[1].children;
+  assert.deepEqual(preview.children.map(c => c.textContent), ["<資料>", "総務", "中央倉庫の鍵"]);
+  preview.onclick();
+  assert.equal(dialog.open, false);
+  assert.equal(focused, trigger);
+  assert.deepEqual(openedSource, [17, "<資料>", "中央倉庫の鍵", "防災"]);
+  assert.equal(openedNotebook, undefined);
+  trigger.onclick(); notebook.onclick();
+  assert.equal(openedNotebook, 9);
+  trigger.onclick();
+  const empty = submit("対象外");
+  reply(2, []); await empty;
+  assert.equal(status.textContent, "search.empty");
+  const error = submit("再試行");
+  requests[3].reject(new Error("offline server")); await error;
+  assert.equal(status.textContent, "search.error");
+  const closed = submit("閉じる");
+  dialog.close();
+  assert.equal(requests[4].options.signal.aborted, true);
+  reply(4, hits); await closed;
+  assert.equal(results.children.length, 0);
+  closeButton.onclick();
+  assert.equal(focused, trigger);
+})().catch(e => { console.error(e); process.exit(1); });
+"""
+        rc, out = _run_node(harness)
+        self.assertEqual(rc, 0, out)
+
     def test_upload_failure_toasts_use_the_original_name_and_localized_reason(self) -> None:
         if not shutil.which("node"):
             self.skipTest("node not available; JS behavior check skipped")
