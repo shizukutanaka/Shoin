@@ -110,6 +110,9 @@ New answers search only current text. Their citations open the version used
 to answer. Text lost before this feature cannot be recovered. For citations
 without a version number, use the saved excerpt and browse the source's history.
 
+Restoring a source or notebook from Trash also restores its saved revisions.
+Items already in Trash before this change do not regain lost revisions.
+
 ### Save recurring questions
 
 Type a question in the chat box and choose **Save question**. Under **Saved
