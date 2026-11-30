@@ -407,6 +407,26 @@ class TestAsk(unittest.TestCase):
             self.assertIn("confirmed", ans.report)
             self.assertIn("misattributed", ans.report)
 
+    def test_degraded_answer_cites_only_sources_in_the_notebook_budget(self) -> None:
+        with Store() as store:
+            nb = store.create_notebook("避難所案内").id
+            for title, passage in (
+                ("北口", "夜間受付は北口管理室です。"),
+                ("南口", "夜間受付は南口案内所です。"),
+                ("別館", "夜間受付は別館防災室です。"),
+            ):
+                source = store.add_source(nb, "txt", title, f"{title}.txt", title)
+                store.add_chunks(source.id, [passage])
+            for budget, expected in ((64, [1]), (192, [1, 2, 3])):
+                with self.subTest(budget=budget):
+                    store.update_notebook_settings(nb, {"source_text_tokens": budget})
+                    answer = ask(store, FakeLLM(chat_error=True), nb, "夜間受付", persist=False)
+                    self.assertTrue(answer.degraded)
+                    self.assertEqual(len(answer.hits), 3)
+                    self.assertIn("[S1] …夜間受付は北口管理室です。", answer.text)
+                    self.assertEqual(answer.report["cited"], expected)
+                    self.assertEqual(answer.report["invalid"], [])
+
     def test_degraded_response_citations_extract_correctly(self) -> None:
         """Degraded response text must use valid [S#] numbers so citations extract properly.
 

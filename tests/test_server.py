@@ -3233,6 +3233,29 @@ class MidStreamLLMErrorTest(unittest.TestCase):
         persisted_report = assistant_msgs[0].get("report", {})
         self.assertTrue(persisted_report.get("degraded"), "report.degraded must be True in DB")
 
+    def test_stream_fallback_cites_only_sources_announced_in_meta(self) -> None:
+        with Store(Path(self.tmp.name) / "mid.db") as store:
+            nb = store.create_notebook("避難所案内").id
+            store.update_notebook_settings(nb, {"source_text_tokens": 64})
+            for title, passage in (
+                ("北口", "夜間受付は北口管理室です。"),
+                ("南口", "夜間受付は南口案内所です。"),
+            ):
+                source = store.add_source(nb, "txt", title, f"{title}.txt", title)
+                store.add_chunks(source.id, [passage])
+        raw = self._sse(f"/api/notebooks/{nb}/ask", {"question": "夜間受付"})
+        events = parse_sse(raw)
+        self.assertEqual(events[0][0], "meta")
+        self.assertEqual([source["s"] for source in events[0][1]["sources"]], [1])
+        text = "".join(str(data["text"]) for event, data in events if event == "delta")
+        self.assertIn("[S1] …夜間受付は北口管理室です。", text)
+        self.assertNotIn("[S2]", text)
+        self.assertEqual(events[-1][0], "done")
+        report = events[-1][1]["report"]
+        self.assertTrue(report["degraded"])
+        self.assertEqual(report["cited"], [1])
+        self.assertEqual(report["invalid"], [])
+
 
 class TruncatedStreamTest(unittest.TestCase):
     """v0.2.245: a stream ending at finish_reason "length" must surface as
