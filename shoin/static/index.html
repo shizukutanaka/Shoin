@@ -69,9 +69,14 @@
     </div>
     <div id="composer">
       <div id="qs" data-i18n-aria="a11y.questions" aria-label="Suggested questions"></div>
+      <details id="savedQuestions">
+        <summary data-i18n="saved.title">定型質問</summary>
+        <div id="savedList" class="saved-list" aria-live="polite"></div>
+      </details>
       <form id="askForm">
         <input id="askInput" class="field" data-i18n-ph="chat.placeholder" data-i18n-title="chat.hint" data-i18n-aria="a11y.ask" aria-label="質問" placeholder="資料への質問…" title="ヒント: -語 で除外検索(例: Python -legacy)。/ で質問へ、1/2/3 でペイン切替" autocomplete="off">
         <button class="btn primary" id="askBtn" type="submit" data-i18n="chat.ask">尋ねる</button>
+        <button class="btn" id="saveQuestion" type="button" data-i18n="saved.add">質問を保存</button>
       </form>
     </div>
   </section>

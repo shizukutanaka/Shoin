@@ -61,6 +61,7 @@ from .qa import (
     ask,
     expand_query,
     retrieve_for_question,
+    run_saved_question,
 )
 from .search import suggest_corrections
 from .store import Source, Store, StoreError
@@ -403,6 +404,13 @@ _STRINGS: dict[str, dict[str, str]] = {
         "audio.saved": "音声を保存: {path}",
         "audio.no_briefing": "先に shoin studio {id} briefing でブリーフィングを生成してください。",
         "help.questions": "推奨質問の提案",
+        "help.saved": "定型質問の保存・再実行",
+        "saved.deleted": "保存した質問を削除しました。",
+        "saved.first": "初回の回答を比較基準にしました。",
+        "saved.incomplete": "回答が不完全なため、比較基準は更新されませんでした。",
+        "saved.same": "前回と比べて回答本文と引用根拠に変更はありません。",
+        "saved.text": "前回から回答本文が変わりました。",
+        "saved.evidence": "前回から引用根拠が変わりました。",
         "help.search": "全ノートブック横断検索",
         "help.eval": "検索精度を測定 (recall/MRR)",
         "help.eval.cases": "JSONファイル (「q」と「sources」の配列)",
@@ -721,6 +729,13 @@ _STRINGS: dict[str, dict[str, str]] = {
         "audio.saved": "Saved audio: {path}",
         "audio.no_briefing": "Generate a briefing first with shoin studio {id} briefing.",
         "help.questions": "Suggest questions",
+        "help.saved": "Save and rerun recurring questions",
+        "saved.deleted": "Removed the saved question.",
+        "saved.first": "First answer recorded for comparison.",
+        "saved.incomplete": "The answer was incomplete; the comparison baseline was not updated.",
+        "saved.same": "Answer text and cited evidence are unchanged.",
+        "saved.text": "Answer text changed since the previous run.",
+        "saved.evidence": "Cited evidence changed since the previous run.",
         "help.search": "Search across all notebooks",
         "help.eval": "Measure retrieval quality (recall/MRR)",
         "help.eval.cases": "JSON file (an array of \"q\"/\"sources\" entries)",
@@ -907,6 +922,17 @@ def _build_parser() -> argparse.ArgumentParser:
 
     q = sub.add_parser("questions", help=_t("help.questions"))
     q.add_argument("notebook_id", type=int)
+
+    saved = sub.add_parser("saved-questions", help=_t("help.saved"))
+    saved_actions = saved.add_subparsers(dest="action", required=True)
+    saved_actions.add_parser("list").add_argument("notebook_id", type=int)
+    save = saved_actions.add_parser("add")
+    save.add_argument("notebook_id", type=int)
+    save.add_argument("question")
+    for action in ("run", "delete"):
+        subcommand = saved_actions.add_parser(action)
+        subcommand.add_argument("notebook_id", type=int)
+        subcommand.add_argument("question_id", type=int)
 
     srch = sub.add_parser("search", help=_t("help.search"))
     srch.add_argument("question")
@@ -2060,6 +2086,37 @@ def _cmd_questions(store: Store, llm: ChatBackend, args: argparse.Namespace) -> 
     return 0
 
 
+def _cmd_saved_questions(store: Store, llm: ChatBackend, args: argparse.Namespace) -> int:
+    notebook_id = int(args.notebook_id)
+    if args.action == "add":
+        print(store.add_saved_question(notebook_id, str(args.question)))
+    elif args.action == "list":
+        for row in store.list_saved_questions(notebook_id):
+            print(f"[{row['id']}] {_one_line(str(row['question']))}")
+    elif args.action == "delete":
+        store.delete_saved_question(notebook_id, int(args.question_id))
+        print(_t("saved.deleted"))
+    else:
+        answer, timestamp, changed = run_saved_question(
+            store, llm, notebook_id, int(args.question_id),
+        )
+        print(_safe_text(answer.text))
+        if _report_has_output(answer.report):
+            _print_report(answer.report)
+        if timestamp is None:
+            print(_t("saved.incomplete"))
+        elif changed is None:
+            print(_t("saved.first"))
+        elif not any(changed.values()):
+            print(_t("saved.same"))
+        else:
+            if changed["text"]:
+                print(_t("saved.text"))
+            if changed["evidence"]:
+                print(_t("saved.evidence"))
+    return 0
+
+
 def _cmd_audio(store: Store, args: argparse.Namespace) -> int:
     notebook_id = int(args.notebook_id)
     briefing = latest_briefing(store, notebook_id)
@@ -2382,6 +2439,8 @@ def main(argv: Sequence[str] | None = None, llm: ChatBackend | None = None) -> i
                 return _cmd_audio(store, args)
             if command == "questions":
                 return _cmd_questions(store, backend, args)
+            if command == "saved-questions":
+                return _cmd_saved_questions(store, backend, args)
             if command == "eval":
                 return _cmd_eval(store, backend, args)
             if command == "search":
