@@ -21585,6 +21585,8 @@ class TestResidualGuards(unittest.TestCase):
                 # names (embedded NUL from a hostile Content-Type charset)
                 # via ValueError, which also covers UnicodeDecodeError.
                 "(LookupError,ValueError)",
+                # Unreadable PDF geometry leaves the extracted page intact.
+                "(AttributeError,IndexError,KeyError,TypeError,ValueError)",
                 "Exception", "Exception", "Exception", "Exception",
                 "ImportError",
                 "OSError",
