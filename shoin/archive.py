@@ -8,6 +8,8 @@ import urllib.parse
 import zipfile
 import zlib
 from collections.abc import Callable, Iterator
+from datetime import date
+from decimal import Decimal, InvalidOperation, localcontext
 from xml.etree import ElementTree as ET
 
 from .config import MAX_UPLOAD_BYTES
@@ -17,6 +19,12 @@ _REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 _STRICT_REL = "http://purl.oclc.org/ooxml/officeDocument/relationships"
 _CONTAINER = "{urn:oasis:names:tc:opendocument:xmlns:container}"
 _OPF = "{http://www.idpf.org/2007/opf}"
+_XLSX_BUILTIN_DATES = frozenset({"14", "15", "16", "17"})
+_XLSX_CUSTOM_DATES = frozenset({
+    "yyyy/mm/dd", "yyyy/m/d", "yyyy-mm-dd", "yyyy-m-d", "yy/mm/dd", "yy/m/d",
+    "m/d/yy", "mm/dd/yy", "m/d/yyyy", "mm/dd/yyyy", "dd-mmm-yyyy", "dd-mmm-yy",
+    'yyyy"年"m"月"d"日"', 'yyyy"年"mm"月"dd"日"', "yyyy年m月d日", "yyyy年mm月dd日",
+})
 
 
 class ArchiveError(Exception):
@@ -168,6 +176,48 @@ def _rich_string(item: ET.Element, ns: str) -> str:
     )
 
 
+def _date_styles(pkg: _Package, part: str, links: dict[str, ET.Element], ns: str) -> set[str]:
+    style_part = _find_related(links, part, "styles")
+    if not style_part:
+        return set()
+    styles = pkg.xml(style_part)
+    if styles.tag != ns + "styleSheet":
+        return set()
+    formats = set(_XLSX_BUILTIN_DATES)
+    for fmt in styles.iterfind(f"{ns}numFmts/{ns}numFmt"):
+        number = fmt.get("numFmtId")
+        code = fmt.get("formatCode", "").strip().casefold()
+        if code.startswith("[$-"):
+            _, _, code = code.partition("]")
+        if number and code in _XLSX_CUSTOM_DATES:
+            formats.add(number)
+    return {
+        str(index) for index, style in enumerate(styles.iterfind(f"{ns}cellXfs/{ns}xf"))
+        if style.get("applyNumberFormat") not in ("0", "false") and style.get("numFmtId") in formats
+    }
+
+
+def _date_cell(value: str, epoch: int, date_1904: bool) -> str:
+    if len(value) > 64:
+        return value
+    with localcontext() as context:
+        context.traps[InvalidOperation] = False
+        serial = Decimal(value, context=context)
+    if not serial.is_finite() or not (0 if date_1904 else 1) <= serial < 3_000_000:
+        return value
+    day = int(serial)
+    if not date_1904:
+        # Excel reserves serial 60 for the nonexistent 1900-02-29.
+        if day == 60:
+            return value
+        day -= day > 60
+    ordinal = epoch + day
+    if ordinal > date.max.toordinal():
+        return value
+    day_date = date.fromordinal(ordinal)
+    return f"{day_date.year}年{day_date.month}月{day_date.day}日"
+
+
 def _sheets(pkg: _Package) -> Iterator[str]:
     part = _find_related(_relationships(pkg, ""), "", "officeDocument", required=True)
     workbook = pkg.xml(part)
@@ -175,6 +225,11 @@ def _sheets(pkg: _Package) -> Iterator[str]:
              "http://schemas.openxmlformats.org/spreadsheetml/2006/main",
              "http://purl.oclc.org/ooxml/spreadsheetml/main")
     links = _relationships(pkg, part)
+    date_styles = _date_styles(pkg, part, links, ns)
+    date_1904 = any(
+        props.get("date1904") in ("1", "true") for props in workbook.iterfind(ns + "workbookPr")
+    )
+    epoch = (date(1904, 1, 1) if date_1904 else date(1899, 12, 31)).toordinal()
     shared = _find_related(links, part, "sharedStrings")
     strings: list[str] = []
     if shared:
@@ -208,6 +263,8 @@ def _sheets(pkg: _Package) -> Iterator[str]:
             elif kind == "inlineStr":
                 inline = cell.find(ns + "is")
                 value = _rich_string(inline, ns) if inline is not None else ""
+            elif value and kind in (None, "n") and cell.get("s", "0") in date_styles:
+                value = _date_cell(value, epoch, date_1904)
             if value:
                 ref = cell.get("r")
                 yield f"{ref}: {value}" if ref else value
