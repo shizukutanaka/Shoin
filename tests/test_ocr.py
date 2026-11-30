@@ -100,6 +100,7 @@ class TestOCR(unittest.TestCase):
             pages.return_value = ([(1, "避難経路"), (2, "")], 0)
             extracted = extract_file(file)
             self.assertEqual((extracted.text, extracted.pages_failed), ("避難経路", 1))
+            self.assertEqual(extracted.sections, (("Page 1", "避難経路"),))
             pages.return_value = ([(1, "")], 0)
             with self.assertRaises(IngestError) as raised:
                 extract_file(file)

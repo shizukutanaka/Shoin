@@ -612,7 +612,7 @@ def _ocr_sections(
     pages, failed = _pdf_pages(data)
     blanks = [number for number, text in pages if not text]
     if not blanks:
-        return tuple(("", text) for _, text in pages), failed
+        return tuple((f"Page {number}", text) for number, text in pages), failed
     try:
         scanned = scan(data, kind, pages=blanks)
     except OCRError:
@@ -622,7 +622,7 @@ def _ocr_sections(
     failed += len(blanks) - len(scanned)
     return tuple(
         (f"Page {number} (OCR)", scanned[number]) if number in scanned
-        else (f"Page {number}" if scanned else "", text)
+        else (f"Page {number}", text)
         for number, text in pages if text or number in scanned
     ), failed
 
@@ -948,9 +948,11 @@ def extract_file(path: Path | str) -> Extracted:
             parts, pages_failed = _ocr_sections(data, kind)
         except OCRError as exc:
             raise IngestError(exc.code, f"{p.name}: {exc}") from exc
-        text = "\n\n".join(f"{label}\n\n{body}" if label else body for label, body in parts)
-        if any(label for label, _ in parts):
-            sections = tuple((label, body.replace("\x00", "")) for label, body in parts)
+        if any(label.endswith(" (OCR)") for label, _ in parts):
+            text = "\n\n".join(f"{label}\n\n{body}" for label, body in parts)
+        else:
+            text = "\n\n".join(body for _, body in parts)
+        sections = tuple((label, body.replace("\x00", "")) for label, body in parts)
     elif kind == "docx":
         text = _docx_to_text(data)
     elif kind in ("pptx", "xlsx", "epub"):

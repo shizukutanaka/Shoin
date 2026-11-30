@@ -34,7 +34,7 @@ from .config import (
 from .llm import LLMError, Message
 from .log import emit, one_line
 from .search import _ASCII_STOPWORDS, Hit, query_terms, retrieve, retrieve_multi
-from .store import Store, StoreError
+from .store import Store, StoreError, page_chunk_context
 
 CONTEXT_TOKENS = 2400  # lightweight-LLM friendly context budget: the TOTAL prompt
 # (see CLAUDE.md's "Token-Aware Truncation" breakdown: ~900 system prompt+headers,
@@ -342,7 +342,7 @@ def _boundary_overlap(a: str, b: str) -> int:
     return 0
 
 
-def _section_from_context(context: str, title: str) -> str:
+def _section_from_context(context: str, title: str, *, paged: bool = False) -> str:
     """Strip the source-title prefix from a chunk's stored context breadcrumb.
 
     pipeline._chunk_context() stores context as "title > heading > …" (title
@@ -359,6 +359,12 @@ def _section_from_context(context: str, title: str) -> str:
     prefix = f"{title} > "
     if context.startswith(prefix):
         return context[len(prefix):]
+    if paged:
+        page = context.rpartition(" > ")[2]
+        if re.fullmatch(r"Page [0-9]+(?: \(OCR\))?", page) and context == page_chunk_context(
+            title, page
+        ):
+            return page
     return ""
 
 
@@ -448,16 +454,20 @@ def build_context(
             if rank_weighted
             else budget_tokens // n_src
         )
+        page_boundaries = False
         try:
             source = store.get_source(source_id)
             title = source.title
+            page_boundaries = source.kind == "pdf"
             revisions[f"S{idx}"] = source.content_rev
         except StoreError:
             title = f"source-{source_id}"
         titles.append(title)
         # Section breadcrumb from this source's TOP (most-relevant) hit — grouped[]
         # preserves the relevance order hits arrived in, so [0] is the best match.
-        section = _section_from_context(grouped[source_id][0].context, title)
+        section = _section_from_context(
+            grouped[source_id][0].context, title, paged=page_boundaries,
+        )
         contexts.append(section)
         details.append(dict(grouped[source_id][0].detail))
         snums[source_id] = idx
@@ -471,22 +481,28 @@ def build_context(
         # last, stably) also merges pairs that arrived reversed (rank k+1 above
         # rank k) — the excerpt for a source is document-ordered text, while
         # grouped[] itself keeps relevance order for contexts[0] and snums.
+        # PDF pages are split independently, so adjacent pages share no overlap.
         # Ordering the budget consumption by document position rather than hit
         # rank is deliberate: a coherent excerpt beats a more-relevant fragment.
         seg_parts: list[list[tuple[int, str]]] = []  # (chunk_id, contributed text)
         seg_secs: list[str] = []  # section of each segment's leading chunk
         prev_seq = -2  # sentinel distinct from any real seq and the -1 unknown
+        prev_context = ""
         for h in sorted(grouped[source_id], key=lambda h: (h.seq < 0, h.seq)):
             piece = h.text
-            if seg_parts and h.seq >= 0 and h.seq == prev_seq + 1:
+            if (
+                seg_parts and h.seq >= 0 and h.seq == prev_seq + 1
+                and (not page_boundaries or h.context == prev_context)
+            ):
                 prev_text = "".join(p for _, p in seg_parts[-1])
                 ov = _boundary_overlap(prev_text, h.text)
                 piece = h.text[ov:] if ov else "\n" + h.text
                 seg_parts[-1].append((h.chunk_id, piece))
             else:
                 seg_parts.append([(h.chunk_id, h.text)])
-                seg_secs.append(_section_from_context(h.context, title))
+                seg_secs.append(_section_from_context(h.context, title, paged=page_boundaries))
             prev_seq = h.seq
+            prev_context = h.context
         used = 0
         texts: list[str] = []
         # Chunk ids actually placed in the prompt for this source (not merely
