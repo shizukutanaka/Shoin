@@ -3965,8 +3965,10 @@ class TestIngest(unittest.TestCase):
             w.add_blank_page(width=72, height=72)
             with open(p, "wb") as f:
                 w.write(f)
-            with self.assertRaises(IngestError) as cm:
-                extract_file(p)  # blank page -> no text
+            with patch("shoin.ingest.scan", return_value={}) as scan:
+                with self.assertRaises(IngestError) as cm:
+                    extract_file(p)
+            scan.assert_called_once_with(p.read_bytes(), "pdf", pages=[1])
             self.assertEqual(cm.exception.code, "INGEST_EMPTY")
 
     def test_pdf_soft_hyphen_restores_search_without_removing_hard_hyphens(self) -> None:
