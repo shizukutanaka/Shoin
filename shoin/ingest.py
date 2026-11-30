@@ -17,11 +17,13 @@ import ssl
 import urllib.parse
 import zipfile
 import zlib
+from collections import Counter, deque
 from collections.abc import Iterator
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from io import BytesIO
 from pathlib import Path
+from typing import Any
 from xml.etree import ElementTree as ET
 
 from .config import (
@@ -442,6 +444,66 @@ def html_to_text(html: str) -> tuple[str, str]:
 
 
 _PDF_SOFT_HYPHEN = re.compile(r"(?<=\w)\u00ad[ \t]*\r?\n[ \t]*(?=\w)|\u00ad")
+_PDF_PAGE_LABEL = re.compile(
+    r"(?:(.*?\|)\s*)?(?:page\s+)?([0-9]+)(?:\s*(?:of|/)\s*([0-9]+))?", re.I
+)
+
+
+def _pdf_page_text(page: Any) -> tuple[str, str, str]:
+    first: list[tuple[str, float | None]] = []
+    last: deque[tuple[str, float | None]] = deque(maxlen=2)
+
+    def visit(text: str, cm: list[float], tm: list[float], _font: object, _size: object) -> None:
+        text = text.strip()
+        if not text:
+            return
+        y = None
+        if cm[1] == cm[2] == tm[1] == tm[2] == 0 and cm[3] > 0 and tm[3] > 0:
+            y = tm[5] * cm[3] + cm[5]
+        row = (text, y)
+        if len(first) < 2:
+            first.append(row)
+        last.append(row)
+
+    raw: str = page.extract_text(visitor_text=visit) or ""
+    text = raw.strip()
+    if len(first) < 2 or text.count("\n") < 2:
+        return raw, "", ""
+    try:
+        if page.rotation != 0:
+            return raw, "", ""
+        low, high = float(page.cropbox.bottom), float(page.cropbox.top)
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError):
+        return raw, "", ""
+    margin = min(36.0, (high - low) / 20)
+    if margin <= 0:
+        return raw, "", ""
+
+    def candidate(
+        line: str, row: tuple[str, float | None], neighbor: tuple[str, float | None], *, top: bool,
+    ) -> str:
+        fragment, y = row
+        _, body_y = neighbor
+        line = line.strip()
+        if (not line or len(line) > 120 or line != fragment or y is None or body_y is None
+                or not low + margin < body_y < high - margin):
+            return ""
+        if top:
+            return line if high - margin <= y <= high and y - body_y >= 24 else ""
+        return line if low <= y <= low + margin and body_y - y >= 24 else ""
+
+    return (
+        raw,
+        candidate(text.partition("\n")[0], first[0], first[1], top=True),
+        candidate(text.rpartition("\n")[2], last[-1], last[0], top=False),
+    )
+
+
+def _pdf_footer_key(text: str, number: int, total: int) -> tuple[str, bool]:
+    label = _PDF_PAGE_LABEL.fullmatch(text)
+    if label and int(label[2]) == number and (label[3] is None or int(label[3]) == total):
+        return (label[1] or "", True)
+    return text, False
 
 
 def pdf_to_text(data: bytes) -> tuple[str, int]:
@@ -492,24 +554,36 @@ def pdf_to_text(data: bytes) -> tuple[str, int]:
             "INGEST_FILE_TOO_LARGE",
             f"PDF has {n_pages} pages (max {MAX_PDF_PAGES})",
         )
-    pages: list[str] = []
+    pages: list[tuple[str, str, tuple[str, bool]]] = []
     n_failed = 0
     total = 0
     for i in range(n_pages):
         try:
-            pages.append(page_seq[i].extract_text() or "")
+            raw, header, footer_line = _pdf_page_text(page_seq[i])
         except Exception:
             n_failed += 1
             continue
-        total += len(pages[-1])
+        total += len(raw)
         if total > MAX_EXTRACT_CHARS:
             raise IngestError(
                 "INGEST_FILE_TOO_LARGE",
                 "extracted PDF text exceeds"
                 f" {MAX_EXTRACT_CHARS // (1024 * 1024)}MB limit",
             )
-        pages[-1] = _PDF_SOFT_HYPHEN.sub("", pages[-1]).strip()
-    return "\n\n".join(page for page in pages if page), n_failed
+        pages.append((raw.strip(), header, _pdf_footer_key(footer_line, i + 1, n_pages)))
+    min_repeat = max(4, (n_pages * 3 + 3) // 4)
+    headers = Counter(header for _, header, _ in pages if header)
+    footers = Counter(footer for _, _, footer in pages if footer != ("", False))
+    cleaned = []
+    for text, header, footer in pages:
+        if headers[header] >= min_repeat:
+            text = text.partition("\n")[2]
+        if footers[footer] >= min_repeat:
+            text = text.rpartition("\n")[0]
+        text = _PDF_SOFT_HYPHEN.sub("", text).strip()
+        if text:
+            cleaned.append(text)
+    return "\n\n".join(cleaned), n_failed
 
 
 # --- SSRF guard -----------------------------------------------------------
