@@ -1,6 +1,6 @@
 """Source ingestion: text extraction for files and URLs with SSRF guards.
 
-Supported kinds: txt, md, html, pdf, vtt, url. All extraction is local; URL fetch
+Supported kinds: txt, md, html, pdf, docx, vtt, url. All extraction is local; URL fetch
 is the only network path and is restricted to public http(s) hosts.
 """
 
@@ -15,11 +15,14 @@ import re
 import socket
 import ssl
 import urllib.parse
+import zipfile
 import zlib
+from collections.abc import Iterator
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from io import BytesIO
 from pathlib import Path
+from xml.etree import ElementTree as ET
 
 from .config import (
     MAX_EXTRACT_CHARS,
@@ -38,6 +41,7 @@ _EXT_KIND = {
     ".html": "html",
     ".htm": "html",
     ".pdf": "pdf",
+    ".docx": "docx",
     ".vtt": "vtt",
 }
 
@@ -215,14 +219,30 @@ class _HTMLText(HTMLParser):
         self._skip_stack: list[str] = []
         self._in_title = False
         self._saw_head = False
+        self._ruby_depth = 0
+        self._ruby_annotation: tuple[int, str] | None = None
 
     @property
     def _skip_depth(self) -> int:
         return len(self._skip_stack)
 
+    def _block_break(self, tag: str) -> None:
+        if not self._skip_depth:
+            if tag == "br" and self._ruby_annotation is not None:
+                return
+            if tag != "br":
+                self._ruby_depth = 0
+                self._ruby_annotation = None
+        self.parts.append("\n")
+
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if tag in ("script", "style", "noscript", "template") or tag in _BOILERPLATE_TAGS:
             self._skip_stack.append(tag)
+        elif tag == "ruby" and not self._skip_depth:
+            self._ruby_depth += 1
+        elif tag in ("rt", "rp") and self._ruby_depth and not self._skip_depth:
+            if self._ruby_annotation is None or self._ruby_annotation[0] == self._ruby_depth:
+                self._ruby_annotation = (self._ruby_depth, tag)
         elif tag == "title" and not self._skip_depth:
             self._in_title = True
         elif tag == "head":
@@ -230,7 +250,7 @@ class _HTMLText(HTMLParser):
         elif tag in _BLOCK_TAGS:
             if self._in_title:
                 self._in_title = False  # implicit close: block content can't appear inside <title>
-            self.parts.append("\n")
+            self._block_break(tag)
         elif tag in ("body", "html") and self._in_title:
             self._in_title = False  # structural tag implies <title> was never properly closed
 
@@ -242,6 +262,13 @@ class _HTMLText(HTMLParser):
             if tag in self._skip_stack:
                 while self._skip_stack.pop() != tag:
                     pass
+        elif tag == "ruby" and self._ruby_depth and not self._skip_depth:
+            if self._ruby_annotation is not None and self._ruby_annotation[0] == self._ruby_depth:
+                self._ruby_annotation = None
+            self._ruby_depth -= 1
+        elif tag in ("rt", "rp") and not self._skip_depth:
+            if self._ruby_annotation == (self._ruby_depth, tag):
+                self._ruby_annotation = None
         elif tag == "title":
             self._in_title = False
         elif tag == "head" and self._saw_head:
@@ -256,10 +283,10 @@ class _HTMLText(HTMLParser):
             if self._in_title:
                 self._in_title = False  # </head> without </title> implicitly closes the title
         elif tag in _BLOCK_TAGS:
-            self.parts.append("\n")
+            self._block_break(tag)
 
     def handle_data(self, data: str) -> None:
-        if self._skip_depth:
+        if self._skip_depth or self._ruby_annotation is not None:
             return
         if self._in_title:
             self.title_parts.append(data)
@@ -414,8 +441,13 @@ def html_to_text(html: str) -> tuple[str, str]:
     return "".join(parser.title_parts).strip(), text
 
 
+_PDF_SOFT_HYPHEN = re.compile(r"(?<=\w)\u00ad[ \t]*\r?\n[ \t]*(?=\w)|\u00ad")
+
+
 def pdf_to_text(data: bytes) -> tuple[str, int]:
     """Extract text per page, tolerating per-page failures.
+
+    Discretionary hyphens are removed within each page; hard hyphens remain.
 
     Returns (text, n_failed_pages): pages whose extract_text() raised are
     dropped — a malformed content stream on one page must not discard the
@@ -476,7 +508,8 @@ def pdf_to_text(data: bytes) -> tuple[str, int]:
                 "extracted PDF text exceeds"
                 f" {MAX_EXTRACT_CHARS // (1024 * 1024)}MB limit",
             )
-    return "\n\n".join(p.strip() for p in pages if p.strip()), n_failed
+        pages[-1] = _PDF_SOFT_HYPHEN.sub("", pages[-1]).strip()
+    return "\n\n".join(page for page in pages if page), n_failed
 
 
 # --- SSRF guard -----------------------------------------------------------
@@ -796,6 +829,8 @@ def extract_file(path: Path | str) -> Extracted:
     pages_failed = 0
     if kind == "pdf":
         text, pages_failed = pdf_to_text(data)
+    elif kind == "docx":
+        text = _docx_to_text(data)
     elif kind == "html":
         html_title, text = html_to_text(_decode(data))
         title = html_title or title
@@ -855,3 +890,181 @@ def extract_url(url: str) -> Extracted:
             f"no extractable text at {redact_url_credentials(url)}",
         )
     return Extracted("url", title, text, final_url, _digest(body), pages_failed)
+
+
+_DOCX_NAMESPACES = frozenset({
+    "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}",
+    "{http://purl.oclc.org/ooxml/wordprocessingml/main}",
+})
+_DOCX_PACKAGE_NS = "http://schemas.openxmlformats.org/package/2006"
+_DOCX_MAIN_TYPE = "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"
+_DOCX_MAIN_REL_TYPES = (
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument",
+    "http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument",
+)
+
+
+class _DocxTree(ET.TreeBuilder):
+    def doctype(self, name: str, pubid: str | None, system: str | None) -> None:
+        raise IngestError("INGEST_PARSE_FAILED", "DOCX XML must not contain a DTD")
+
+
+def _docx_parts(data: bytes) -> dict[str, ET.Element]:
+    if data.startswith(bytes.fromhex("D0CF11E0A1B11AE1")):
+        raise IngestError("INGEST_DOCX_ENCRYPTED", "password-protected or legacy Word file")
+    parts: dict[str, ET.Element] = {}
+    try:
+        with zipfile.ZipFile(BytesIO(data)) as archive:
+            entries = archive.infolist()
+            if len(entries) > 4096:
+                raise IngestError("INGEST_FILE_TOO_LARGE", "too many DOCX archive entries")
+            if any(info.flag_bits & 1 for info in entries):
+                raise IngestError("INGEST_DOCX_ENCRYPTED", "password-protected Word file")
+            remaining = MAX_UPLOAD_BYTES
+            for info in entries:
+                if info.filename not in (
+                    "[Content_Types].xml", "_rels/.rels",
+                    "word/document.xml", "word/styles.xml",
+                    "word/footnotes.xml", "word/endnotes.xml",
+                ):
+                    continue
+                if info.filename in parts or info.compress_type not in (
+                    zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED,
+                ):
+                    raise IngestError("INGEST_PARSE_FAILED", "invalid DOCX archive entry")
+                if info.file_size > remaining:
+                    raise IngestError("INGEST_FILE_TOO_LARGE", "DOCX XML exceeds 10MB limit")
+                with archive.open(info) as part:
+                    xml = part.read(remaining + 1)
+                remaining -= len(xml)
+                if remaining < 0:
+                    raise IngestError("INGEST_FILE_TOO_LARGE", "DOCX XML exceeds 10MB limit")
+                parts[info.filename] = ET.fromstring(xml, parser=ET.XMLParser(target=_DocxTree()))
+    except (
+        zipfile.BadZipFile, zlib.error, EOFError, ET.ParseError,
+        LookupError, NotImplementedError, ValueError,
+    ) as exc:
+        raise IngestError("INGEST_PARSE_FAILED", "invalid Word document") from exc
+    return parts
+
+
+def _docx_has_main_part(parts: dict[str, ET.Element]) -> bool:
+    types = parts.get("[Content_Types].xml")
+    rels = parts.get("_rels/.rels")
+    type_ns = "{" + _DOCX_PACKAGE_NS + "/content-types}"
+    rel_ns = "{" + _DOCX_PACKAGE_NS + "/relationships}"
+    return (
+        types is not None and types.tag == type_ns + "Types"
+        and any(
+            el.get("PartName") == "/word/document.xml"
+            and el.get("ContentType") == _DOCX_MAIN_TYPE
+            for el in types.findall(type_ns + "Override")
+        )
+        and rels is not None and rels.tag == rel_ns + "Relationships"
+        and any(
+            el.get("Target") in ("word/document.xml", "/word/document.xml")
+            and el.get("Type") in _DOCX_MAIN_REL_TYPES
+            and el.get("TargetMode", "Internal") == "Internal"
+            for el in rels.findall(rel_ns + "Relationship")
+        )
+    )
+
+
+def _docx_elements(root: ET.Element, stop: str, ns: str) -> Iterator[ET.Element]:
+    pending: list[Iterator[ET.Element]] = [iter((root,))]
+    omitted = {ns + tag for tag in ("del", "moveFrom", "rt", "pPr")}
+    while pending:
+        element = next(pending[-1], None)
+        if element is None:
+            pending.pop()
+        elif element.tag not in omitted:
+            yield element
+            if element.tag != stop and len(element):
+                pending.append(iter(element))
+
+
+def _docx_outline(properties: ET.Element, ns: str) -> int | None:
+    node = properties.find(ns + "outlineLvl")
+    level = node.get(ns + "val", "") if node is not None else ""
+    if len(level) == 1 and level in "012345678":
+        return min(int(level) + 1, 6)
+    return 0 if level == "9" else None
+
+
+def _docx_heading_name(style: str) -> int:
+    name = style.casefold().replace(" ", "")
+    return min(int(name[-1]), 6) if re.fullmatch(r"heading[1-9]", name) else 0
+
+
+def _docx_paragraphs(
+    root: ET.Element, ns: str, styles: dict[str, int], refs: dict[str, list[str]],
+) -> list[str]:
+    blocks: list[str] = []
+    for paragraph in _docx_elements(root, ns + "p", ns):
+        if paragraph.tag != ns + "p":
+            continue
+        pieces = []
+        for node in _docx_elements(paragraph, "", ns):
+            if node.tag == ns + "t":
+                pieces.append(node.text or "")
+            elif node.tag in (ns + "tab", ns + "br", ns + "cr"):
+                pieces.append("\t" if node.tag == ns + "tab" else "\n")
+            elif (ref := node.tag.removeprefix(ns)) in refs:
+                if (note_id := node.get(ns + "id")) is not None:
+                    refs[ref].append(note_id)
+        text = "".join(pieces).strip()
+        if not text:
+            continue
+        props = paragraph.find(ns + "pPr")
+        if props is not None:
+            heading = _docx_outline(props, ns)
+            style = props.find(ns + "pStyle")
+            if heading is None and style is not None:
+                key = style.get(ns + "val", "")
+                heading = styles.get(key, _docx_heading_name(key))
+            if heading:
+                text = "#" * heading + " " + text
+        blocks.append(text)
+    return blocks
+
+
+def _docx_to_text(data: bytes) -> str:
+    parts = _docx_parts(data)
+    doc = parts.get("word/document.xml")
+    if doc is None or not _docx_has_main_part(parts):
+        raise IngestError("INGEST_PARSE_FAILED", "missing or invalid Word document part")
+    ns = doc.tag.removesuffix("document")
+    body = doc.find(ns + "body") if ns in _DOCX_NAMESPACES else None
+    if body is None:
+        raise IngestError("INGEST_PARSE_FAILED", "invalid Word document body")
+
+    styles: dict[str, int] = {}
+    style_root = parts.get("word/styles.xml")
+    if style_root is not None:
+        for style in style_root.findall(ns + "style"):
+            props = style.find(ns + "pPr")
+            level = _docx_outline(props, ns) if props is not None else None
+            if level is None:
+                name = style.find(ns + "name")
+                level = _docx_heading_name(name.get(ns + "val", "")) if name is not None else 0
+            styles[style.get(ns + "styleId", "")] = level
+
+    refs: dict[str, list[str]] = {"footnoteReference": [], "endnoteReference": []}
+    blocks = _docx_paragraphs(body, ns, styles, refs)
+    for kind in ("footnote", "endnote"):
+        ids = refs[kind + "Reference"]
+        if not ids:
+            continue
+        root = parts.get(f"word/{kind}s.xml")
+        notes = {
+            n.get(ns + "id"): n for n in root.findall(ns + kind)
+            if n.get(ns + "type", "normal") == "normal"
+        } if root is not None else {}
+        note_blocks = []
+        for note_id in dict.fromkeys(ids):
+            if note_id not in notes:
+                raise IngestError("INGEST_PARSE_FAILED", f"missing Word {kind}")
+            note_blocks.extend(_docx_paragraphs(notes[note_id], ns, styles, {}))
+        if note_blocks:
+            blocks.extend([f"## {kind.title()}s", *note_blocks])
+    return "\n\n".join(blocks)

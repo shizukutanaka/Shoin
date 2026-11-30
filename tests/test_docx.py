@@ -1,0 +1,160 @@
+import unittest
+from contextlib import redirect_stdout
+from io import BytesIO, StringIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+from zipfile import ZIP_DEFLATED, ZipFile
+
+from shoin.cli import main
+from shoin.ingest import IngestError, extract_file
+from shoin.pipeline import _NoEmbed
+from shoin.qa import ask
+from shoin.search import retrieve
+from shoin.store import Store
+
+NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+PACKAGE_NS = "http://schemas.openxmlformats.org/package/2006"
+REL_TYPE = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml"
+
+
+def make_docx(**parts: str) -> bytes:
+    with BytesIO() as buffer:
+        with ZipFile(buffer, "w", ZIP_DEFLATED) as package:
+            package.writestr(
+                "[Content_Types].xml",
+                f'<Types xmlns="{PACKAGE_NS}/content-types">'
+                f'<Default Extension="rels" ContentType="application/vnd.openxmlformats-package'
+                f'.relationships+xml"/><Override PartName="/word/document.xml"'
+                f' ContentType="{MIME}.document.main+xml"/>'
+                + "".join(
+                    f'<Override PartName="/word/{part}.xml" ContentType="{MIME}.{part}+xml"/>'
+                    for part in parts if part != "document"
+                )
+                + "</Types>",
+            )
+            package.writestr(
+                "_rels/.rels",
+                f'<Relationships xmlns="{PACKAGE_NS}/relationships">'
+                f'<Relationship Id="r1" Type="{REL_TYPE}/officeDocument"'
+                ' Target="word/document.xml"/></Relationships>',
+            )
+            package.writestr(
+                "word/_rels/document.xml.rels",
+                f'<Relationships xmlns="{PACKAGE_NS}/relationships">'
+                + "".join(
+                    f'<Relationship Id="r{i}" Type="{REL_TYPE}/{part}" Target="{part}.xml"/>'
+                    for i, part in enumerate(parts, 1) if part != "document"
+                )
+                + "</Relationships>",
+            )
+            for part, xml in parts.items():
+                package.writestr(f"word/{part}.xml", xml)
+        return buffer.getvalue()
+
+
+def sample_docx() -> bytes:
+    return make_docx(
+        document=f'<w:document xmlns:w="{NS}"><w:body>'
+        '<w:p><w:pPr><w:pStyle w:val="LocalHeading"/></w:pPr><w:r><w:t>防災計画</w:t></w:r></w:p>'
+        '<w:p><w:r><w:ruby><w:rubyPr><w:rubyAlign w:val="center"/><w:hps w:val="10"/>'
+        '<w:hpsRaise w:val="22"/><w:hpsBaseText w:val="22"/><w:lid w:val="ja-JP"/>'
+        '</w:rubyPr><w:rt><w:r><w:t>ひなんけいろ</w:t></w:r></w:rt>'
+        '<w:rubyBase><w:r><w:t>避難経路</w:t></w:r></w:rubyBase></w:ruby>'
+        '<w:t>は北階段です。</w:t><w:footnoteReference w:id="1"/></w:r></w:p>'
+        '<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="2000"/><w:gridCol w:w="2000"/></w:tblGrid>'
+        '<w:tr><w:tc><w:p><w:r><w:t>集合場所</w:t></w:r></w:p></w:tc>'
+        '<w:tc><w:p><w:r><w:t>中央広場です。</w:t></w:r></w:p></w:tc></w:tr></w:tbl>'
+        '<w:p><w:r><w:t>連絡先は管理課です。</w:t><w:endnoteReference w:id="2"/></w:r></w:p>'
+        '</w:body></w:document>',
+        styles=f'<w:styles xmlns:w="{NS}"><w:style w:type="paragraph" w:styleId="LocalHeading">'
+        '<w:name w:val="heading 1"/><w:pPr><w:outlineLvl w:val="0"/></w:pPr></w:style></w:styles>',
+        footnotes=f'<w:footnotes xmlns:w="{NS}"><w:footnote w:id="1">'
+        '<w:p><w:r><w:t>非常口は西側です。</w:t></w:r></w:p></w:footnote></w:footnotes>',
+        endnotes=f'<w:endnotes xmlns:w="{NS}"><w:endnote w:id="2">'
+        '<w:p><w:r><w:t>予備出口は東側です。</w:t></w:r></w:p></w:endnote></w:endnotes>',
+    )
+
+
+class CitationReplay(_NoEmbed):
+    def chat(self, messages: list[dict[str, str]], temperature: float = 0.2) -> str:
+        return "避難経路は北階段です。[S1]"
+
+
+class TestDocx(unittest.TestCase):
+    def test_cli_import_search_and_cite_japanese_docx(self) -> None:
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "防災.docx"
+            path.write_bytes(sample_docx())
+            ex = extract_file(path)
+            self.assertEqual(ex.text.split("\n\n"), [
+                "# 防災計画", "避難経路は北階段です。", "集合場所", "中央広場です。",
+                "連絡先は管理課です。", "## Footnotes", "非常口は西側です。",
+                "## Endnotes", "予備出口は東側です。",
+            ])
+            db = Path(tmp) / "index.sqlite3"
+            with Store(db) as store:
+                nb = store.create_notebook("防災")
+            llm = CitationReplay()
+            with redirect_stdout(StringIO()):
+                self.assertEqual(main(["--db", str(db), "add", str(nb.id), tmp], llm=llm), 0)
+            with Store(db) as store:
+                [src] = store.sources_for_notebook(nb.id)
+                self.assertEqual((src.kind, src.title), ("docx", path.name))
+                for q, text in (
+                    ("避難経路", "避難経路は北階段です。"),
+                    ("中央広場", "中央広場です。"),
+                    ("非常口", "非常口は西側です。"),
+                    ("予備出口", "予備出口は東側です。"),
+                ):
+                    with self.subTest(query=q):
+                        hits = retrieve(store, nb.id, q, k=1)
+                        self.assertEqual(hits[0].source_id, src.id)
+                        self.assertIn(text, hits[0].text)
+                answer = ask(store, llm, nb.id, "避難経路", k=1)
+                self.assertIn(1, answer.report.get("confirmed", []))
+                self.assertEqual(answer.hits[0].source_id, src.id)
+                self.assertIn("避難経路は北階段です。", answer.hits[0].text)
+
+    def test_docx_invalid_parts_and_dtd_are_rejected(self) -> None:
+        incomplete_package = BytesIO()
+        with ZipFile(incomplete_package, "w") as package:
+            package.writestr(
+                "word/document.xml",
+                f'<w:document xmlns:w="{NS}"><w:body><w:p><w:r><w:t>本文</w:t>'
+                '</w:r></w:p></w:body></w:document>',
+            )
+        cases = (
+            (b"not a ZIP", "INGEST_PARSE_FAILED"),
+            (incomplete_package.getvalue(), "INGEST_PARSE_FAILED"),
+            (bytes.fromhex("D0CF11E0A1B11AE1"), "INGEST_DOCX_ENCRYPTED"),
+            (make_docx(document="<broken"), "INGEST_PARSE_FAILED"),
+            (make_docx(styles="<styles/>"), "INGEST_PARSE_FAILED"),
+            (
+                make_docx(document=f'<!DOCTYPE document><w:document xmlns:w="{NS}">'
+                          '<w:body /></w:document>'),
+                "INGEST_PARSE_FAILED",
+            ),
+        )
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "document.docx"
+            for data, code in cases:
+                with self.subTest(code=code, size=len(data)):
+                    path.write_bytes(data)
+                    with self.assertRaises(IngestError) as cm:
+                        extract_file(path)
+                    self.assertEqual(cm.exception.code, code)
+
+    def test_docx_combined_xml_size_is_bounded_before_reading_large_part(self) -> None:
+        data = make_docx(
+            document=f'<w:document xmlns:w="{NS}"><w:body>{" " * 2050}</w:body></w:document>',
+            styles=f'<w:styles xmlns:w="{NS}">{" " * 2050}</w:styles>',
+        )
+        with TemporaryDirectory() as tmp, patch("shoin.ingest.MAX_UPLOAD_BYTES", 4096):
+            path = Path(tmp) / "document.docx"
+            path.write_bytes(data)
+            self.assertLess(len(data), 4096)
+            with self.assertRaises(IngestError) as cm:
+                extract_file(path)
+            self.assertEqual(cm.exception.code, "INGEST_FILE_TOO_LARGE")

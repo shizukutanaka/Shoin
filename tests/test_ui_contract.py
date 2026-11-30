@@ -435,6 +435,7 @@ const cases = [
   ["ja", "INGEST_EMPTY",
     `「${filename}」を取り込めませんでした: ` + "ファイルからテキストを抽出できませんでした。"],
   ["en", "INGEST_EMPTY", enPrefix + "No text could be extracted from this file."],
+  ["en", "INGEST_DOCX_ENCRYPTED", enPrefix + "Save an unprotected copy as a Word .docx file."],
   ["en", "INGEST_UNSUPPORTED_FORMAT", enPrefix + "This file format is not supported."],
   ["en", "UNKNOWN_ERROR", fallback],
   ["en", null, fallback],

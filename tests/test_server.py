@@ -1341,6 +1341,25 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(results["hits"][0]["source_id"], src_id)
         self.assertEqual(results["hits"][0]["text"], "Whales migrate seasonally.")
 
+    def test_upload_docx_indexes_japanese_text(self) -> None:
+        from test_docx import sample_docx
+
+        _, nb = self._json("POST", "/api/notebooks", {"name": "Word"})
+        status, _, raw = self._req(
+            "POST", f"/api/notebooks/{nb['id']}/upload", sample_docx(),
+            {"X-Filename": urllib.parse.quote("防災.docx")},
+        )
+        self.assertEqual(status, 201)
+        source = json.loads(raw)["source"]
+        self.assertEqual(source["title"], "防災.docx")
+        status, result = self._json(
+            "POST", f"/api/notebooks/{nb['id']}/search", {"question": "避難経路"},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(result["hits"][0]["source_id"], source["id"])
+        self.assertIn("避難経路は北階段です。", result["hits"][0]["text"])
+        self.assertNotIn("ひなんけいろ", result["hits"][0]["text"])
+
     def test_upload_to_deleted_notebook_returns_404(self) -> None:
         """Uploading to a deleted notebook must return 404, not a silent error."""
         _, nb = self._json("POST", "/api/notebooks", {"name": "delme"})
@@ -1767,6 +1786,14 @@ class ServerTest(unittest.TestCase):
             (
                 "壊れた資料.pdf", b"not a PDF",
                 "INGEST_PARSE_FAILED", "The file could not be parsed.",
+            ),
+            (
+                "壊れた資料.docx", b"not a Word file",
+                "INGEST_PARSE_FAILED", "The file could not be parsed.",
+            ),
+            (
+                "保護された資料.docx", bytes.fromhex("D0CF11E0A1B11AE1"),
+                "INGEST_DOCX_ENCRYPTED", "Save an unprotected copy as a Word .docx file.",
             ),
             (
                 "unknown.xyz", b"text",
@@ -5202,4 +5229,3 @@ class GenerationSerializationTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=0)
-

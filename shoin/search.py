@@ -40,7 +40,7 @@ from .chunk import (
 )
 from .citation import _ERAS, _KANJI_DIGIT, _numbers_expanded
 from .config import BIGRAM_CACHE_SIZE, TOP_K
-from .store import Store
+from .store import Store, normalize_search
 
 _WORD_RE = re.compile(r"[A-Za-z0-9_]+")
 # Built from chunk._CJK_RANGES (the same table is_cjk()/query_terms()/fts_query()
@@ -646,14 +646,9 @@ def term_variants(term: str) -> list[str]:
     Japanese text encodes the same word three ways — fullwidth kana (データ),
     halfwidth JIS X 0201 kana (ﾃﾞｰﾀ, ubiquitous in cp932 exports, which
     ingest._decode() actively prefers), and fullwidth ASCII (ＧＰＵ, ２０２４,
-    ordinary in JA prose).  SQLite's FTS5 trigram tokeniser folds case (including
-    fullwidth Latin) but never width, and SQL LIKE folds neither, so nothing
-    bridges these spellings unless the query does it explicitly.  Standard
-    practice elsewhere is an NFKC pass before tokenisation (Elasticsearch's
-    icu_normalizer, Lucene's cjk_width filter); Shoin cannot normalise at index
-    time because chunk text must stay byte-identical to the source (v0.2.123),
-    so the bridge is built query-side instead, extending the katakana↔hiragana
-    alternates v0.2.42 already generated.
+    ordinary in JA prose). Candidate generation collapses equivalent forms
+    to NFKC before matching the index; the variant list also retains literal
+    spellings for callers such as phrase matching.
 
     Conversions are deliberately one-directional and composed off the NFKC form
     rather than iterated to a fixed point: a naive closure over _kana_alt's swap
@@ -662,7 +657,7 @@ def term_variants(term: str) -> list[str]:
     differ are emitted, so a pure-kanji or plain-ASCII-lowercase term whose forms
     all coincide yields just itself.
     """
-    norm = unicodedata.normalize("NFKC", term)
+    norm = normalize_search(term)
     katakana = _to_katakana(norm)
     candidates = [
         term,
@@ -712,45 +707,46 @@ def _fts_escape(term: str) -> str:
     return term.replace("\x00", "").replace('"', '""')
 
 
+def _search_terms(query: str) -> list[str]:
+    return query_terms(normalize_search(query)) + _numeric_query_terms(query)
+
+
+def _search_variants(term: str) -> list[str]:
+    return list(dict.fromkeys(normalize_search(v) for v in term_variants(term)))
+
+
 def fts_query(query: str) -> str:
     """Build a recall-oriented FTS5 MATCH expression.
 
     ASCII words become quoted terms; CJK runs are decomposed into their
-    trigrams.  Every width/script variant of a term (term_variants) contributes
-    its own grams, so a katakana query finds hiragana-indexed documents, a
-    fullwidth query finds halfwidth-indexed ones, and vice-versa in both cases.
+    trigrams. Kana/script variants contribute their own grams, but equivalent
+    width and compatibility spellings share the same normalized grams.
     Everything is OR-joined: BM25 ranks denser matches higher and precision is
     restored downstream by the lexical reranker + MMR.
     """
     groups: list[str] = []
     seen: set[str] = set()
-    for raw_term in query_terms(query) + _numeric_query_terms(query):
-        # Trigram-vs-whole-term is a property of the TERM, not of each spelling:
-        # a fullwidth ASCII variant is is_cjk()-true (fullwidth Latin lives in
-        # _CJK_RANGES), so branching per variant would shred ｗｅａｔｈｅｒ into five
-        # trigrams while its own raw form stays one quoted word.  FTS5 matches a
-        # quoted string of 3+ characters through the trigram index either way.
+    for raw_term in _search_terms(query):
         cjk_term = is_cjk(raw_term[0])
         # Synonym members are whole different words, not spellings of the
         # term — exploding one into trigrams would OR each gram as an
         # independent needle ('kata' in a context hits the 'ata' gram of
         # 'database'), so they emit whole only, like an ASCII term.
-        synonyms = set(_synonym_variants(unicodedata.normalize("NFKC", raw_term)))
-        for variant in term_variants(raw_term):
-            term = _fts_escape(variant)
+        synonyms = set(_synonym_variants(raw_term))
+        for variant in _search_variants(raw_term):
             # Shorter-than-trigram variants contribute nothing here (the gram
             # comprehension below is simply empty); bm25_search's coverage check
             # knows this and keeps the LIKE fallback alive for them.
-            if len(term) < 3:
+            if len(variant) < 3:
                 continue
             if cjk_term and variant not in synonyms:
-                grams: list[str] = [term[i : i + 3] for i in range(len(term) - 2)]
+                grams: list[str] = [variant[i : i + 3] for i in range(len(variant) - 2)]
             else:
-                grams = [term]
+                grams = [variant]
             for g in grams:
                 if g not in seen:
                     seen.add(g)
-                    groups.append(f'"{g}"')
+                    groups.append(f'"{_fts_escape(g)}"')
     return " OR ".join(groups)
 
 
@@ -776,32 +772,21 @@ def _fallback_needles(query: str) -> list[str]:
     terms (猫, 木, …) are kept because they can be meaningful content words and
     a LIKE like '%猫%' is still a selective filter.
 
-    Needles are generated per width/script variant (term_variants).  SQL LIKE
-    compares codepoints and folds neither case beyond ASCII nor width, so the
-    only way this branch can bridge spellings is to materialise each one as its
-    own needle.  This is also where kana bridging reaches the LIKE path at all:
-    v0.2.42 added katakana↔hiragana alternates to fts_query only, and closed
-    with "the LIKE-scan fallback path for short terms is unchanged" — so every
-    two-character kana query (こー vs コー) stayed script-brittle, since terms
-    that short never reach FTS5's trigram tokeniser in the first place.
+    Needles use the same NFKC-normalized forms as the trigram path, including
+    kana alternates for short queries that never reach the trigram index.
     """
-    terms = query_terms(query) + _numeric_query_terms(query)
+    terms = _search_terms(query)
     # Filter stopwords only when a content term remains: a query made entirely
     # of stopwords ("to be") keeps its needles — noisy recall beats zero recall.
     keep_stopwords = not any(t.lower() not in _ASCII_STOPWORDS for t in terms)
     needles: list[str] = []
     for raw_term in terms:
-        # Drop a single-character ASCII term before expanding it: is_cjk('Ａ') is
-        # true (fullwidth Latin lives in _CJK_RANGES), so its fullwidth variant
-        # would otherwise fall into the CJK branch's keep-1-char path and
-        # reintroduce precisely the flooding needle the raw term was excluded to
-        # avoid.  Eligibility is a property of the term, not of each spelling.
         if not is_cjk(raw_term[0]) and len(raw_term) < 2:
             continue
         if not keep_stopwords and raw_term.lower() in _ASCII_STOPWORDS:
             continue
-        synonyms = set(_synonym_variants(unicodedata.normalize("NFKC", raw_term)))
-        for term in term_variants(raw_term):
+        synonyms = set(_synonym_variants(raw_term))
+        for term in _search_variants(raw_term):
             if term in synonyms:
                 # Whole-word needles only: a synonym's bigrams would substring-
                 # collide with unrelated words ('コード' contains 'ード', one
@@ -875,21 +860,12 @@ def bm25_search(
         # Return early only when fts_query covered every query term (no terms with
         # len < 3 were silently skipped).  Short terms still need the LIKE path.
         #
-        # Coverage is measured over every VARIANT, not just the raw term, because
-        # NFKC can shorten a term below the trigram floor: ｶﾞｽ is 3 characters but
-        # normalises to ガス, which is 2, and fts_query's gram comprehension then
-        # yields nothing for it — silently, with no error.  Checking only the raw
-        # length would read "fully covered" and skip the LIKE scan, leaving every
-        # fullwidth-spelled document unreachable for exactly the halfwidth queries
-        # this variant machinery exists to serve.
-        # _numeric_query_terms count too: fts_query feeds them the same gram
-        # comprehension, so a short expanded value ('五割'→'50') is silently
-        # skipped there — without it in the check, an FTS-covered query never
-        # reaches its own numeric bridge.
+        # Check the same normalized variants sent to FTS5, including short
+        # forms such as ｶﾞｽ → ガス and numeric expansions such as 五割 → 50.
         if fts_hits and all(
             len(v) >= 3
-            for t in query_terms(clean_query) + _numeric_query_terms(clean_query)
-            for v in term_variants(t)
+            for t in _search_terms(clean_query)
+            for v in _search_variants(t)
         ):
             if negs:
                 fts_hits = _apply_neg_filter(fts_hits, negs)
@@ -913,7 +889,7 @@ def bm25_search(
     # win was silently absent for exactly those queries.
     needles = _fallback_needles(clean_query)
     if not needles:
-        if fts_hits or not negs or query_terms(clean_query):
+        if fts_hits or not negs or _search_terms(clean_query):
             # fts_hits or negs-only: same early return as before.  A positive
             # term that produced no needle ('a -cd') is an unmatchable
             # positive, not a negation-only query — keep the empty answer.
@@ -1004,8 +980,8 @@ def _like_pool_accel(
     # Python generator hop per row (measured ~0.9 s of the pool cost at
     # 49k rows on the benchmark VM).
     rows = store.conn.execute(
-        "SELECT c.id, c.text, c.context FROM chunks c"
-        " JOIN sources s ON s.id = c.source_id"
+        "SELECT n.id, n.text, n.context FROM chunks_search n"
+        " JOIN sources s ON s.id = n.source_id"
         " WHERE (? IS NULL OR s.notebook_id = ?)"
         " AND (json_array_length(?) = 0"
         " OR s.id IN (SELECT value FROM json_each(?)))",
@@ -1048,7 +1024,7 @@ def _like_pool_rows(
     if pooled is not None:
         return pooled
     conditions = " OR ".join(
-        "(c.text LIKE ? ESCAPE '|' OR c.context LIKE ? ESCAPE '|')" for _ in needles
+        "(lt LIKE ? ESCAPE '|' OR context LIKE ? ESCAPE '|')" for _ in needles
     )
     like_params = [p for n in needles for p in (f"%{_esc_like(n)}%",) * 2]
     # Cap at 2000 rows: LIKE has no BM25 scoring so we fetch a generous pool,
@@ -1090,18 +1066,20 @@ def _like_pool_rows(
         for p in (n, n, len(n), f"%{_esc_like(n)}%", _CTX_BM25_WEIGHT)
     ]
     return store.conn.execute(
-        "WITH m AS MATERIALIZED ("
-        "SELECT c.id AS id, c.source_id AS source_id, c.text AS text,"
-        " c.context AS context, c.seq AS seq,"
-        " LOWER(c.text) AS lt, LENGTH(LOWER(c.text)) AS ltlen"
-        " FROM chunks c JOIN sources s ON s.id = c.source_id"
-        f" WHERE (? IS NULL OR s.notebook_id = ?) AND ({conditions})"
+        "WITH norm AS MATERIALIZED ("
+        "SELECT n.id, n.context, LOWER(n.text) AS lt FROM chunks_search n"
+        " JOIN sources s ON s.id = n.source_id"
+        " WHERE (? IS NULL OR s.notebook_id = ?)"
         " AND (json_array_length(?) = 0"
         " OR s.id IN (SELECT value FROM json_each(?))))"
-        " SELECT id, source_id, text, context, seq FROM m"
-        f" ORDER BY {score_expr} DESC, id"
-        " LIMIT ?",
-        [notebook_id, notebook_id, *like_params, *scope_params, *score_params, like_cap],
+        ", m AS MATERIALIZED ("
+        f" SELECT id, context, lt, LENGTH(lt) AS ltlen FROM norm WHERE {conditions})"
+        ", ranked AS (SELECT id, "
+        f" {score_expr} AS score FROM m ORDER BY score DESC, id LIMIT ?)"
+        " SELECT c.id, c.source_id, c.text, c.context, c.seq"
+        " FROM ranked JOIN chunks c ON c.id = ranked.id"
+        " ORDER BY ranked.score DESC, c.id",
+        [notebook_id, notebook_id, *scope_params, *like_params, *score_params, like_cap],
     ).fetchall()
 
 
@@ -1135,8 +1113,8 @@ def _needle_score(text: str, context: str, needles: list[str]) -> float:
     that section's chunks, so a context match lifts the whole section
     uniformly and never reorders chunks within it.
     """
-    low_text = text.casefold()
-    low_ctx = context.casefold()
+    low_text = normalize_search(text).casefold()
+    low_ctx = normalize_search(context).casefold()
     return float(
         sum(
             low_text.count(n.casefold())
@@ -1255,13 +1233,13 @@ def _prf_terms(hits: list[Hit], query: str) -> list[str]:
     docs = hits[:PRF_DOCS]
     if len(docs) < PRF_MIN_DOCS:
         return []
-    norm_q = unicodedata.normalize("NFKC", query).casefold()
-    query_vocab = {v.casefold() for t in query_terms(query) for v in term_variants(t)}
+    norm_q = normalize_search(query).casefold()
+    query_vocab = {v.casefold() for t in _search_terms(query) for v in _search_variants(t)}
     counts: dict[str, int] = {}
     reps: dict[str, str] = {}
     for h in docs:
         seen_in_doc: set[str] = set()
-        for term in query_terms(f"{h.text} {h.context}"):
+        for term in query_terms(normalize_search(f"{h.text} {h.context}")):
             if is_cjk(term[0]):
                 for n in _PRF_NGRAMS:
                     seen_in_doc.update(term[i : i + n] for i in range(len(term) - n + 1))
@@ -1277,7 +1255,7 @@ def _prf_terms(hits: list[Hit], query: str) -> list[str]:
         if c >= PRF_MIN_DOCS
         and all(
             v.casefold() not in query_vocab and v.casefold() not in norm_q
-            for v in term_variants(reps[kf])
+            for v in _search_variants(reps[kf])
         )
     ]
     # df desc, longer grams first (more specific), then text — deterministic.
@@ -1606,11 +1584,10 @@ def _norm_query_terms(query: str) -> list[list[str]]:
     and _tail_cut clipped exactly the hit the bridge exists to find.
     """
     groups: list[tuple[str, ...]] = []
-    for t in query_terms(query) + _numeric_query_terms(query):
+    for t in _search_terms(query):
         variants = tuple(
             dict.fromkeys(
-                unicodedata.normalize("NFKC", v).casefold()
-                for v in term_variants(t)
+                v.casefold() for v in _search_variants(t)
             )
         )
         if variants and variants not in groups:

@@ -159,6 +159,37 @@ class TestStore(unittest.TestCase):
             self.assertEqual(s.migrate(), latest)
             self.assertEqual(s.migrate(), latest)
 
+    def test_search_normalization_upgrades_index_without_changing_citation_text(self) -> None:
+        import shoin.store as store_mod
+        from shoin.qa import build_context
+
+        text = "方式はＡBＣ、面積は1㎢、燃料はｶﾞｽ。"
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "before-normalization.db"
+            with patch.object(store_mod, "MIGRATIONS", MIGRATIONS[:15]), Store(path) as s:
+                nb = s.create_notebook("試験")
+                src = s.add_source(nb.id, "txt", "仕様", "spec.txt", "spec")
+                [cid] = s.add_chunks(src.id, [text], contexts=["仕様 > 担当ＤEＦ"])
+                before = s.id_seq_text_chunks_for_source(src.id)
+            with Store(path) as s:
+                self.assertEqual(s.id_seq_text_chunks_for_source(src.id), before)
+                for q in ("ABC", "ＡBＣ", "km2", "㎢", "DEF", "ガス", "ｶﾞｽ", "AB"):
+                    with self.subTest(query=q):
+                        hits = retrieve(s, nb.id, q, k=1)
+                        self.assertEqual(
+                            [(h.chunk_id, h.seq, h.text) for h in hits], [(cid, 0, text)]
+                        )
+                        ctx = build_context(s, hits)
+                        self.assertEqual(ctx.source_chunk_ids, [[cid]])
+                        self.assertIn(text, ctx.source_bodies[0])
+                s.update_chunk_text(cid, "方式はＸYＺ。")
+                self.assertEqual(bm25_search(s, nb.id, "ABC", 1), [])
+                self.assertEqual([h.chunk_id for h in bm25_search(s, nb.id, "XYZ", 1)], [cid])
+                s.delete_notebook(nb.id)
+                s.conn.execute(
+                    "INSERT INTO chunks_fts(chunks_fts, rank) VALUES('integrity-check', 1)"
+                )
+
     def test_migration_schema_version_and_tables_always_consistent(self) -> None:
         """After migrate() on a fresh file DB, all version records and their corresponding
         tables must co-exist — proving the DDL + INSERT write is atomic (no crash window)."""
@@ -3566,6 +3597,49 @@ class TestIngest(unittest.TestCase):
         self.assertIn("本文段落", text)
         self.assertNotIn("bad()", text)
 
+    def test_html_keeps_ruby_base_text_and_following_prose(self) -> None:
+        for html, expected in (
+            (
+                "<p><ruby>観測<rp>（</rp><rt>かんそく</rt><rp>）</rp>"
+                "地点<rt>ちてん</rt></ruby>は屋上です。</p>",
+                "観測地点は屋上です。",
+            ),
+            (
+                "<p><ruby>生態<rp>（<rt>せいたい<rp>）</ruby>"
+                "<ruby>調査<rt>ちょうさ</ruby>は六月に開始します。</p>",
+                "生態調査は六月に開始します。",
+            ),
+            (
+                "<p><ruby><ruby>確認<rt>かくにん</rt></ruby><rt>けんさ<br>てすと"
+                "</rt></ruby>できます。</p>",
+                "確認できます。",
+            ),
+            (
+                "<p><ruby>調査<rt>ちょうさ</p><p>次の段落。</p>",
+                "調査\n次の段落。",
+            ),
+        ):
+            with self.subTest(html=html):
+                self.assertEqual(html_to_text(html), ("", expected))
+
+    def test_index_html_ruby_base_is_searchable_without_embeddings(self) -> None:
+        from shoin.pipeline import index_source
+        from shoin.search import retrieve
+
+        para = (
+            "<ruby>避<rt>ひ</rt>難<rt>なん</rt>経<rt>けい</rt>路<rt>ろ</rt></ruby>"
+            "は北階段です。"
+        )
+        with tempfile.TemporaryDirectory() as tmp, make_store() as store:
+            path = Path(tmp) / "instructions.html"
+            path.write_bytes(f"<title>案内</title><p>{para}</p>".encode("cp932"))
+            nb = store.create_notebook("防災")
+            indexed = index_source(store, nb.id, str(path))
+            hits = retrieve(store, nb.id, "避難経路", k=1)
+
+        self.assertEqual(indexed.n_embedded, 0)
+        self.assertEqual([hit.text for hit in hits], ["避難経路は北階段です。"])
+
     def test_html_title_inside_noscript_does_not_pollute_body(self) -> None:
         """An unclosed <title> inside <noscript> must not route body content to
         title_parts after </noscript> closes the skip context."""
@@ -3894,6 +3968,62 @@ class TestIngest(unittest.TestCase):
             with self.assertRaises(IngestError) as cm:
                 extract_file(p)  # blank page -> no text
             self.assertEqual(cm.exception.code, "INGEST_EMPTY")
+
+    def test_pdf_soft_hyphen_restores_search_without_removing_hard_hyphens(self) -> None:
+        from pypdf import PdfWriter
+        from pypdf.generic import DecodedStreamObject, DictionaryObject, IndirectObject, NameObject
+
+        from shoin.pipeline import index_source
+        from shoin.search import retrieve
+
+        writer = PdfWriter()
+        name = NameObject
+
+        def stream(data: bytes) -> IndirectObject:
+            obj = DecodedStreamObject()
+            obj.set_data(data)
+            return writer._add_object(obj)
+
+        cmap = stream(
+            b"/CIDInit /ProcSet findresource begin 12 dict begin\nbegincmap\n"
+            b"1 begincodespacerange\n<00> <FF>\nendcodespacerange\n"
+            b"1 beginbfchar\n<AD> <00AD>\nendbfchar\nendcmap\nend\nend"
+        )
+        font = DictionaryObject({
+            name("/Type"): name("/Font"),
+            name("/Subtype"): name("/Type1"),
+            name("/BaseFont"): name("/Helvetica"),
+            name("/Encoding"): name("/WinAnsiEncoding"),
+            name("/ToUnicode"): cmap,
+        })
+        for lines in (
+            (rb"thermo\255", b"dynamics and electro-", b"magnetic effects.",
+             rb"micro\255scope and page\255"),
+            (b"boundary.",),
+        ):
+            page = writer.add_blank_page(width=420, height=595)
+            page[name("/Resources")] = DictionaryObject({
+                name("/Font"): DictionaryObject({name("/F1"): font}),
+            })
+            contents = b" Tj T* ".join(b"(" + line + b")" for line in lines)
+            page[name("/Contents")] = stream(
+                b"BT /F1 12 Tf 20 TL 50 550 Td " + contents + b" Tj ET"
+            )
+        with tempfile.TemporaryDirectory() as tmp, make_store() as store:
+            path = Path(tmp) / "report.pdf"
+            with path.open("wb") as f:
+                writer.write(f)
+            extracted = extract_file(path)
+            self.assertEqual(
+                extracted.text,
+                "thermodynamics and electro-\nmagnetic effects.\nmicroscope and page\n\nboundary.",
+            )
+            nb = store.create_notebook("Report")
+            indexed = index_source(store, nb.id, str(path))
+            hits = retrieve(store, nb.id, "thermodynamics", k=1)
+            self.assertEqual(indexed.n_embedded, 0)
+            self.assertEqual([hit.source_id for hit in hits], [indexed.source.id])
+            self.assertIn("thermodynamics", hits[0].text)
 
     # --- SSRF guard ---
 
@@ -5169,14 +5299,10 @@ class TestSearch(unittest.TestCase):
         self.assertEqual(term_variants("言語"), ["言語", "language"])
 
     def test_fts_query_quoting(self) -> None:
-        # Each ASCII term now also contributes its fullwidth spelling (v0.2.144):
-        # ＧＰＵ and ２０２４ are ordinary in Japanese prose, and without this the
-        # width bridge would be one-way — ＧＰＵ would find a GPU document via
-        # NFKC while GPU could never find a ＧＰＵ one.  The quote in '"quote'
-        # must still be escaped in every spelling it appears in.
+        # Width variants share one FTS spelling and quotes are not query syntax.
         self.assertEqual(
             fts_query('weather "quote'),
-            '"weather" OR "ｗｅａｔｈｅｒ" OR "quote" OR "ｑｕｏｔｅ"',
+            '"weather" OR "quote"',
         )
         expr = fts_query("書院は知の書斎")
         self.assertIn('"書院は"', expr)  # CJK runs decompose into trigrams
@@ -5679,8 +5805,9 @@ class TestSearch(unittest.TestCase):
 
         src = inspect.getsource(shoin.search)
         self.assertIn("ORDER BY rank, c.id", src)
-        like_orders = re.findall(r'ORDER BY \{score_expr\} DESC([^"]*)', src)
-        self.assertEqual(like_orders, [", id"], like_orders)
+        like_orders = re.findall(r'ORDER BY score DESC([^"]*)', src)
+        self.assertEqual(like_orders, [", id LIMIT ?)"], like_orders)
+        self.assertIn("ORDER BY ranked.score DESC, c.id", src)
 
     def test_rrf_fuse_bm25_only_scores_nonzero(self) -> None:
         """rrf_fuse() with empty vec_hits must return BM25 hits with RRF scores > 0."""
@@ -6905,6 +7032,24 @@ class TestDebugAid(unittest.TestCase):
 
 
 class TestQA(unittest.TestCase):
+    def test_ask_flags_cited_count_that_only_matches_inside_another_count(self) -> None:
+        from shoin.qa import ask
+
+        class _FixedAnswer:
+            embedding_model = ""
+
+            def chat(self, messages, temperature=0.2):
+                return "The survey counted 25 participants [S1]."
+
+        with make_store() as store:
+            nb = store.create_notebook("Survey notes")
+            src = store.add_source(nb.id, "txt", "Field notes", "mem://notes", "digest")
+            store.add_chunks(src.id, ["The survey counted 125 participants."])
+            answer = ask(store, _FixedAnswer(), nb.id, "How many participants?", persist=False)
+
+        self.assertEqual(answer.report["confirmed"], [])
+        self.assertEqual(answer.report.get("numeric_mismatch"), [1])
+
     def test_history_cite_re_strips_normal_citations(self) -> None:
         """_HISTORY_CITE_RE must strip [S1], [S1, S2], and full-width [Ｓ１] markers."""
         from shoin.qa import _HISTORY_CITE_RE
@@ -7892,6 +8037,23 @@ class TestNumericMismatches(unittest.TestCase):
             [],
         )
 
+    def test_numeric_match_requires_full_integer_part(self) -> None:
+        from shoin.citation import numeric_mismatches
+
+        for claim, source, expected in (
+            ("12", "125", [1]),
+            ("25", "125", [1]),
+            ("25.5", "125.5", [1]),
+            ("56", "63.56", [1]),
+            ("63.5", "63.56", []),
+        ):
+            with self.subTest(claim=claim, source=source):
+                self.assertEqual(
+                    numeric_mismatches(f"The rate was {claim}% [S1].",
+                                       {1: f"The rate was {source}%."}),
+                    expected,
+                )
+
     def test_kanji_numeral_shorthand_matches(self) -> None:
         """"一万" and "10000" assert the same value — single-kanji shorthand
         expands like digit shorthand (v0.2.193)."""
@@ -8221,6 +8383,21 @@ class TestUnitMismatches(unittest.TestCase):
         text = "採用率は63%だった。[S1]"
         self.assertEqual(unit_mismatches(text, {1: "採用率は63%だった。"}), [])
 
+    def test_known_spaced_units_and_distinct_prefix_units(self) -> None:
+        from shoin.citation import unit_mismatches
+
+        for claim, source, expected in (
+            ("100 km", "100 m", [1]),
+            ("100 m", "100 mm", [1]),
+            ("100 km", "100km", []),
+            ("100 m", "100 participants", []),
+        ):
+            with self.subTest(claim=claim, source=source):
+                self.assertEqual(
+                    unit_mismatches(f"The measured value was {claim} [S1].", {1: source}),
+                    expected,
+                )
+
     def test_magnitude_counter_swap_flagged(self) -> None:
         """100億円 vs 100万円 — a real 1000× error, not a unit spelling variant."""
         from shoin.citation import unit_mismatches
@@ -8419,6 +8596,19 @@ class TestQuoteMismatches(unittest.TestCase):
         text = "売上は100億円だった[S1]、そして「従業員数は40人だった」と引用している[S2]。"
         self.assertEqual(quote_mismatches(text, sources), [2])
 
+    def test_typographic_quotes_checked_like_ascii_quotes(self) -> None:
+        from shoin.citation import quote_mismatches
+
+        source = {1: 'The director said "the revised schedule is provisional".'}
+        for ending, expected in (("final", [1]), ("provisional", [])):
+            with self.subTest(ending=ending):
+                self.assertEqual(
+                    quote_mismatches(
+                        f"The director said “the revised schedule is {ending}” [S1].", source
+                    ),
+                    expected,
+                )
+
     def test_doctored_quote_cited_source(self) -> None:
         """v0.2.199: a ≥12-char span sharing ≥60% bigrams with the CITED source
         while matching none verbatim is a paraphrase wearing quotes — flag."""
@@ -8577,6 +8767,17 @@ class TestNegationMismatches(unittest.TestCase):
         sources = {1: "the feature can process large datasets."}
         text = "the feature cannot process large datasets [S1]."
         self.assertEqual(negation_mismatches(text, sources), [1])
+
+    def test_without_does_not_negate_a_paraphrased_predicate(self) -> None:
+        from shoin.citation import negation_mismatches, self_contradictions
+
+        claim = "The device charges without a cable [S1]."
+        self.assertEqual(
+            negation_mismatches(claim, {1: "The device supports wireless charging."}), []
+        )
+        source = "The device charges with a cable."
+        self.assertEqual(negation_mismatches(claim, {1: source}), [1])
+        self.assertEqual(self_contradictions(f"{source} {claim}"), [claim])
 
     def test_english_curly_apostrophe_contraction_counts(self) -> None:
         """v0.2.547: typographically correct LLM output uses U+2019 — NFKC
@@ -9274,6 +9475,57 @@ class TestUncitedSentences(unittest.TestCase):
         )
         # Both stay in `uncited` — the split annotates, it does not remove.
         self.assertEqual(len(report["uncited"]), 2)
+
+    def test_report_does_not_confirm_overlapping_but_changed_claims(self) -> None:
+        from shoin.citation import make_report
+
+        for claim, body in (
+            ("Paris is the capital of Germany", "Berlin is the capital of Germany."),
+            ("大阪市は日本の首都である", "東京都は日本の首都である。"),
+            ("All patients reported headaches", "Some patients reported headaches."),
+            ("全ての患者が治療後に頭痛を報告した", "一部の患者が治療後に頭痛を報告した。"),
+            ("The facility opened on 2024-12-10", "The facility opened on 2024-10-12."),
+            ("The trial included 7 sites", "The trial included 8 sites."),
+            ("The temperature was -12°C", "The temperature was 12°C."),
+        ):
+            with self.subTest(claim=claim):
+                cited = make_report(f"{claim} [S1].", ["Doc"], source_bodies=[body])
+                self.assertEqual(cited["confirmed"], [])
+                uncited = make_report(f"{claim}。", ["Doc"], source_bodies=[body])
+                self.assertEqual(uncited["uncited"], [f"{claim}。"])
+                self.assertNotIn("uncited_supported", uncited)
+
+    def test_report_exact_sentence_in_rival_overrides_partial_match(self) -> None:
+        from shoin.citation import make_report
+
+        report = make_report(
+            "Berlin is the capital of Germany [S1].",
+            ["France", "Germany"],
+            source_bodies=["Paris is the capital of France.", "Berlin is the capital of Germany."],
+        )
+        self.assertEqual(report["confirmed"], [])
+        self.assertEqual(report["misattributed"], [1])
+        self.assertEqual(report["misattributed_suggested"], {"S1": "S2"})
+
+    def test_warning_displaces_confirmation_from_another_claim(self) -> None:
+        from shoin.citation import make_report
+
+        for wrong, key in (
+            ("The device does not support wireless charging", "negation_mismatch"),
+            ("The device weighs 125 kg", "unit_mismatch"),
+            ("The device weighs 97 g", "numeric_mismatch"),
+        ):
+            with self.subTest(wrong=wrong):
+                report = make_report(
+                    f"The device is red [S1]. {wrong} [S1].",
+                    ["Device"],
+                    source_bodies=[
+                        "The device is red. The device supports wireless charging. "
+                        "The device weighs 125 g."
+                    ],
+                )
+                self.assertEqual(report[key], [1])
+                self.assertEqual(report["confirmed"], [])
 
     def test_make_report_no_supported_field_without_grounded_uncited(self) -> None:
         """With no lexically-matching uncited sentence the field is absent."""
@@ -17405,9 +17657,9 @@ _EXCEPT_CATALOG = {
 _DYNAMIC_COMPILE_CATALOG = {
     # +1 by the v0.2.750 accel import in chunk.py.
     "chunk.py:213",
-    "citation.py:580", "citation.py:584", "citation.py:596",
-    "citation.py:597", "citation.py:634", "citation.py:647",
-    "citation.py:1042", "citation.py:1444", "citation.py:1672",
+    "citation.py:663", "citation.py:667", "citation.py:679",
+    "citation.py:680", "citation.py:717", "citation.py:730",
+    "citation.py:1127", "citation.py:1534", "citation.py:1775",
     # +2 by the v0.2.750 import block (accel / sqlite3).
     "search.py:79",
     # shifted +153 by the v0.2.662 synonym-table block (952 -> 1105);
@@ -17415,7 +17667,7 @@ _DYNAMIC_COMPILE_CATALOG = {
     # +21 by the v0.2.747 LIKE-score CTE comment block in bm25_search;
     # +72 by v0.2.750 (imports +2, the LIKE pool's move into
     # _like_pool_rows/_like_pool_accel below bm25_search).
-    "search.py:1202",
+    "search.py:1180",
     # +1: _CJK_RUN_RE — rf-string over the _CJK_WORD_NEG_CLASS constant
     # character class (v0.2.650 suggestion oracle; shifted to 1935 by
     # the v0.2.662 synonym-table block, to 1965 by the v0.2.742 mmr
@@ -17424,7 +17676,7 @@ _DYNAMIC_COMPILE_CATALOG = {
     # by the v0.2.745 import block + bigram-LRU cache block, to 2040
     # by the v0.2.747 LIKE-score CTE comment block, to 2191 by
     # v0.2.750 (the shifts above plus _vector_search_accel).
-    "search.py:2135",
+    "search.py:2112",
 }
 _ERROR_CODE_CATALOG = {
     # store.py raises (StoreError)
@@ -17461,6 +17713,7 @@ _ERROR_CODE_CATALOG = {
     # v0.2.673: decoded content denser than 20% replacement/control
     # characters is binary, not text — refused before indexing.
     "INGEST_BINARY",
+    "INGEST_DOCX_ENCRYPTED",
     "INGEST_EMPTY",
     "INGEST_FILE_TOO_LARGE",
     "INGEST_NOTEBOOK_FULL",
@@ -20453,7 +20706,7 @@ class TestResidualGuards(unittest.TestCase):
         # +153 lines (702 -> 855); +3 more by v0.2.745's import block
         # (855 -> 858); +2 by v0.2.750's import block (858 -> 860).
         self.assertEqual(
-            sites, ["search.py:861"],
+            sites, ["search.py:846"],
             f"MATCH sites drifted: {sites}",
         )
 
@@ -20667,11 +20920,11 @@ class TestResidualGuards(unittest.TestCase):
                     if fn.attr in text_fns:
                         is_text_method = True
                     elif fn.attr in open_fns:
-                        # os.open is fd-level — skip only that one base
+                        # os.open is fd-level; the DOCX ZIP member is always bytes.
                         if (
-                            isinstance(fn.value, ast.Name)
-                            and fn.value.id == "os"
-                            and fn.attr == "open"
+                            isinstance(fn.value, ast.Name) and fn.attr == "open"
+                            and (fn.value.id == "os"
+                                 or (path.name == "ingest.py" and fn.value.id == "archive"))
                         ):
                             continue
                     else:
@@ -21288,6 +21541,9 @@ class TestResidualGuards(unittest.TestCase):
             "export.py": ["(ValueError,json.JSONDecodeError)"],
             "ingest.py": [
                 "(OSError,http.client.HTTPException)",
+                # Corrupt ZIP data or invalid XML maps to INGEST_PARSE_FAILED.
+                "(EOFError,ET.ParseError,LookupError,NotImplementedError,"
+                "ValueError,zipfile.BadZipFile,zlib.error)",
                 # v0.2.619: _decode's candidate loop degrades malformed codec
                 # names (embedded NUL from a hostile Content-Type charset)
                 # via ValueError, which also covers UnicodeDecodeError.
@@ -21625,7 +21881,8 @@ class TestResidualGuards(unittest.TestCase):
             "evaluate.py": ["ValueError"] * 15,
             "export.py": ["ValueError"],
             # +1: _decode's binary guard (INGEST_BINARY) — v0.2.673.
-            "ingest.py": ["IngestError"] * 30 + ["zlib.error", "RE-RAISE"],
+            # +11: DOCX ZIP/XML limits, package structure, and encrypted input.
+            "ingest.py": ["IngestError"] * 41 + ["zlib.error", "RE-RAISE"],
              # +2: pdf_to_text's page-count + extracted-text bounds —
              #     PDF-internal amplification past the 10MB file cap
              #     (v0.2.716)
@@ -22375,7 +22632,7 @@ class TestResidualGuards(unittest.TestCase):
             # -1 sentinel inline (`0 <= i < end` — a miss is negative
             # and never reaches `rest[:end]`) (v0.2.675)
             "config.py": 1,
-            "ingest.py": 4,
+            "ingest.py": 10,  # includes 6 Element.find() sites checked against None
             "search.py": 1,
         }
         found: dict[str, int] = {}
@@ -23243,7 +23500,7 @@ class TestResidualGuards(unittest.TestCase):
         baseline: dict[str, list[int]] = {
             # +1 by the v0.2.750 accel import in chunk.py (212 -> 213).
             "chunk.py": [213],
-            "citation.py": [580, 584, 596, 597, 647, 1042, 1444, 1672],
+            "citation.py": [663, 667, 679, 680, 730, 1127, 1534, 1775],
             # +1: _CJK_RUN_RE interpolates _CJK_WORD_NEG_CLASS, a module
             # constant character class — same static-constant category as
             # the other sites (v0.2.650 suggestion oracle). Both search.py
@@ -23254,7 +23511,7 @@ class TestResidualGuards(unittest.TestCase):
             # by the v0.2.747 LIKE-score CTE comment block.
             # The vector scan uses nullcontext for an existing snapshot;
             # the single shared projection also moves the _CJK_RUN_RE site.
-            "search.py": [79, 2135, 1202],
+            "search.py": [79, 2112, 1180],
         }
         shoin_dir = Path(__file__).resolve().parent.parent / "shoin"
         actual: dict[str, list[int]] = {}
@@ -23305,7 +23562,7 @@ class TestResidualGuards(unittest.TestCase):
         # +21 by the v0.2.747 LIKE-score CTE comment block (1108 -> 1129);
         # +72 by v0.2.750 (imports + the LIKE-pool helper move, 1129 -> 1201).
         self.assertEqual(
-            escaped_interps, ["search.py:1202"],
+            escaped_interps, ["search.py:1180"],
             "the runtime-term regex path must keep its re.escape",
         )
         self.assertEqual(
@@ -24261,6 +24518,8 @@ class TestTrash(unittest.TestCase):
         schema version. A planted FK violation flips ok to False."""
         import tempfile
 
+        from shoin.store import normalize_search
+
         with tempfile.TemporaryDirectory() as td:
             db = str(Path(td) / "c.db")
             with Store(db) as s:
@@ -24276,6 +24535,7 @@ class TestTrash(unittest.TestCase):
                 # way a violation can exist is outside the product's writes.
                 raw = sqlite3.connect(db)
                 try:
+                    raw.create_function("shoin_nfkc", 1, normalize_search, deterministic=True)
                     raw.execute("PRAGMA foreign_keys = OFF")
                     raw.execute(
                         "INSERT INTO chunks(source_id, seq, text, context)"
