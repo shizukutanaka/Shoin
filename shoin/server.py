@@ -1919,7 +1919,7 @@ class _Handler(BaseHTTPRequestHandler):
                     truncated = getattr(self.llm, "last_finish_reason", None) == "length"
             except LLMError:
                 degraded = True
-                text = _degraded_text(hits)
+                text = _degraded_text(context.hits)
                 parts.append(text)
                 try:
                     self._sse("delta", {"text": text})

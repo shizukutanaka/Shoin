@@ -183,7 +183,7 @@ class ChatBackend(Protocol):
 class GroundedContext:
     source_titles: list[str]  # index 0 == [S1]
     block: str
-    hits: list[Hit]
+    hits: list[Hit]  # retrieval-ordered hits from sources assigned an S-number
     snumber_by_source: dict[int, int] = field(default_factory=dict)
     source_ids: list[int] = field(default_factory=list)  # ordered: source_ids[0] == S1
     source_bodies: list[str] = field(default_factory=list)  # grounded text shown for S1..Sn
@@ -572,8 +572,9 @@ def build_context(
         chunk_id_lists.append(chunk_ids)
         parts.append(f"[S{idx}] {title}\n<<<SOURCE S{idx}\n{body}\n>>>")
     ordered_ids = [sid for sid, _ in sorted(snums.items(), key=lambda x: x[1])]
+    grounded_hits = [h for h in hits if h.source_id in snums]
     return GroundedContext(
-        titles, "\n\n".join(parts), hits, snums, ordered_ids, bodies, contexts,
+        titles, "\n\n".join(parts), grounded_hits, snums, ordered_ids, bodies, contexts,
         chunk_id_lists, details, revisions,
     )
 
@@ -1053,7 +1054,7 @@ def ask(
                 if getattr(llm, "last_finish_reason", None) == "length":
                     answer.report["truncated"] = True
             except LLMError:
-                text = _degraded_text(hits)
+                text = _degraded_text(context.hits)
                 report = make_report(
                     text,
                     context.source_titles,
