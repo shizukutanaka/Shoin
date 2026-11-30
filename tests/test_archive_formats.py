@@ -103,6 +103,43 @@ def sample_xlsx() -> bytes:
     })
 
 
+def _dated_xlsx(date_1904: bool) -> bytes:
+    flag, serial = (1, 44731) if date_1904 else (0, 46193)
+    return _zip({
+        "_rels/.rels": _rels(("main", "officeDocument", "xl/workbook.xml")),
+        "xl/workbook.xml": (
+            f'<workbook xmlns="{_XLS}" xmlns:r="{_REL}"><workbookPr date1904="{flag}"/>'
+            '<sheets><sheet name="防災台帳" sheetId="1" r:id="inspection"/></sheets></workbook>'
+        ),
+        "xl/_rels/workbook.xml.rels": _rels(
+            ("inspection", "worksheet", "worksheets/sheet1.xml"), ("style", "styles", "styles.xml"),
+        ),
+        "xl/styles.xml": (
+            f'<styleSheet xmlns="{_XLS}"><numFmts count="2">'
+            '<numFmt numFmtId="164"'
+            ' formatCode="[$-ja-JP]yyyy&quot;年&quot;m&quot;月&quot;d&quot;日&quot;"/>'
+            '<numFmt numFmtId="165" formatCode="yyyy/mm/dd hh:mm"/></numFmts>'
+            '<cellXfs count="4"><xf numFmtId="0"/><xf numFmtId="164"/>'
+            '<xf numFmtId="14"/><xf numFmtId="165"/></cellXfs></styleSheet>'
+        ),
+        "xl/worksheets/sheet1.xml": (
+            f'<worksheet xmlns="{_XLS}"><sheetData><row r="1">'
+            '<c r="A1" t="inlineStr"><is><t>次回消防点検日</t></is></c>'
+            f'<c r="B1" s="1"><v>{serial}.5</v></c>'
+            f'<c r="C1"><v>{serial}</v></c>'
+            f'<c r="D1" s="2" t="n"><f>TODAY()</f><v>{serial}</v></c>'
+            '<c r="E1" s="2"><v>60</v></c>'
+            '<c r="F1" s="2"><v>0</v></c>'
+            '<c r="G1" s="2"><v>1e9999999</v></c>'
+            f'<c r="H1" s="3"><v>{serial}.5</v></c>'
+            '<c r="I1" s="2"><f>TODAY()</f></c>'
+            '<c r="J1" s="2"><v>1</v></c>'
+            '<c r="K1" s="2"><v>61</v></c>'
+            '</row></sheetData></worksheet>'
+        ),
+    })
+
+
 def _epub_with_protection(*records: tuple[str, str], font_href: str = "fonts/和文.otf") -> bytes:
     with ZipFile(BytesIO(sample_epub())) as book:
         members = {name: book.read(name).decode() for name in book.namelist()}
@@ -154,6 +191,34 @@ def sample_epub(
 
 
 class TestArchiveFormats(unittest.TestCase):
+    def test_japanese_date_search_finds_xlsx_calendar_values(self) -> None:
+        for date_1904 in (False, True):
+            with self.subTest(date_1904=date_1904), TemporaryDirectory() as tmp:
+                path = Path(tmp) / "消防点検台帳.xlsx"
+                path.write_bytes(_dated_xlsx(date_1904))
+                text = extract_file(path).text
+                serial = 44731 if date_1904 else 46193
+                self.assertIn("A1: 次回消防点検日\n\nB1: 2026年6月20日", text)
+                self.assertIn(f"C1: {serial}\n\nD1: 2026年6月20日", text)
+                self.assertIn("E1: 1904年3月1日" if date_1904 else "E1: 60", text)
+                self.assertIn("F1: 1904年1月1日" if date_1904 else "F1: 0", text)
+                self.assertIn("G1: 1e9999999", text)
+                self.assertIn(f"H1: {serial}.5", text)
+                self.assertNotIn("TODAY()", text)
+                self.assertNotIn("I1:", text)
+                self.assertIn("J1: 1904年1月2日" if date_1904 else "J1: 1900年1月1日", text)
+                self.assertIn("K1: 1904年3月2日" if date_1904 else "K1: 1900年3月1日", text)
+                db = str(Path(tmp) / "index.sqlite3")
+                with Store(db) as store:
+                    nb = store.create_notebook("防災").id
+                with redirect_stdout(StringIO()):
+                    args = ["--db", db, "add", str(nb), str(path)]
+                    self.assertEqual(main(args, _NoEmbed()), 0)
+                with Store(db) as store:
+                    hits = retrieve(store, nb, "2026年6月20日", k=1)
+                    self.assertEqual(len(hits), 1)
+                    self.assertIn("B1: 2026年6月20日", hits[0].text)
+
     def test_epub_with_obfuscated_japanese_font_imports_readable_chapters(self) -> None:
         target = "OPS/fonts/%E5%92%8C%E6%96%87.otf"
         with TemporaryDirectory() as tmp:

@@ -3965,8 +3965,10 @@ class TestIngest(unittest.TestCase):
             w.add_blank_page(width=72, height=72)
             with open(p, "wb") as f:
                 w.write(f)
-            with self.assertRaises(IngestError) as cm:
-                extract_file(p)  # blank page -> no text
+            with patch("shoin.ingest.scan", return_value={}) as scan:
+                with self.assertRaises(IngestError) as cm:
+                    extract_file(p)
+            scan.assert_called_once_with(p.read_bytes(), "pdf", pages=[1])
             self.assertEqual(cm.exception.code, "INGEST_EMPTY")
 
     def test_pdf_soft_hyphen_restores_search_without_removing_hard_hyphens(self) -> None:
@@ -22914,6 +22916,7 @@ class TestResidualGuards(unittest.TestCase):
         }
 
         baseline = {
+            "archive.py": ["date", "date", "date.fromordinal"],  # Fixed Excel epochs, no clock.
             "cli.py": ["time.sleep"],  # foreground folder-watch polling
             # v0.2.639: geometric backoff between _post retries.
             "llm.py": ["time.sleep"],
@@ -23055,6 +23058,7 @@ class TestResidualGuards(unittest.TestCase):
             "signal", "io", "select", "multiprocessing", "gc",
         }
         from_baseline = {
+            "archive.py": ["datetime.date"],  # Calendar conversion of saved XLSX values.
             "audio.py": ["pathlib.Path"],
             "ocr.py": ["pathlib.Path"],
             "cli.py": ["pathlib.Path"],
