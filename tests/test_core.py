@@ -22836,7 +22836,7 @@ class TestResidualGuards(unittest.TestCase):
             # and never reaches `rest[:end]`) (v0.2.675)
             "config.py": 1,
             "archive.py": 4,  # Element.find() returns None, checked at each site.
-            "ingest.py": 10,  # includes 6 Element.find() sites checked against None
+            "ingest.py": 11,  # includes 7 Element.find() sites checked against None
             "search.py": 1,
         }
         found: dict[str, int] = {}
