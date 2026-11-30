@@ -21649,6 +21649,7 @@ class TestResidualGuards(unittest.TestCase):
             "accel.py": ["Exception", "ImportError"],
             "archive.py": [
                 "(EOFError,ET.ParseError,LookupError,ValueError,zipfile.BadZipFile,zlib.error)",
+                "ValueError",  # Preserve invalid XLSX date cells as stored.
             ],
             "ocr.py": [
                 "FileNotFoundError", "subprocess.TimeoutExpired",
@@ -21906,6 +21907,7 @@ class TestResidualGuards(unittest.TestCase):
         trivial_baseline = {
             # accel.py +1: _call's degrade-to-fallback return (v0.2.750).
             "accel.py": 1,
+            "archive.py": 1,  # Invalid XLSX dates keep the cell value.
             # config.py +1: llm_retries()'s parse failure falls back to the
             # default 2, same contract as port()'s range fallback.
             # config.py +2: endpoint_is_external's probes degrade to a
@@ -22921,7 +22923,7 @@ class TestResidualGuards(unittest.TestCase):
         }
 
         baseline = {
-            "archive.py": ["date", "date", "date.fromordinal"],  # Fixed Excel epochs, no clock.
+            "archive.py": ["date", "date", "date", "date.fromordinal"],  # XLSX dates, no clock.
             "cli.py": ["time.sleep"],  # foreground folder-watch polling
             # v0.2.639: geometric backoff between _post retries.
             "llm.py": ["time.sleep"],
@@ -23807,6 +23809,7 @@ class TestResidualGuards(unittest.TestCase):
         import ast as _ast
 
         baseline: dict[str, int] = {
+            "archive.py": 1,  # ISO dates use ASCII digits only.
             "chunk.py": 5,
             "citation.py": 5,
             "export.py": 3,

@@ -206,6 +206,24 @@ def _date_styles(pkg: _Package, part: str, links: dict[str, ET.Element], ns: str
     }
 
 
+def _calendar_text(day: date) -> str:
+    return f"{day.year}年{day.month}月{day.day}日"
+
+
+def _iso_date_cell(value: str) -> str:
+    if len(value) != 10 or value[4] != "-" or value[7] != "-":
+        return value
+    year, month, day = value[:4], value[5:7], value[8:]
+    digits = year + month + day
+    if not digits.isascii() or not digits.isdigit():
+        return value
+    try:
+        calendar_day = date(int(year), int(month), int(day))
+    except ValueError:
+        return value
+    return _calendar_text(calendar_day)
+
+
 def _date_cell(value: str, epoch: int, date_1904: bool) -> str:
     if len(value) > 64:
         return value
@@ -223,8 +241,7 @@ def _date_cell(value: str, epoch: int, date_1904: bool) -> str:
     ordinal = epoch + day
     if ordinal > date.max.toordinal():
         return value
-    day_date = date.fromordinal(ordinal)
-    return f"{day_date.year}年{day_date.month}月{day_date.day}日"
+    return _calendar_text(date.fromordinal(ordinal))
 
 
 def _sheets(pkg: _Package) -> Iterator[str]:
@@ -272,6 +289,8 @@ def _sheets(pkg: _Package) -> Iterator[str]:
             elif kind == "inlineStr":
                 inline = cell.find(ns + "is")
                 value = _rich_string(inline, ns) if inline is not None else ""
+            elif kind == "d":
+                value = _iso_date_cell(value)
             elif value and kind in (None, "n") and cell.get("s", "0") in date_styles:
                 value = _date_cell(value, epoch, date_1904)
             if value:

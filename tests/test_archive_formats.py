@@ -219,6 +219,46 @@ class TestArchiveFormats(unittest.TestCase):
                     self.assertEqual(len(hits), 1)
                     self.assertIn("B1: 2026年6月20日", hits[0].text)
 
+    def test_japanese_date_search_finds_xlsx_iso_date_cells(self) -> None:
+        data = _zip({
+            "_rels/.rels": _rels(("main", "officeDocument", "xl/workbook.xml")),
+            "xl/workbook.xml": (
+                f'<workbook xmlns="{_XLS}" xmlns:r="{_REL}"><sheets>'
+                '<sheet name="設備台帳" sheetId="1" r:id="calendar"/></sheets></workbook>'
+            ),
+            "xl/_rels/workbook.xml.rels": _rels(
+                ("calendar", "worksheet", "worksheets/sheet1.xml"),
+            ),
+            "xl/worksheets/sheet1.xml": (
+                f'<worksheet xmlns="{_XLS}"><sheetData><row>'
+                '<c r="A1" t="inlineStr"><is><t>停電予定日</t></is></c>'
+                '<c r="B1" t="d"><v>2028-02-29</v></c>'
+                '<c r="C1" t="d"><v>2028-02-29T09:30:00</v></c>'
+                '<c r="D1" t="d"><v>2027-02-29</v></c>'
+                '<c r="E1" t="inlineStr"><is><t>2028-02-29</t></is></c>'
+                '<c r="F1" t="d"><v>２０２８-02-29</v></c>'
+                '</row></sheetData></worksheet>'
+            ),
+        })
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "設備台帳.xlsx"
+            path.write_bytes(data)
+            self.assertEqual(
+                extract_file(path).text,
+                "設備台帳\n\nA1: 停電予定日\n\nB1: 2028年2月29日\n\n"
+                "C1: 2028-02-29T09:30:00\n\nD1: 2027-02-29\n\nE1: 2028-02-29\n\n"
+                "F1: ２０２８-02-29",
+            )
+            db = str(Path(tmp) / "index.sqlite3")
+            with Store(db) as store:
+                nb = store.create_notebook("設備").id
+            with redirect_stdout(StringIO()):
+                self.assertEqual(main(["--db", db, "add", str(nb), str(path)], _NoEmbed()), 0)
+            with Store(db) as store:
+                hits = retrieve(store, nb, "2028年2月29日", k=1)
+                self.assertEqual(len(hits), 1)
+                self.assertIn("B1: 2028年2月29日", hits[0].text)
+
     def test_epub_with_obfuscated_japanese_font_imports_readable_chapters(self) -> None:
         target = "OPS/fonts/%E5%92%8C%E6%96%87.otf"
         with TemporaryDirectory() as tmp:
