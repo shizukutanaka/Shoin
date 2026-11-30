@@ -259,23 +259,24 @@ def _notebook_json(store: Store, nb_id: int) -> Json:
     # NB_NOTES_LIMIT are kept — dropping the oldest means the note a user
     # just added is always visible; notes_omitted discloses the hidden count
     # and export() still writes the full record.
-    all_notes = store.list_notes(nb_id)
-    notes_omitted = max(0, len(all_notes) - NB_NOTES_LIMIT)
-    notes = all_notes[notes_omitted:]
+    notes = store.list_notes_page(nb_id, 0, NB_NOTES_LIMIT)
+    notes.reverse()
+    notes_omitted = store.count_notes(nb_id) - len(notes) if len(notes) == NB_NOTES_LIMIT else 0
     # Same cap for sources (v0.2.694): the last unbounded embed on this
     # payload — every detail fetch grew with the source count. Newest
     # NB_SOURCES_LIMIT are kept so a just-added source is always visible;
     # sources_omitted discloses the hidden count, counts.sources still
     # reports the true total, and the full list remains reachable via
     # GET /api/notebooks/{id}/sources and export().
-    all_sources = store.sources_for_notebook(nb_id)
-    sources_omitted = max(0, len(all_sources) - NB_SOURCES_LIMIT)
-    sources = all_sources[sources_omitted:]
+    sources = store.list_sources_page(nb_id, 0, NB_SOURCES_LIMIT)
+    sources.reverse()
+    counts = store.counts(nb_id)
+    sources_omitted = counts["sources"] - len(sources)
     return {
         "id": nb.id,
         "name": nb.name,
         "settings": nb.settings,
-        "counts": store.counts(nb_id),
+        "counts": counts,
         "sources": [_source_json(s) for s in sources],
         "sources_omitted": sources_omitted,
         "notes": [

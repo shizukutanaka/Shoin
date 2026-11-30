@@ -721,7 +721,7 @@ class ServerTest(unittest.TestCase):
         """v0.2.707: GET /api/notebooks/{id} composes ~8 auto-commit
         SELECTs (row, counts, capped messages/notes/sources, studio
         outputs). Without one WAL snapshot a concurrent mutation lands
-        mid-build — here: a source deleted between `sources_for_notebook`
+        mid-build — here: a source deleted between `list_sources_page`
         and `counts` would report a source the tally denies. read_snapshot
         pins the whole response to one commit point."""
         from shoin.store import Store
@@ -733,11 +733,11 @@ class ServerTest(unittest.TestCase):
             src = store.add_source(nb_id, "txt", "doc", "o", "h-snap")
             store.add_chunks(src.id, ["c"])
 
-        orig = Store.sources_for_notebook
+        orig = Store.list_sources_page
         fired = []
 
-        def inject(self2: Store, notebook_id: int) -> list[object]:
-            rows = orig(self2, notebook_id)
+        def inject(self2: Store, notebook_id: int, offset: int, limit: int) -> list[object]:
+            rows = orig(self2, notebook_id, offset, limit)
             if notebook_id == nb_id and not fired:
                 fired.append(True)
                 # Commit a concurrent delete between this SELECT and the
@@ -746,7 +746,7 @@ class ServerTest(unittest.TestCase):
                     other.delete_source(src.id)
             return rows
 
-        with patch.object(Store, "sources_for_notebook", inject):
+        with patch.object(Store, "list_sources_page", inject):
             status, j = self._json("GET", f"/api/notebooks/{nb_id}")
         self.assertEqual(status, 200)
         self.assertTrue(fired)
@@ -4014,6 +4014,41 @@ class NotebookMessagesCapTest(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(j2["sources_omitted"], 0)
         self.assertEqual(len(j2["sources"]), 12)
+
+    def test_notebook_detail_reads_only_embedded_note_and_source_pages(self) -> None:
+        import shoin.server as srv
+
+        _, nb = self._json("POST", "/api/notebooks", {"name": "bounded detail"})
+        nb_id = nb["id"]
+        with Store(str(Path(self.tmp.name) / "mc.db")) as store:
+            for i in range(6):
+                store.add_note(nb_id, f"n{i}", f"body {i}")
+                store.add_source(nb_id, "txt", f"s{i}", f"origin-{i}", f"sha-{i}")
+
+        with (
+            patch.object(srv, "NB_NOTES_LIMIT", 2),
+            patch.object(srv, "NB_SOURCES_LIMIT", 3),
+            patch.object(Store, "list_notes_page", autospec=True, side_effect=Store.list_notes_page)
+            as notes_page,
+            patch.object(
+                Store, "list_sources_page", autospec=True, side_effect=Store.list_sources_page,
+            ) as sources_page,
+            patch.object(Store, "list_notes") as all_notes,
+            patch.object(Store, "sources_for_notebook") as all_sources,
+        ):
+            status, result = self._json("GET", f"/api/notebooks/{nb_id}")
+
+        self.assertEqual(status, 200, result)
+        all_notes.assert_not_called()
+        all_sources.assert_not_called()
+        notes_page.assert_called_once()
+        sources_page.assert_called_once()
+        self.assertEqual(notes_page.call_args.args[1:], (nb_id, 0, 2))
+        self.assertEqual(sources_page.call_args.args[1:], (nb_id, 0, 3))
+        self.assertEqual([n["title"] for n in result["notes"]], ["n4", "n5"])
+        self.assertEqual([s["title"] for s in result["sources"]], ["s3", "s4", "s5"])
+        self.assertEqual(result["notes_omitted"], 4)
+        self.assertEqual(result["sources_omitted"], 3)
 
     def test_nb_sources_pagination(self) -> None:
         """v0.2.694: GET .../sources pages the full source list the detail
