@@ -3566,6 +3566,49 @@ class TestIngest(unittest.TestCase):
         self.assertIn("本文段落", text)
         self.assertNotIn("bad()", text)
 
+    def test_html_keeps_ruby_base_text_and_following_prose(self) -> None:
+        for html, expected in (
+            (
+                "<p><ruby>観測<rp>（</rp><rt>かんそく</rt><rp>）</rp>"
+                "地点<rt>ちてん</rt></ruby>は屋上です。</p>",
+                "観測地点は屋上です。",
+            ),
+            (
+                "<p><ruby>生態<rp>（<rt>せいたい<rp>）</ruby>"
+                "<ruby>調査<rt>ちょうさ</ruby>は六月に開始します。</p>",
+                "生態調査は六月に開始します。",
+            ),
+            (
+                "<p><ruby><ruby>確認<rt>かくにん</rt></ruby><rt>けんさ<br>てすと"
+                "</rt></ruby>できます。</p>",
+                "確認できます。",
+            ),
+            (
+                "<p><ruby>調査<rt>ちょうさ</p><p>次の段落。</p>",
+                "調査\n次の段落。",
+            ),
+        ):
+            with self.subTest(html=html):
+                self.assertEqual(html_to_text(html), ("", expected))
+
+    def test_index_html_ruby_base_is_searchable_without_embeddings(self) -> None:
+        from shoin.pipeline import index_source
+        from shoin.search import retrieve
+
+        para = (
+            "<ruby>避<rt>ひ</rt>難<rt>なん</rt>経<rt>けい</rt>路<rt>ろ</rt></ruby>"
+            "は北階段です。"
+        )
+        with tempfile.TemporaryDirectory() as tmp, make_store() as store:
+            path = Path(tmp) / "instructions.html"
+            path.write_bytes(f"<title>案内</title><p>{para}</p>".encode("cp932"))
+            nb = store.create_notebook("防災")
+            indexed = index_source(store, nb.id, str(path))
+            hits = retrieve(store, nb.id, "避難経路", k=1)
+
+        self.assertEqual(indexed.n_embedded, 0)
+        self.assertEqual([hit.text for hit in hits], ["避難経路は北階段です。"])
+
     def test_html_title_inside_noscript_does_not_pollute_body(self) -> None:
         """An unclosed <title> inside <noscript> must not route body content to
         title_parts after </noscript> closes the skip context."""
