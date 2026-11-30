@@ -155,6 +155,8 @@ or weak passphrases against offline guessing.
 
 Use the Web UI file picker or `shoin add 1 ./report.docx` to search and cite body text, headings, table cells, footnotes, and endnotes offline. Ruby keeps the base text without pronunciation annotations. Images, headers, footers, legacy `.doc` files, and password-protected files are not supported.
 
+Tracked table-row deletions are excluded; inserted rows are included.
+
 The same offline import handles PPTX slide text and speaker notes, XLSX sheet names and cell values, and EPUB chapter text. XLSX formulas are never evaluated; only saved results are indexed. EPUB follows reading order and keeps ruby base text without pronunciation annotations. Images and DRM- or password-protected documents are not supported.
 
 XLSX cells using common date-only formats are indexed as calendar dates, such as `2026年6月20日`, and can be searched in that form. Existing indexes are not updated automatically; importing a changed workbook applies the conversion to the new version.
