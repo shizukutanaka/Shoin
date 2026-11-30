@@ -121,6 +121,12 @@ Web UI のファイル選択または `shoin add 1 ./資料.docx` で、Word の
 
 同じ方法で、PPTX のスライド本文と発表者ノート、XLSX のシート名とセル値、EPUB の章本文を取り込めます。XLSX の数式は評価せず、保存済みの結果がある場合だけ取り込みます。EPUB は読書順で、ルビは親文字のみを残します。画像、DRM・パスワード保護された文書は対象外です。
 
+### スキャンした PDF や画像を取り込む（オプション）
+
+ローカルの Tesseract と日本語・英語の学習データ（`jpn`・`eng`）があれば、PNG・JPEG と PDF のテキスト層がないページを OCR で取り込めます。Tesseract を PATH に追加するか、`SHOIN_TESSERACT` に実行ファイルのパスを指定してください。PDF には Poppler の `pdftoppm` も PATH に必要です。macOS での導入例は `brew install tesseract tesseract-lang poppler` です。Shoin はツールや学習データをダウンロードしません。
+
+ファイル選択または `shoin add 1 ./スキャン.pdf` で取り込めます。PDF の既存テキストは OCR しません。OCR は1ファイルにつき最大20ページ・60秒で、引用には `Page 2 (OCR)` のように実ページ番号が付きます。認識された文字や数字は原本で確認してください。未処理ページがあると警告されます。
+
 ### YouTube の字幕を取り込む
 
 YouTube Studio などから書き出した WebVTT (`.vtt`) ファイルを、Web UI の

@@ -1341,6 +1341,26 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(results["hits"][0]["source_id"], src_id)
         self.assertEqual(results["hits"][0]["text"], "Whales migrate seasonally.")
 
+    def test_upload_ocr_image_and_explain_local_setup(self) -> None:
+        from test_ocr import PNG, fake_ocr
+
+        _, nb = self._json("POST", "/api/notebooks", {"name": "OCR"})
+        path = f"/api/notebooks/{nb['id']}/upload"
+        headers = {"X-Filename": urllib.parse.quote("点検.png")}
+        with patch("shoin.ocr.subprocess.run", side_effect=fake_ocr):
+            status, _, raw = self._req("POST", path, PNG, headers)
+        self.assertEqual(status, 201, raw)
+        source = json.loads(raw)["source"]
+        _, payload = self._json("GET", f"/api/sources/{source['id']}/text")
+        self.assertIn("中央倉庫", payload["chunks"][0]["text"])
+        with patch("shoin.ocr.subprocess.run", side_effect=FileNotFoundError):
+            status, _, raw = self._req("POST", path, PNG, headers)
+        self.assertEqual(status, 400, raw)
+        error = json.loads(raw)["error"]
+        self.assertEqual(error["code"], "INGEST_OCR_SETUP")
+        self.assertIn("点検.png", error["message"])
+        self.assertIn("SHOIN_TESSERACT", error["message"])
+
     def test_upload_archive_documents_and_report_protected_filename(self) -> None:
         from test_archive_formats import sample_epub, sample_pptx, sample_xlsx
 

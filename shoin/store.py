@@ -49,7 +49,14 @@ STUDIO_KINDS = ("briefing", "study_guide", "faq", "timeline", "mindmap")
 # guards writes on it for the same reason as STUDIO_KINDS — export's RIS TY
 # mapping (_RIS_TYPE), the md legend, and the UI badge all consume kind, so a
 # typo'd literal silently degrades exported citations and the source list.
-SOURCE_KINDS = ("txt", "csv", "md", "html", "pdf", "docx", "pptx", "xlsx", "epub", "vtt", "url")
+SOURCE_KINDS = (
+    "txt", "csv", "md", "html", "pdf", "docx", "pptx", "xlsx", "epub", "png", "jpeg", "vtt", "url",
+)
+
+
+def page_chunk_context(title: str, page: str) -> str:
+    title = title.strip()[:_MAX_CONTEXT_CHARS - len(page) - len(" > ")].rstrip()
+    return f"{title} > {page}" if title else page
 
 # Settings-table key prefix for the usage counters written by bump_metrics —
 # the prefix is what usage_metrics scans for, and it keeps product counters
@@ -2191,7 +2198,14 @@ class Store:
         ).fetchall()
         for r in rows:
             ctx = str(r["context"])
-            if ctx == old_title:
+            page = ctx.rpartition(" > ")[2]
+            number = page[5:].removesuffix(" (OCR)")
+            if (
+                page.startswith("Page ") and number and all("0" <= c <= "9" for c in number)
+                and ctx == page_chunk_context(old_title, page)
+            ):
+                new_ctx = page_chunk_context(new_title, page)
+            elif ctx == old_title:
                 new_ctx = new_title
             elif ctx.startswith(prefix):
                 new_ctx = f"{new_title} > {ctx[len(prefix):]}"
