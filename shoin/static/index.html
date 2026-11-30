@@ -20,6 +20,7 @@
   <span class="mark" aria-hidden="true">書院</span>
   <h1 id="nbTitle" data-i18n="app.title">Shoin</h1>
   <span class="lamp" id="lamp"><i></i><span id="lampText" data-i18n="app.lamp.off">LLM未接続</span></span>
+  <button id="globalSearchOpen" type="button" aria-haspopup="dialog" data-i18n="search.open" data-i18n-title="search.title">横断検索</button>
   <button id="langBtn" type="button" aria-label="Switch language">EN</button>
 </header>
 <div id="banner" role="status"></div>
@@ -102,6 +103,20 @@
     </div>
   </section>
 </main>
+
+<dialog id="globalSearch" aria-labelledby="globalSearchTitle">
+  <div class="search-head">
+    <h2 id="globalSearchTitle" data-i18n="search.title">すべての書院を検索</h2>
+    <button class="btn" id="globalSearchClose" type="button" data-i18n="viewer.close">閉じる</button>
+  </div>
+  <form id="globalSearchForm" role="search">
+    <input id="globalSearchInput" class="field" type="search" data-i18n-ph="search.placeholder"
+      data-i18n-aria="search.title" aria-label="すべての書院を検索" placeholder="資料のキーワード…" maxlength="2000" required autofocus>
+    <button class="btn primary" type="submit" data-i18n="search.submit">検索</button>
+  </form>
+  <p id="globalSearchStatus" class="muted" role="status"></p>
+  <ul id="globalSearchResults"></ul>
+</dialog>
 
 <div id="viewer" role="dialog" aria-modal="true" aria-labelledby="viewerTitle">
   <div class="sheet">

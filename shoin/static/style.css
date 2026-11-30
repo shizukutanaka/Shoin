@@ -41,6 +41,22 @@ header h1{font-family:var(--serif);font-size:17px;font-weight:600;letter-spacing
 header button{background:none;border:1px solid #4A4F57;color:var(--band-ink);border-radius:3px;
   padding:3px 10px;font-size:12px;cursor:pointer}
 header button:hover{border-color:var(--seiji)}
+#globalSearchOpen{white-space:nowrap}
+
+#globalSearch{box-sizing:border-box;width:min(640px,calc(100% - 24px));max-height:85vh;
+  padding:16px;border:1px solid var(--border-strong);border-radius:6px;
+  color:var(--sumi);background:var(--paper);overflow:auto}
+#globalSearch::backdrop{background:#161b22a0}
+.search-head,#globalSearchForm{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.search-head{margin-bottom:12px}
+.search-head h2{font-size:17px;margin:0}
+#globalSearchInput{flex:1;min-width:0}
+#globalSearchResults{list-style:none;padding:0;margin:0}
+.search-hit{border-top:1px solid var(--border);padding:9px 0;display:grid;gap:5px;justify-items:start}
+.search-preview{text-align:start;display:grid;gap:4px;width:100%;padding:6px;border:0;
+  background:transparent;color:inherit;font:inherit;cursor:pointer;overflow-wrap:anywhere}
+.search-preview:hover{background:var(--washi)}
+.search-snippet{display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
 
 /* ---- layout ---- */
 main{display:grid;grid-template-columns:264px 1fr 336px;height:calc(100% - 52px)}

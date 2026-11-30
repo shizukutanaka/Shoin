@@ -50,6 +50,9 @@ const I18N = {
     "err.upload.ingest_docx_encrypted":"パスワード保護のない Word (.docx) ファイルとして保存してください。",
     "err.upload.ingest_archive_encrypted":"保護されていない文書として保存してください。",
     "err.upload.ingest_empty":"ファイルからテキストを抽出できませんでした。",
+    "search.open":"横断検索","search.title":"すべての書院を検索","search.placeholder":"資料のキーワード…",
+    "search.submit":"検索","search.loading":"検索中…","search.empty":"一致する資料がありません。",
+    "search.error":"検索できませんでした。もう一度お試しください。","search.notebook":"書院を開く",
     "err.upload.ingest_fetch_failed":"アップロードしたファイルを読み込めませんでした。",
     "err.upload.ingest_file_too_large":"ファイルが取込上限を超えています。",
     "err.upload.ingest_notebook_full":"書院の資料本文が上限に達しています。",
@@ -112,6 +115,9 @@ const I18N = {
     "err.upload.ingest_docx_encrypted":"Save an unprotected copy as a Word .docx file.",
     "err.upload.ingest_archive_encrypted":"Save an unprotected copy of this document.",
     "err.upload.ingest_empty":"No text could be extracted from this file.",
+    "search.open":"Search","search.title":"Search all notebooks","search.placeholder":"Keywords in sources…",
+    "search.submit":"Search","search.loading":"Searching…","search.empty":"No matching sources.",
+    "search.error":"Could not search. Please try again.","search.notebook":"Open notebook",
     "err.upload.ingest_fetch_failed":"The uploaded file could not be read.",
     "err.upload.ingest_file_too_large":"This file exceeds the import limits.",
     "err.upload.ingest_notebook_full":"This notebook has reached its source text limit.",
@@ -780,6 +786,74 @@ $("#viewer").addEventListener("keydown", e=>{
 });
 document.addEventListener("keydown", e=>{ if(e.key==="Escape") closeViewer(); });
 
+/* ---------- global search ---------- */
+function renderGlobalSearchHits(list, hits, close){
+  for (const hit of hits){
+    const row = el("li", "search-hit");
+    const preview = el("button", "search-preview");
+    preview.type = "button";
+    preview.append(el("strong", null, hit.title), el("span", "muted", hit.notebook),
+      el("span", "search-snippet", hit.text));
+    preview.onclick = () => {
+      close();
+      showSource(hit.source_id, hit.title, hit.text, hit.section);
+    };
+    const notebook = el("button", "btn", t("search.notebook"));
+    notebook.type = "button";
+    notebook.dataset.i18n = "search.notebook";
+    notebook.onclick = () => { close(); openNotebook(hit.notebook_id); };
+    row.append(preview, notebook);
+    list.append(row);
+  }
+}
+function wireGlobalSearch(dialog, trigger, closeButton, form, input, status, results){
+  let pending = null;
+  const setStatus = key => {
+    if (key) status.dataset.i18n = key;
+    else delete status.dataset.i18n;
+    status.textContent = key ? t(key) : "";
+  };
+  const cancel = () => {
+    if (!pending) return;
+    pending.abort();
+    pending = null;
+    setStatus("");
+  };
+  const close = () => {
+    cancel();
+    dialog.close();
+    trigger.focus();
+  };
+  trigger.onclick = () => { dialog.showModal(); input.focus(); };
+  closeButton.onclick = close;
+  dialog.addEventListener("close", () => { if (!dialog.open) cancel(); });
+  form.onsubmit = async ev => {
+    ev.preventDefault();
+    const question = input.value.trim();
+    if (!question) { input.focus(); return; }
+    cancel();
+    const request = pending = new AbortController();
+    results.replaceChildren();
+    setStatus("search.loading");
+    try{
+      const j = await (await api("/api/search", {method:"POST",
+        headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({question}), signal:request.signal,
+      })).json();
+      if (pending !== request || !dialog.open) return;
+      const hits = j.hits || [];
+      renderGlobalSearchHits(results, hits, close);
+      setStatus(hits.length ? "" : "search.empty");
+    }catch(_e){
+      if (pending === request && dialog.open) setStatus("search.error");
+    }finally{
+      if (pending === request) pending = null;
+    }
+  };
+}
+wireGlobalSearch($("#globalSearch"), $("#globalSearchOpen"), $("#globalSearchClose"),
+  $("#globalSearchForm"), $("#globalSearchInput"), $("#globalSearchStatus"), $("#globalSearchResults"));
+
 /* ---------- chat ---------- */
 // The badge row beneath an assistant message or Studio card. Lives in one
 // place because it is the SAME chain for all three surfaces (chat SSE, chat
@@ -1302,7 +1376,7 @@ document.addEventListener("keydown", e=>{
   if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey) return;
   // the viewer owns the keys while open — a .focus() into the page behind
   // it would punch through its focus trap
-  if ($("#viewer").classList.contains("open")) return;
+  if ($("#viewer").classList.contains("open") || $("#globalSearch")?.open) return;
   const el = e.target;
   const tag = el && el.tagName;
   if (tag==="INPUT" || tag==="TEXTAREA" || tag==="SELECT" ||
