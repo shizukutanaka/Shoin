@@ -21031,11 +21031,17 @@ class TestResidualGuards(unittest.TestCase):
                     if fn.attr in text_fns:
                         is_text_method = True
                     elif fn.attr in open_fns:
-                        # os.open is fd-level; the DOCX ZIP member is always bytes.
+                        # os.open is fd-level; ZipFile.open always returns bytes.
                         if (
                             isinstance(fn.value, ast.Name) and fn.attr == "open"
                             and (fn.value.id == "os"
                                  or (path.name == "ingest.py" and fn.value.id == "archive"))
+                        ):
+                            continue
+                        if (
+                            path.name == "archive.py" and fn.attr == "open"
+                            and isinstance(fn.value, ast.Attribute) and fn.value.attr == "archive"
+                            and isinstance(fn.value.value, ast.Name) and fn.value.value.id == "self"
                         ):
                             continue
                     else:
@@ -21572,6 +21578,9 @@ class TestResidualGuards(unittest.TestCase):
             # one broad catch in _call — a native failure must degrade to
             # the pure-Python path, never escape into a search/ingest.
             "accel.py": ["Exception", "ImportError"],
+            "archive.py": [
+                "(EOFError,ET.ParseError,LookupError,ValueError,zipfile.BadZipFile,zlib.error)",
+            ],
             "encryption.py": [
                 "FileNotFoundError", "ImportError", "(EOFError,getpass.GetPassWarning)",
                 "FileExistsError", "FileExistsError", "invalid_tag",
@@ -21652,6 +21661,7 @@ class TestResidualGuards(unittest.TestCase):
             "export.py": ["(ValueError,json.JSONDecodeError)"],
             "ingest.py": [
                 "(OSError,http.client.HTTPException)",
+                "ArchiveError",  # Map archive failures to filename-bearing ingest errors.
                 # Corrupt ZIP data or invalid XML maps to INGEST_PARSE_FAILED.
                 "(EOFError,ET.ParseError,LookupError,NotImplementedError,"
                 "ValueError,zipfile.BadZipFile,zlib.error)",
@@ -21995,7 +22005,8 @@ class TestResidualGuards(unittest.TestCase):
             "export.py": ["ValueError"],
             # +1: _decode's binary guard (INGEST_BINARY) — v0.2.673.
             # +11: DOCX ZIP/XML limits, package structure, and encrypted input.
-            "ingest.py": ["IngestError"] * 41 + ["zlib.error", "RE-RAISE"],
+            "ingest.py": ["IngestError"] * 42 + ["zlib.error", "RE-RAISE"],
+            "archive.py": ["ArchiveError"] * 29,  # Package structure, size and protection guards.
              # +2: pdf_to_text's page-count + extracted-text bounds —
              #     PDF-internal amplification past the 10MB file cap
              #     (v0.2.716)
@@ -22745,6 +22756,7 @@ class TestResidualGuards(unittest.TestCase):
             # -1 sentinel inline (`0 <= i < end` — a miss is negative
             # and never reaches `rest[:end]`) (v0.2.675)
             "config.py": 1,
+            "archive.py": 4,  # Element.find() returns None, checked at each site.
             "ingest.py": 10,  # includes 6 Element.find() sites checked against None
             "search.py": 1,
         }
