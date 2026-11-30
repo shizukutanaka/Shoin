@@ -32,7 +32,7 @@ from .config import (
 )
 from .llm import LLMError, Message
 from .log import emit, one_line
-from .search import Hit, retrieve, retrieve_multi
+from .search import _ASCII_STOPWORDS, Hit, query_terms, retrieve, retrieve_multi
 from .store import Store, StoreError
 
 CONTEXT_TOKENS = 2400  # lightweight-LLM friendly context budget: the TOTAL prompt
@@ -251,6 +251,75 @@ def _truncate_prompt_text(text: str, limit: int) -> str:
     return _truncate_tokens(text[:limit * _PROMPT_CHARS_PER_TOKEN], limit)
 
 
+_EXCERPT_GAP = "\n…\n"
+_SYMBOL_RUN = re.compile(r"[^\w\s]{16,}")
+
+
+def _excerpt_terms(query: str) -> re.Pattern[str] | None:
+    terms = set()
+    for term in query_terms(query):
+        if term.isascii():
+            if term.casefold() not in _ASCII_STOPWORDS and (
+                len(term) >= 2 or term in "0123456789"
+            ):
+                terms.add(r"(?<![A-Za-z0-9_])" + re.escape(term) + r"(?![A-Za-z0-9_])")
+        elif len(term) >= 2:
+            terms.update(re.escape(term[i : i + 3]) for i in range(max(1, len(term) - 2)))
+    return re.compile("|".join(sorted(terms)), re.IGNORECASE) if terms else None
+
+
+def _excerpt_windows(
+    segments: list[str], terms: re.Pattern[str], budget: int,
+) -> list[tuple[int, int, int]]:
+    # Keep room for two distant matches and the elisions. Favor text after a
+    # match: values and codes commonly follow their labels.
+    share = (budget - 3) // 2
+    if share < 1:
+        return []
+    reach = share * _PROMPT_CHARS_PER_TOKEN
+    candidates: list[tuple[int, int, int, int]] = []
+    for i, text in enumerate(segments):
+        end = 0
+        for match in terms.finditer(text):
+            if match.start() < end:
+                continue
+            left = text[max(end, match.start() - reach) : match.start()]
+            left = _SYMBOL_RUN.split(left)[-1]
+            left = _truncate_prompt_text(left[::-1], share // 4)[::-1]
+            right = text[match.start() : match.start() + reach]
+            gap = _SYMBOL_RUN.search(right)
+            if gap:
+                right = right[:gap.start()]
+            right = _truncate_prompt_text(right, share - _prompt_text_cost(left))
+            if len(right) < len(match[0]):
+                continue
+            end = match.start() + len(right.rstrip())
+            candidates.append((i, match.start() - len(left), match.end(), end))
+    # Reserve a slot for the last match before spending the balance on
+    # intervening windows. Emit in document order, not selection order.
+    selected: list[tuple[int, int, int]] = []
+    budget -= 2
+    order = candidates
+    if len(candidates) > 1:
+        order = [candidates[0], candidates[-1], *candidates[1:-1]]
+    for i, start, match_end, end in order:
+        if budget <= 1:
+            break
+        text = segments[i][start:end]
+        if _prompt_text_cost(text) >= budget:
+            text = _truncate_prompt_text(text, budget - 1).rstrip()
+            end = start + len(text)
+        if end >= match_end:
+            selected.append((i, start, end))
+            budget -= _prompt_text_cost(text) + 1
+    windows: list[tuple[int, int, int]] = []
+    for i, start, end in sorted(selected):
+        if windows and windows[-1][0] == i and windows[-1][2] == start:
+            _, start, _ = windows.pop()
+        windows.append((i, start, end))
+    return windows
+
+
 _MIN_BOUNDARY_OVERLAP = 20  # chars — below this a shared boundary is coincidental
 
 
@@ -309,6 +378,8 @@ def build_context(
     hits: list[Hit],
     budget_tokens: int = SOURCE_TEXT_TOKENS,
     rank_weighted: bool = True,
+    *,
+    query: str = "",
 ) -> GroundedContext:
     """Group hits by source (relevance order) under a rank-proportional budget.
 
@@ -317,6 +388,7 @@ def build_context(
     callers building the full ask()/SSE prompt (system prompt + source text +
     history + query) must not let source text alone consume the whole budget.
     studio.py passes its own explicit budget_tokens for its different prompt shape.
+    Q&A prefers passages near query terms when a source would be clipped.
 
     rank_weighted=False splits budget_tokens evenly across sources instead of
     the harmonic 1/i decay — for callers whose hits carry no relevance ranking
@@ -366,6 +438,7 @@ def build_context(
     chunk_id_lists: list[list[int]] = []
     parts: list[str] = []
     snums: dict[int, int] = {}
+    terms = _excerpt_terms(query)
     for idx, source_id in enumerate(order, start=1):
         per_source = (
             MIN_PER_SOURCE_TOKENS + int(surplus * ((1 / idx) / harmonic))
@@ -417,16 +490,41 @@ def build_context(
         # (visual source attribution, cf. VISA arXiv:2412.14457). Collected in
         # lock-step with `texts` so a chunk dropped by the budget is never marked.
         chunk_ids: list[int] = []
-        for i, seg in enumerate(seg_parts):
-            seg_text = "".join(p for _, p in seg)
-            remaining = per_source - used
-            cost = _prompt_text_cost(seg_text)
-            if cost > remaining:
+        segments = ["".join(piece for _, piece in seg) for seg in seg_parts]
+        costs = [_prompt_text_cost(text) for text in segments]
+        windows = (
+            _excerpt_windows(segments, terms, per_source)
+            if terms and sum(costs) + len(segments) - 1 > per_source
+            else []
+        )
+        if windows:
+            first_seg, first_start, _ = windows[0]
+            last_seg, _, last_end = windows[-1]
+            prev_seg = -1
+            for i, start, end in windows:
+                off = 0
+                for cid, piece in seg_parts[i]:
+                    if piece and off < end and off + len(piece) > start and cid not in chunk_ids:
+                        chunk_ids.append(cid)
+                    off += len(piece)
+                label = _sec_label(seg_secs[i]) if i != prev_seg else ""
+                texts.append(label + segments[i][start:end])
+                prev_seg = i
+            if first_seg or first_start:
+                texts[0] = "…\n" + texts[0]
+            if last_seg < len(segments) - 1 or last_end < len(segments[last_seg]):
+                texts[-1] += "…"
+        for i, (seg, seg_text, cost) in enumerate(
+            zip(seg_parts, segments, costs, strict=True) if not windows else ()
+        ):
+            gap_cost = int(bool(texts))
+            remaining = per_source - used - gap_cost
+            if cost > remaining - (i + 1 < len(segments)):
                 # Segment won't fit in full: truncate to remaining budget if any.
                 # Previously, the truncation guard fired only for the first chunk
                 # (when used==0); later oversize chunks were silently dropped.
-                if remaining > 0:
-                    truncated = _truncate_prompt_text(seg_text, remaining)
+                if remaining > 1:
+                    truncated = _truncate_prompt_text(seg_text, remaining - 1)
                     # A truncated segment IS in the prompt, so its surviving
                     # chunks count as cited — but only those whose text survived
                     # the truncation point (a merged tail chunk may be cut).
@@ -442,11 +540,13 @@ def build_context(
                         off += len(piece)
                         if off >= len(truncated):
                             break
+                elif texts:
+                    texts[-1] += "…"
                 break
             texts.append(_sec_label(seg_secs[i]) + seg_text)
             chunk_ids.extend(cid for cid, _ in seg)
-            used += cost
-        body = "\n…\n".join(texts)
+            used += cost + gap_cost
+        body = _EXCERPT_GAP.join(texts)
         bodies.append(body)
         chunk_id_lists.append(chunk_ids)
         parts.append(f"[S{idx}] {title}\n<<<SOURCE S{idx}\n{body}\n>>>")
@@ -879,7 +979,7 @@ def ask(
                         "source_text_tokens", SOURCE_TEXT_TOKENS
                     )
                 )
-                context = build_context(store, hits, budget_tokens=budget)
+                context = build_context(store, hits, budget_tokens=budget, query=retrieval_q)
             except sqlite3.OperationalError as exc:
                 raise StoreError(
                     "SYSTEM_DB_LOCKED",

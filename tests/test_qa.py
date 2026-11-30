@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from shoin.chunk import estimate_tokens
 from shoin.citation import (
     _overlap,
     extract_citations,
@@ -123,6 +124,53 @@ class TestCitation(unittest.TestCase):
 
 
 class TestContext(unittest.TestCase):
+    def test_ask_keeps_query_windows_at_head_and_tail_within_budget(self) -> None:
+        for head, tail in (
+            ("The inspection code is AX-43.", ""),
+            ("", "The inspection code is ZX-81."),
+            ("The inspection code is AX-43.", "The inspection code is ZX-81."),
+            ("点検コードはAX-43です。", "点検コードはZX-81です。"),
+        ):
+            with self.subTest(head=head, tail=tail), Store(":memory:") as store:
+                nb = store.create_notebook("codes")
+                store.update_notebook_settings(nb.id, {"source_text_tokens": 64})
+                source = store.add_source(nb.id, "txt", "Inspection log", "o", "sha")
+                ids = store.add_chunks(source.id, [f"{head} {'§¤¥' * 500} {tail}".strip()])
+                llm = FakeLLM()
+                question = "点検コードは何ですか。" if head.startswith("点検") else (
+                    "What are the inspection codes? Give each inspection code."
+                )
+                result = ask(store, llm, nb.id, question, persist=False)
+                body = result.report["source_excerpts"]["S1"]
+                self.assertIn(body, llm.chat_calls[0][-1]["content"])
+                self.assertLessEqual(len(body), 320)
+                self.assertLessEqual(estimate_tokens(body), 64)
+                self.assertIn("…", body)
+                self.assertEqual(result.report["source_chunk_ids"]["S1"], ids)
+                self.assertEqual("AX-43" in body, bool(head))
+                self.assertEqual("ZX-81" in body, bool(tail))
+                if head and tail:
+                    self.assertLess(body.index("AX-43"), body.index("ZX-81"))
+
+    def test_query_window_marks_only_chunks_whose_text_was_sent(self) -> None:
+        from shoin.search import Hit
+
+        with Store(":memory:") as store:
+            nb = store.create_notebook("codes")
+            source = store.add_source(nb.id, "txt", "Log", "o", "sha")
+            texts = ["§¤¥" * 500, "点検コードはZX-81です。"]
+            ids = store.add_chunks(source.id, texts)
+            hits = [Hit(cid, source.id, text, 1.0, seq=i)
+                    for i, (cid, text) in enumerate(zip(ids, texts, strict=True))]
+            ctx = build_context(store, hits, budget_tokens=64, query="点検コードは何ですか。")
+            fallback = build_context(store, hits, budget_tokens=64, query="所在地は？")
+
+        self.assertIn("ZX-81", ctx.source_bodies[0])
+        self.assertEqual(ctx.source_chunk_ids, [[ids[1]]])
+        self.assertNotIn("ZX-81", fallback.source_bodies[0])
+        self.assertLessEqual(len(fallback.source_bodies[0]), 320)
+        self.assertEqual(fallback.source_chunk_ids, [[ids[0]]])
+
     def test_snumber_relevance_order_and_wrapping(self) -> None:
         s, nb = seeded_store()
         with s:

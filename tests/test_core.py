@@ -17396,6 +17396,7 @@ _DYNAMIC_COMPILE_CATALOG = {
     "citation.py:580", "citation.py:584", "citation.py:596",
     "citation.py:597", "citation.py:634", "citation.py:647",
     "citation.py:1042", "citation.py:1444", "citation.py:1672",
+    "qa.py:268",  # Alternation of escaped query terms with fixed ASCII boundaries.
     # +2 by the v0.2.750 import block (accel / sqlite3).
     "search.py:78",
     # shifted +153 by the v0.2.662 synonym-table block (952 -> 1105);
@@ -25848,7 +25849,10 @@ class TestNotebookSettings(unittest.TestCase):
             answer = ask(store, llm, nb.id, "status", persist=False)
 
         self.assertEqual(len(answer.hits), 1)
-        self.assertIn(body[:320] + "…\n>>>", llm.prompt)
+        excerpt = answer.report["source_excerpts"]["S1"]
+        self.assertTrue(excerpt.startswith("status"))
+        self.assertLessEqual(len(excerpt), 320)
+        self.assertIn(excerpt + "\n>>>", llm.prompt)
         self.assertNotIn("hidden tail", llm.prompt)
 
     def test_settings_update_touches_notebook(self) -> None:
