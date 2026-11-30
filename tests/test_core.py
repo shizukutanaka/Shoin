@@ -17825,7 +17825,7 @@ _DYNAMIC_COMPILE_CATALOG = {
     # +21 by the v0.2.747 LIKE-score CTE comment block in bm25_search;
     # +72 by v0.2.750 (imports +2, the LIKE pool's move into
     # _like_pool_rows/_like_pool_accel below bm25_search).
-    "search.py:1180",
+    "search.py:1178",
     # +1: _CJK_RUN_RE — rf-string over the _CJK_WORD_NEG_CLASS constant
     # character class (v0.2.650 suggestion oracle; shifted to 1935 by
     # the v0.2.662 synonym-table block, to 1965 by the v0.2.742 mmr
@@ -17834,7 +17834,7 @@ _DYNAMIC_COMPILE_CATALOG = {
     # by the v0.2.745 import block + bigram-LRU cache block, to 2040
     # by the v0.2.747 LIKE-score CTE comment block, to 2191 by
     # v0.2.750 (the shifts above plus _vector_search_accel).
-    "search.py:2136",
+    "search.py:2127",
 }
 _ERROR_CODE_CATALOG = {
     # store.py raises (StoreError)
@@ -20885,7 +20885,7 @@ class TestResidualGuards(unittest.TestCase):
         # +153 lines (702 -> 855); +3 more by v0.2.745's import block
         # (855 -> 858); +2 by v0.2.750's import block (858 -> 860).
         self.assertEqual(
-            sites, ["search.py:846"],
+            sites, ["search.py:848"],
             f"MATCH sites drifted: {sites}",
         )
 
@@ -23698,10 +23698,10 @@ class TestResidualGuards(unittest.TestCase):
         NON-constant value injects the caller's string into regex
         syntax — an unescaped user term can rewrite match semantics
         or raise re.error at runtime (and ReDoS hygiene can't be
-        verified statically). Today's 9 interpolated sites all
-        interpolate module-level constants only (character classes,
-        numeric fragments); the one runtime-term path wraps it in
-        `re.escape` (search.py). Any NEW interpolated regex is a
+        verified statically). Direct interpolations use module-level
+        constants (character classes, numeric fragments). The composed
+        exclusion regex is covered by the dynamic compile catalog.
+        Any NEW interpolated regex is a
         drift event: it must be justified here — either static
         constants like today or an explicitly escaped term."""
         import ast as _ast
@@ -23720,7 +23720,7 @@ class TestResidualGuards(unittest.TestCase):
             # by the v0.2.747 LIKE-score CTE comment block.
             # The vector scan uses nullcontext for an existing snapshot;
             # the single shared projection also moves the _CJK_RUN_RE site.
-            "search.py": [79, 2136, 1180],
+            "search.py": [79, 2127],
         }
         shoin_dir = Path(__file__).resolve().parent.parent / "shoin"
         actual: dict[str, list[int]] = {}
@@ -23771,8 +23771,8 @@ class TestResidualGuards(unittest.TestCase):
         # +21 by the v0.2.747 LIKE-score CTE comment block (1108 -> 1129);
         # +72 by v0.2.750 (imports + the LIKE-pool helper move, 1129 -> 1201).
         self.assertEqual(
-            escaped_interps, ["search.py:1180"],
-            "the runtime-term regex path must keep its re.escape",
+            escaped_interps, [],
+            "no re.* call directly interpolates runtime values",
         )
         self.assertEqual(
             actual, baseline,

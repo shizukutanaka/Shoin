@@ -14,6 +14,7 @@ import json
 import math
 import operator
 import os
+import re
 import sqlite3
 import time
 import unicodedata
@@ -495,6 +496,10 @@ def normalize_search(text: str) -> str:
     return unicodedata.normalize("NFKC", text)
 
 
+def _search_pattern_matches(pattern: str, text: str) -> bool:
+    return re.search(pattern, normalize_search(text).casefold()) is not None
+
+
 def _now() -> str:
     return datetime.now(UTC).isoformat(timespec="microseconds")
 
@@ -904,6 +909,9 @@ class Store:
         if image is not None:
             self.conn.deserialize(image)
         self.conn.create_function("shoin_nfkc", 1, normalize_search, deterministic=True)
+        self.conn.create_function(
+            "shoin_search_matches", 2, _search_pattern_matches, deterministic=True,
+        )
         self.conn.row_factory = sqlite3.Row
         # busy_timeout MUST be set before any statement that can block on a lock —
         # including journal_mode itself. Switching a brand-new file to WAL mode
