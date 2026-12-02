@@ -1048,7 +1048,8 @@ def extract_url(url: str) -> Extracted:
         text, pages_failed = pdf_to_text(body)
         title = final_url
     elif "html" in low or body.lstrip()[:1] == b"<":
-        title, text = html_to_text(_decode(body, charset))
+        decoded = _decode(body, charset) if charset is not None else _decode_local_html(body)
+        title, text = html_to_text(decoded)
         title = title or final_url
     else:
         text, title = _decode(body, charset), final_url

@@ -3,7 +3,9 @@
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
+import shoin.ingest as ing
 from shoin.ingest import extract_file
 from shoin.pipeline import _NoEmbed, index_source
 from shoin.qa import ask
@@ -37,3 +39,34 @@ class TestHtmlImport(unittest.TestCase):
             html = '<meta charset="EUC-JP"><p>管理室はこちらです。</p>'
             path.write_bytes(html.encode("utf-8-sig"))
             self.assertEqual(extract_file(path).text, "管理室はこちらです。")
+
+    def test_url_html_meta_euc_jp_is_searchable_and_citable(self) -> None:
+        passage = "夜間の受け付けは北口の管理室です。"
+        title = "夜間の受付案内"
+        url = "https://example.jp/yakan.html"
+        body = (
+            '<!doctype html><html lang="ja"><head><meta charset="EUC-JP">'
+            f"<title>{title}</title></head><body><p>{passage}</p></body></html>"
+        ).encode("euc_jp")
+        with Store() as store, patch.object(
+            ing, "fetch_url", return_value=(body, "text/html", url)
+        ):
+            extracted = ing.extract_url(url)
+            self.assertEqual((extracted.title, extracted.text), (title, passage))
+            nb = store.create_notebook("施設案内")
+            index_source(store, nb.id, url)
+            result = ask(store, _NoEmbed(), nb.id, "管理室", persist=False, use_history=False)
+            self.assertIn(f"[S1] …{passage}", result.text)
+
+    def test_url_html_http_equiv_iso2022jp_is_decoded(self) -> None:
+        passage = "休日の相談窓口は東口です。"
+        title = "休日案内"
+        url = "https://example.jp/holiday.html"
+        body = (
+            '<!doctype html><html lang="ja"><head>'
+            '<meta http-equiv="Content-Type" content="text/html; charset=ISO-2022-JP">'
+            f"<title>{title}</title></head><body><p>{passage}</p></body></html>"
+        ).encode("iso2022_jp")
+        with patch.object(ing, "fetch_url", return_value=(body, "text/html", url)):
+            extracted = ing.extract_url(url)
+        self.assertEqual((extracted.title, extracted.text), (title, passage))
