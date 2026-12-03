@@ -218,7 +218,70 @@ def _epub_with_spine_fallback(*, broken: bool = False) -> bytes:
     return output.getvalue()
 
 
+def _epub_with_chapter(chapter: bytes) -> bytes:
+    with ZipFile(BytesIO(sample_epub())) as book:
+        members = {name: book.read(name) for name in book.namelist()}
+    members["OPS/text/b page.xhtml"] = chapter
+    output = BytesIO()
+    with ZipFile(output, "w", ZIP_DEFLATED) as archive:
+        for name, data in members.items():
+            archive.writestr(name, data)
+    return output.getvalue()
+
+
 class TestArchiveFormats(unittest.TestCase):
+    def test_epub_xml_declared_legacy_japanese_chapters_are_readable(self) -> None:
+        passage = "夜間の受付は管理室です。"
+        for encoding, declared in (
+            ("euc_jp", "EUC-JP"),
+            ("iso2022_jp", "ISO-2022-JP"),
+        ):
+            chapter = (
+                f'<?xml version="1.0" encoding="{declared}"?>\n'
+                '<html xmlns="http://www.w3.org/1999/xhtml"><body>'
+                f"<p>{passage}</p>"
+                "</body></html>"
+            ).encode(encoding)
+            with self.subTest(encoding=encoding), TemporaryDirectory() as tmp:
+                path = Path(tmp) / "資料.epub"
+                path.write_bytes(_epub_with_chapter(chapter))
+                self.assertEqual(
+                    extract_file(path).text,
+                    f"{passage}\n\n蔵書は和紙で修復しました。",
+                )
+
+    def test_epub_meta_declared_euc_jp_chapter_is_readable(self) -> None:
+        passage = "休日の相談窓口は東口です。"
+        chapter = (
+            '<html xmlns="http://www.w3.org/1999/xhtml"><head>'
+            '<meta charset="EUC-JP"/></head><body>'
+            f"<p>{passage}</p>"
+            "</body></html>"
+        ).encode("euc_jp")
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "資料.epub"
+            path.write_bytes(_epub_with_chapter(chapter))
+            self.assertEqual(
+                extract_file(path).text,
+                f"{passage}\n\n蔵書は和紙で修復しました。",
+            )
+
+    def test_epub_undeclared_shift_jis_and_utf8_chapters_still_decode(self) -> None:
+        passage = "開館時刻は午前九時です。"
+        for encoding in ("shift_jis", "utf-8"):
+            chapter = (
+                '<html xmlns="http://www.w3.org/1999/xhtml"><body>'
+                f"<p>{passage}</p>"
+                "</body></html>"
+            ).encode(encoding)
+            with self.subTest(encoding=encoding), TemporaryDirectory() as tmp:
+                path = Path(tmp) / "資料.epub"
+                path.write_bytes(_epub_with_chapter(chapter))
+                self.assertEqual(
+                    extract_file(path).text,
+                    f"{passage}\n\n蔵書は和紙で修復しました。",
+                )
+
     def test_epub_import_indexes_japanese_spine_fallback(self) -> None:
         with TemporaryDirectory() as tmp:
             path = Path(tmp) / "停電時手順.epub"

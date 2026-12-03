@@ -988,7 +988,14 @@ def extract_file(path: Path | str) -> Extracted:
 
 
 def _chapter_text(data: bytes) -> str:
-    return html_to_text(_decode(data))[1]
+    has_declaration, encoding = _xml_declaration_encoding(data)
+    if not has_declaration:
+        decoded = _decode_local_html(data)
+    else:
+        declared = (encoding or "").strip().casefold()
+        charset = _JAPANESE_HTML_CODECS.get(declared, encoding) if encoding else None
+        decoded = _decode(data, charset)
+    return html_to_text(decoded)[1]
 
 
 def _charset_from_ctype(ctype: str) -> str | None:
@@ -1012,6 +1019,25 @@ class _HTMLCharset(HTMLParser):
         self.charset = meta.get("charset")
         if self.charset is None and (meta.get("http-equiv") or "").casefold() == "content-type":
             self.charset = _charset_from_ctype(meta.get("content") or "")
+
+
+_XML_DECLARATION = re.compile(r"\A<\?xml[ \t\r\n][^?>]{0,768}\?>", re.IGNORECASE)
+_XML_ENCODING = re.compile(
+    r"\bencoding[ \t\r\n]*=[ \t\r\n]*([\"\'])([A-Za-z][A-Za-z0-9._-]{0,99})\1",
+    re.IGNORECASE,
+)
+_XML_DECLARATION_SCAN_BYTES = 1024
+
+
+def _xml_declaration_encoding(data: bytes) -> tuple[bool, str | None]:
+    head = data[:_XML_DECLARATION_SCAN_BYTES].decode("latin-1")
+    declaration = _XML_DECLARATION.match(head)
+    if declaration is None:
+        return False, None
+    match = _XML_ENCODING.search(declaration.group(0))
+    if match is None:
+        return True, None
+    return True, match.group(2)
 
 
 _JAPANESE_HTML_CODECS = MappingProxyType({
