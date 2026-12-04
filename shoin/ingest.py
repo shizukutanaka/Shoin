@@ -635,6 +635,11 @@ def _ocr_sections(
 # explicitly or CGNAT addresses pass the public-address check below.
 _SHARED_ADDRESS_SPACE = ipaddress.ip_network("100.64.0.0/10")
 
+# Deprecated IPv6 site-local range (fec0::/10, RFC 3879). ipaddress reports
+# these as global (is_private/is_reserved are both False), so the range must
+# be named explicitly or site-local addresses pass the check below.
+_SITE_LOCAL_V6 = ipaddress.ip_network("fec0::/10")
+
 
 def _validate_resolved(host: str) -> str:
     """Resolve a host, reject any non-public address, return one validated IP.
@@ -667,6 +672,7 @@ def _validate_resolved(host: str) -> str:
             or ip.is_multicast
             or ip.is_unspecified
             or ip in _SHARED_ADDRESS_SPACE
+            or ip in _SITE_LOCAL_V6
         ):
             raise IngestError("INGEST_URL_BLOCKED", f"host resolves to non-public address: {ip}")
         if not chosen:

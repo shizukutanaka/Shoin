@@ -4462,6 +4462,20 @@ class TestIngest(unittest.TestCase):
                 ing._validate_resolved("example.com")
         self.assertEqual(cm.exception.code, "INGEST_URL_BLOCKED")
 
+    def test_validate_resolved_site_local_v6_blocked(self) -> None:
+        """fec0::/10 (deprecated IPv6 site-local) is reported as global by
+        ipaddress, so the guard must name the range explicitly — otherwise a
+        host resolving to a site-local address passes the SSRF check."""
+        import shoin.ingest as ing
+
+        def fake_getaddrinfo(host: str, *a: object, **k: object) -> list[object]:
+            return [(socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("fec0::1", 0, 0, 0))]
+
+        with patch.object(ing.socket, "getaddrinfo", fake_getaddrinfo):
+            with self.assertRaises(IngestError) as cm:
+                ing._validate_resolved("example.com")
+        self.assertEqual(cm.exception.code, "INGEST_URL_BLOCKED")
+
     def test_fetch_url_corrupt_deflate_raises(self) -> None:
         """A deflate body that fails decompression must raise
         INGEST_FETCH_FAILED — never index the raw compressed bytes."""
