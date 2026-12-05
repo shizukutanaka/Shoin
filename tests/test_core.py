@@ -4476,6 +4476,28 @@ class TestIngest(unittest.TestCase):
                 ing._validate_resolved("example.com")
         self.assertEqual(cm.exception.code, "INGEST_URL_BLOCKED")
 
+    def test_validate_resolved_documentation_v6_blocked(self) -> None:
+        """3fff::/20 (IPv6 documentation, RFC 9637) is reported as global by
+        ipaddress, so the guard must name the range explicitly — otherwise a
+        host resolving to a documentation address passes the SSRF check."""
+        import shoin.ingest as ing
+
+        addresses = {
+            "example.com": "3fff::1",
+            "upper.example.com": "3fff:fff:ffff:ffff:ffff:ffff:ffff:ffff",
+            "outside.example.com": "3fff:1000::",
+        }
+
+        def fake_getaddrinfo(host: str, *a: object, **k: object) -> list[object]:
+            return [(socket.AF_INET6, socket.SOCK_STREAM, 6, "", (addresses[host], 0, 0, 0))]
+
+        with patch.object(ing.socket, "getaddrinfo", fake_getaddrinfo):
+            for host in ("example.com", "upper.example.com"):
+                with self.assertRaises(IngestError) as cm:
+                    ing._validate_resolved(host)
+                self.assertEqual(cm.exception.code, "INGEST_URL_BLOCKED")
+            self.assertEqual(ing._validate_resolved("outside.example.com"), "3fff:1000::")
+
     def test_fetch_url_corrupt_deflate_raises(self) -> None:
         """A deflate body that fails decompression must raise
         INGEST_FETCH_FAILED — never index the raw compressed bytes."""
