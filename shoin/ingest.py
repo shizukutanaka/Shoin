@@ -640,6 +640,11 @@ _SHARED_ADDRESS_SPACE = ipaddress.ip_network("100.64.0.0/10")
 # be named explicitly or site-local addresses pass the check below.
 _SITE_LOCAL_V6 = ipaddress.ip_network("fec0::/10")
 
+# IPv6 documentation range (3fff::/20, RFC 9637). ipaddress reports these as
+# global (is_private/is_reserved are both False), so the range must be named
+# explicitly or documentation-only addresses pass the check below.
+_DOCUMENTATION_V6 = ipaddress.ip_network("3fff::/20")
+
 
 def _validate_resolved(host: str) -> str:
     """Resolve a host, reject any non-public address, return one validated IP.
@@ -673,6 +678,7 @@ def _validate_resolved(host: str) -> str:
             or ip.is_unspecified
             or ip in _SHARED_ADDRESS_SPACE
             or ip in _SITE_LOCAL_V6
+            or ip in _DOCUMENTATION_V6
         ):
             raise IngestError("INGEST_URL_BLOCKED", f"host resolves to non-public address: {ip}")
         if not chosen:
