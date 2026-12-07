@@ -3398,6 +3398,27 @@ class TestChunk(unittest.TestCase):
                 msg=f"window piece over token budget: {estimate_tokens(p)} tokens",
             )
 
+    def test_window_split_does_not_rescan_large_suffixes(self) -> None:
+        from shoin.chunk import _window_split
+
+        text = "備蓄台帳中央倉庫" * 300 + "ABC  " * 150 + "北地区防災倉庫" * 100
+        limit = 64
+        scanned = 0
+
+        def measure(prefix: str) -> int:
+            nonlocal scanned
+            scanned += len(prefix)
+            return estimate_tokens(prefix)
+
+        with patch("shoin.chunk.estimate_tokens", side_effect=measure):
+            pieces = _window_split(text, limit)
+        self.assertEqual("".join(pieces), text)
+        self.assertLess(scanned, len(text) * 12)
+        for piece, following in zip(pieces, pieces[1:], strict=False):
+            self.assertLessEqual(estimate_tokens(piece), limit)
+            self.assertGreater(estimate_tokens(piece + following[0]), limit)
+        self.assertLessEqual(estimate_tokens(pieces[-1]), limit)
+
     def test_hard_split_zero_token_text_is_bounded(self) -> None:
         """_hard_split must split very long zero-token text (Arabic/Cyrillic/punctuation).
 

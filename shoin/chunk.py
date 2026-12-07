@@ -325,17 +325,28 @@ def _window_split(text: str, limit: int) -> list[str]:
     mid-run cut only where a single run cannot fit alone.
     """
     out: list[str] = []
-    rest = text
-    while rest:
-        lo, hi = 1, len(rest)
+    start, end = 0, len(text)
+    while start < end:
+        # Every character costs at most one token. Probe just beyond that
+        # known-good prefix, growing only for cheaper text before bisecting.
+        # Searching the entire remaining suffix rescans huge prefixes for
+        # every window in long, dense text.
+        lo = min(start + max(limit, 1), end)
+        hi = min(lo + 1, end)
+        while hi > lo:
+            if estimate_tokens(text[start:hi]) > limit:
+                hi -= 1
+                break
+            lo = hi
+            hi = min(start + 2 * (hi - start), end)
         while lo < hi:
             mid = (lo + hi + 1) // 2
-            if estimate_tokens(rest[:mid]) <= limit:
+            if estimate_tokens(text[start:mid]) <= limit:
                 lo = mid
             else:
                 hi = mid - 1
-        out.append(rest[:lo])
-        rest = rest[lo:]
+        out.append(text[start:lo])
+        start = lo
     return out
 
 
