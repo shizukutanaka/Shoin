@@ -172,6 +172,43 @@ def sample_xlsx() -> bytes:
     })
 
 
+def sample_cell_note_xlsx() -> bytes:
+    content = "application/vnd.openxmlformats-officedocument.spreadsheetml."
+    return _zip({
+        "[Content_Types].xml": (
+            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.'
+            'relationships+xml"/><Default Extension="xml" ContentType="application/xml"/>'
+            f'<Override PartName="/xl/workbook.xml" ContentType="{content}sheet.main+xml"/>'
+            '<Override PartName="/xl/worksheets/sheet1.xml" '
+            f'ContentType="{content}worksheet+xml"/>'
+            f'<Override PartName="/xl/comments1.xml" ContentType="{content}comments+xml"/>'
+            '</Types>'
+        ),
+        "_rels/.rels": _rels(("main", "officeDocument", "xl/workbook.xml")),
+        "xl/workbook.xml": (
+            f'<workbook xmlns="{_XLS}" xmlns:r="{_REL}"><sheets>'
+            '<sheet name="消防設備" sheetId="1" r:id="sheet"/></sheets></workbook>'
+        ),
+        "xl/_rels/workbook.xml.rels": _rels(("sheet", "worksheet", "worksheets/sheet1.xml")),
+        "xl/worksheets/sheet1.xml": (
+            f'<worksheet xmlns="{_XLS}"><sheetData><row r="4">'
+            '<c r="A4" t="inlineStr"><is><t>点検担当は設備管理課です。</t></is></c>'
+            '<c r="B4" t="inlineStr"><is><t>消火ポンプ</t></is></c>'
+            '</row></sheetData></worksheet>'
+        ),
+        "xl/worksheets/_rels/sheet1.xml.rels": _rels(("notes", "comments", "../comments1.xml")),
+        "xl/comments1.xml": (
+            f'<comments xmlns="{_XLS}"><authors><author>設備管理課</author>'
+            '<author>tc={7253A519-7404-45EB-9D4A-36FD11278FD7}</author></authors><commentList>'
+            '<comment ref="B4" authorId="0"><text><r><t>消火ポンプの</t></r>'
+            '<r><t>手動起動キーは北口防災室にあります。</t></r></text></comment>'
+            '<comment ref="C4" authorId="1"><text><t>スレッドの互換表示</t></text></comment>'
+            '</commentList></comments>'
+        ),
+    })
+
+
 def sample_textbox_xlsx() -> bytes:
     def drawing(text: str) -> str:
         return (
@@ -596,6 +633,24 @@ class TestArchiveFormats(unittest.TestCase):
                 with Store(db) as store:
                     [hit] = retrieve(store, nb, "非常用発電機の予備燃料", k=1)
                     self.assertIn(passage, hit.text)
+
+    def test_xlsx_indexes_japanese_cell_notes_with_cell_references(self) -> None:
+        passage = "B4 (Note): 消火ポンプの手動起動キーは北口防災室にあります。"
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "消防設備台帳.xlsx"
+            path.write_bytes(sample_cell_note_xlsx())
+            self.assertEqual(
+                extract_file(path).text,
+                f"消防設備\n\nA4: 点検担当は設備管理課です。\n\nB4: 消火ポンプ\n\n{passage}",
+            )
+            db = str(Path(tmp) / "index.sqlite3")
+            with Store(db) as store:
+                nb = store.create_notebook("設備管理").id
+            with redirect_stdout(StringIO()):
+                self.assertEqual(main(["--db", db, "add", str(nb), str(path)], _NoEmbed()), 0)
+            with Store(db) as store:
+                [hit] = retrieve(store, nb, "手動起動キー", k=1)
+                self.assertIn(passage, hit.text)
 
     def test_xlsx_indexes_attached_textbox_with_japanese_evidence(self) -> None:
         passage = "夜間の漏水時の緊急連絡先は守衛室の内線３１７です。"
