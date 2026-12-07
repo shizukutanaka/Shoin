@@ -173,6 +173,34 @@ def _diagram_text(
                 yield from _drawing_text(body, drawing)
 
 
+def _chart_text(
+    pkg: _Package, slide: str, root: ET.Element, links: dict[str, ET.Element], drawing: str,
+) -> Iterator[str]:
+    transitional = "http://schemas.openxmlformats.org/drawingml/2006/chart"
+    strict = "http://purl.oclc.org/ooxml/drawingml/chart"
+    chart = "{" + (strict if "purl.oclc.org" in drawing else transitional) + "}"
+    for ref in root.iterfind(f".//{drawing}graphicData/{chart}chart"):
+        part = _related(_link(links, ref), slide, "chart")
+        space = pkg.xml(part)
+        ns = _ns(space, "chartSpace", transitional, strict)
+        yield from _drawing_text(space, drawing)
+        # The chart XML holds saved labels even when its workbook is unavailable.
+        for element in space.iter():
+            tag = element.tag
+            if tag in (ns + "strCache", ns + "strLit"):
+                values = element.iterfind(f"{ns}pt/{ns}v")
+            elif tag == ns + "multiLvlStrCache":
+                values = element.iterfind(f"{ns}lvl/{ns}pt/{ns}v")
+            elif tag == ns + "tx":
+                values = element.iterfind(ns + "v")
+            else:
+                continue
+            for value in values:
+                text = (value.text or "").strip()
+                if text:
+                    yield text
+
+
 def _slides(pkg: _Package) -> Iterator[str]:
     part = _find_related(_relationships(pkg, ""), "", "officeDocument", required=True)
     presentation = pkg.xml(part)
@@ -195,6 +223,7 @@ def _slides(pkg: _Package) -> Iterator[str]:
             continue
         slide_links = _relationships(pkg, slide)
         yield from _diagram_text(pkg, slide, root, slide_links, drawing)
+        yield from _chart_text(pkg, slide, root, slide_links, drawing)
         notes = _find_related(slide_links, slide, "notesSlide")
         if notes:
             root = pkg.xml(notes)

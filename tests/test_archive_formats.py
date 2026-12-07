@@ -18,7 +18,9 @@ _REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 _PACKAGE = "http://schemas.openxmlformats.org/package/2006/relationships"
 _PPT = "http://schemas.openxmlformats.org/presentationml/2006/main"
 _DRAWING = "http://schemas.openxmlformats.org/drawingml/2006/main"
+_CHART = "http://schemas.openxmlformats.org/drawingml/2006/chart"
 _XLS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+_CHART_TEXT = "\n\n".join(("避難所の備蓄拠点", "飲料水", "中央公民館", "北地区防災倉庫"))
 
 
 def _zip(members: dict[str, str]) -> bytes:
@@ -70,6 +72,70 @@ def sample_pptx() -> bytes:
             '<p:sp><p:nvSpPr><p:nvPr><p:ph type="sldNum"/></p:nvPr></p:nvSpPr>'
             '<p:txBody><a:p><a:r><a:t>不要なページ番号</a:t></a:r></a:p></p:txBody></p:sp>'
             '</p:spTree></p:cSld></p:notes>'
+        ),
+    })
+
+
+def sample_chart_pptx(slide_text: str = "", label_kind: str = "strCache") -> bytes:
+    shape = (
+        f"<p:sp><p:txBody><a:p><a:r><a:t>{slide_text}</a:t></a:r></a:p></p:txBody></p:sp>"
+        if slide_text else ""
+    )
+    points = (
+        '<c:pt idx="0"><c:v>中央公民館</c:v></c:pt>'
+        '<c:pt idx="1"><c:v>北地区防災倉庫</c:v></c:pt>'
+    )
+    count = '<c:ptCount val="2"/>'
+    categories = {
+        "strCache": (
+            "<c:strRef><c:f>備蓄表!$A$2:$A$3</c:f>"
+            f"<c:strCache>{count}{points}</c:strCache></c:strRef>"
+        ),
+        "strLit": f"<c:strLit>{count}{points}</c:strLit>",
+        "multiLvlStrCache": (
+            "<c:multiLvlStrRef><c:f>備蓄表!$A$2:$A$3</c:f><c:multiLvlStrCache>"
+            f"{count}<c:lvl>{points}</c:lvl></c:multiLvlStrCache></c:multiLvlStrRef>"
+        ),
+    }
+    return _zip({
+        "_rels/.rels": _rels(("main", "officeDocument", "ppt/presentation.xml")),
+        "ppt/presentation.xml": (
+            f'<p:presentation xmlns:p="{_PPT}" xmlns:r="{_REL}"><p:sldIdLst>'
+            '<p:sldId id="256" r:id="slide"/></p:sldIdLst></p:presentation>'
+        ),
+        "ppt/_rels/presentation.xml.rels": _rels(("slide", "slide", "slides/slide1.xml")),
+        "ppt/slides/slide1.xml": (
+            f'<p:sld xmlns:p="{_PPT}" xmlns:a="{_DRAWING}" xmlns:c="{_CHART}" '
+            f'xmlns:r="{_REL}"><p:cSld><p:spTree>{shape}'
+            f'<p:graphicFrame><a:graphic><a:graphicData uri="{_CHART}">'
+            '<c:chart r:id="inventory"/></a:graphicData></a:graphic></p:graphicFrame>'
+            '</p:spTree></p:cSld></p:sld>'
+        ),
+        "ppt/slides/_rels/slide1.xml.rels": _rels(
+            ("inventory", "chart", "../charts/chart2.xml"),
+            ("unused", "chart", "../charts/chart1.xml"),
+        ),
+        "ppt/charts/chart1.xml": (
+            f'<c:chartSpace xmlns:c="{_CHART}" xmlns:a="{_DRAWING}"><c:chart>'
+            '<c:title><c:tx><c:rich><a:p><a:r><a:t>旧集計</a:t></a:r></a:p>'
+            '</c:rich></c:tx></c:title></c:chart></c:chartSpace>'
+        ),
+        "ppt/charts/chart2.xml": (
+            f'<c:chartSpace xmlns:c="{_CHART}" xmlns:a="{_DRAWING}" xmlns:r="{_REL}">'
+            '<c:chart><c:title><c:tx><c:rich><a:bodyPr/><a:p>'
+            '<a:r><a:t>避難所の備蓄拠点</a:t></a:r></a:p></c:rich></c:tx></c:title>'
+            '<c:plotArea><c:pieChart><c:ser><c:idx val="0"/><c:order val="0"/>'
+            '<c:tx><c:v>飲料水</c:v></c:tx>'
+            f"<c:cat>{categories[label_kind]}</c:cat>"
+            '<c:val><c:numLit><c:ptCount val="2"/><c:pt idx="0"><c:v>20</c:v></c:pt>'
+            '<c:pt idx="1"><c:v>30</c:v></c:pt></c:numLit></c:val></c:ser>'
+            '</c:pieChart></c:plotArea></c:chart>'
+            '<c:externalData r:id="workbook"/></c:chartSpace>'
+        ),
+        "ppt/charts/_rels/chart2.xml.rels": (
+            f'<Relationships xmlns="{_PACKAGE}"><Relationship Id="workbook"'
+            f' Type="{_REL}/package" Target="file:///備蓄表.xlsx" TargetMode="External"/>'
+            '</Relationships>'
         ),
     })
 
@@ -230,6 +296,29 @@ def _epub_with_chapter(chapter: bytes) -> bytes:
 
 
 class TestArchiveFormats(unittest.TestCase):
+    def test_pptx_chart_only_slide_imports_saved_japanese_labels(self) -> None:
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "備蓄拠点.pptx"
+            path.write_bytes(sample_chart_pptx())
+            db = str(Path(tmp) / "index.sqlite3")
+            with Store(db) as store:
+                nb = store.create_notebook("避難所の備蓄").id
+            with redirect_stdout(StringIO()):
+                self.assertEqual(main(["--db", db, "add", str(nb), str(path)], _NoEmbed()), 0)
+            with Store(db) as store:
+                hits = retrieve(store, nb, "北地区防災倉庫", k=1)
+            self.assertEqual(len(hits), 1)
+            self.assertIn("北地区防災倉庫", hits[0].text)
+            self.assertEqual(extract_file(path).text, _CHART_TEXT)
+
+    def test_pptx_chart_indexes_inline_and_multilevel_labels(self) -> None:
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "備蓄拠点.pptx"
+            for kind in ("strLit", "multiLvlStrCache"):
+                with self.subTest(kind=kind):
+                    path.write_bytes(sample_chart_pptx(label_kind=kind))
+                    self.assertEqual(extract_file(path).text, _CHART_TEXT)
+
     def test_pptx_import_indexes_japanese_smartart(self) -> None:
         diagram = "http://schemas.openxmlformats.org/drawingml/2006/diagram"
         passage = "非常用発電機の鍵は防災室にあります。"
