@@ -93,9 +93,12 @@ def _target(base: str, href: str) -> str:
     return resolved
 
 
-def _relationships(pkg: _Package, part: str) -> dict[str, ET.Element]:
+def _relationships(pkg: _Package, part: str, *, optional: bool = False) -> dict[str, ET.Element]:
     directory, name = posixpath.split(part)
-    root = pkg.xml(posixpath.join(directory, "_rels", name + ".rels"))
+    path = posixpath.join(directory, "_rels", name + ".rels")
+    if optional and path not in pkg.entries:
+        return {}
+    root = pkg.xml(path)
     rows = root.findall(_PACKAGE + "Relationship")
     result = {el.get("Id", ""): el for el in rows}
     if root.tag != _PACKAGE + "Relationships" or "" in result or len(result) != len(rows):
@@ -289,13 +292,43 @@ def _date_cell(value: str, epoch: int, date_1904: bool) -> str:
     return f"{day_date.year}年{day_date.month}月{day_date.day}日"
 
 
-def _sheet_drawing_text(pkg: _Package, sheet: str, root: ET.Element, ns: str) -> Iterator[str]:
+def _sheet_notes(
+    pkg: _Package, sheet: str, links: dict[str, ET.Element], ns: str,
+) -> Iterator[str]:
+    part = _find_related(links, sheet, "comments")
+    if not part:
+        return
+    root = pkg.xml(part)
+    if root.tag != ns + "comments":
+        raise ArchiveError("invalid worksheet notes member")
+    # Excel reserves tc={GUID} authors for legacy copies of threaded comments.
+    threaded = {
+        str(i) for i, author in enumerate(root.iterfind(f"{ns}authors/{ns}author"))
+        if (author.text or "").startswith("tc={") and (author.text or "").endswith("}")
+    }
+    for note in root.iterfind(f"{ns}commentList/{ns}comment"):
+        author_id = note.get("authorId", "0").lstrip("0") or "0"
+        if author_id in threaded:
+            continue
+        ref = note.get("ref")
+        for body in note.iterfind(ns + "text"):
+            value = _rich_string(body, ns).strip()
+            if ref and value:
+                yield f"{ref} (Note): {value}"
+
+
+def _sheet_extras(pkg: _Package, sheet: str, root: ET.Element, ns: str) -> Iterator[str]:
+    drawings = root.findall(ns + "drawing")
+    worksheet = root.tag == ns + "worksheet"
+    if not drawings and not worksheet:
+        return
+    links = _relationships(pkg, sheet, optional=not drawings)
     drawing = (
         "{http://purl.oclc.org/ooxml/drawingml/main}" if "purl.oclc.org" in ns
         else "{http://schemas.openxmlformats.org/drawingml/2006/main}"
     )
-    for ref in root.iterfind(ns + "drawing"):
-        part = _related(_link(_relationships(pkg, sheet), ref), sheet, "drawing")
+    for ref in drawings:
+        part = _related(_link(links, ref), sheet, "drawing")
         contents = pkg.xml(part)
         xdr = _ns(
             contents, "wsDr", "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing",
@@ -304,6 +337,8 @@ def _sheet_drawing_text(pkg: _Package, sheet: str, root: ET.Element, ns: str) ->
         for body in contents.iterfind(f".//{xdr}sp/{xdr}txBody"):
             yield from _drawing_text(body, drawing)
         yield from _chart_text(pkg, part, contents, None, drawing)
+    if worksheet:
+        yield from _sheet_notes(pkg, sheet, links, ns)
 
 
 def _sheets(pkg: _Package) -> Iterator[str]:
@@ -336,7 +371,7 @@ def _sheets(pkg: _Package) -> Iterator[str]:
             if chart.tag != ns + "chartsheet":
                 raise ArchiveError("invalid chart sheet member")
             yield name
-            yield from _sheet_drawing_text(pkg, sheet_part, chart, ns)
+            yield from _sheet_extras(pkg, sheet_part, chart, ns)
             continue
         sheet_part = _related(rel, part, "worksheet")
         root = pkg.xml(sheet_part)
@@ -359,7 +394,7 @@ def _sheets(pkg: _Package) -> Iterator[str]:
             if value:
                 ref = cell.get("r")
                 yield f"{ref}: {value}" if ref else value
-        yield from _sheet_drawing_text(pkg, sheet_part, root, ns)
+        yield from _sheet_extras(pkg, sheet_part, root, ns)
 
 
 def _epub_font_obfuscation_only(
