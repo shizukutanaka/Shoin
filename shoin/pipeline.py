@@ -369,6 +369,8 @@ def refresh_source(
     store: Store,
     source_id: int,
     llm: ChatBackend | None = None,
+    *,
+    reextract: bool = False,
 ) -> IndexResult:
     """Re-read a source's origin in-place, replacing chunks while keeping the source ID.
 
@@ -378,13 +380,14 @@ def refresh_source(
     moved or been deleted (e.g. an upload's cleaned-up tmp copy) raises the
     ordinary extract_file failure INGEST_FETCH_FAILED rather than a refresh-
     specific code, since it is the same "origin can no longer be read" shape.
+    With reextract=True, replace stale chunks even if the origin bytes match.
     """
     src = store.get_source(source_id)
     if src.origin.startswith(("http://", "https://")):
         extracted = extract_url(src.origin)
     else:
         extracted = extract_file(src.origin)
-    return _replace_source(store, src, extracted, llm)
+    return _replace_source(store, src, extracted, llm, reextract=reextract)
 
 
 def update_source_file(
@@ -399,6 +402,7 @@ def update_source_file(
 
 def _replace_source(
     store: Store, src: Source, extracted: Extracted, llm: ChatBackend | None,
+    *, reextract: bool = False,
 ) -> IndexResult:
     source_id = src.id
     # Guard against SHA-256 collision BEFORE replacing chunks.  Without this check,
@@ -411,11 +415,8 @@ def _replace_source(
     ).fetchone()
     if dup:
         raise StoreError("SOURCE_ALREADY_EXISTS", "refreshed content matches an existing source")
-    if extracted.sha256 == src.sha256:
-        # Byte-identical content: re-chunking would produce the same texts, so
-        # delete+reinsert only mints fresh rowids — discarding every embedding
-        # (paid for in LLM calls) and churning the rowid-reuse surface that
-        # v0.2.230's excerpt check guards stored source_chunk_ids against.
+    if extracted.sha256 == src.sha256 and not reextract:
+        # Keep indexed text edits and embeddings when the origin has not changed.
         return IndexResult(
             src,
             len(store.text_chunks_for_source(source_id)),
@@ -471,9 +472,18 @@ def _replace_source(
     # context still starts with the title that was actually current at rename
     # time). Re-reading the title here, immediately before use, shrinks that
     # window from the full fetch duration down to this single DB round-trip.
-    current_title = store.get_source(source_id).title
+    current = store.get_source(source_id)
     context_for = page_chunk_context if extracted.sections else _chunk_context
-    full_contexts = [context_for(current_title, c) for c in contexts]
+    full_contexts = [context_for(current.title, c) for c in contexts]
+    if reextract and extracted.sha256 == current.sha256:
+        rows = store.id_context_text_chunks_for_source(source_id)
+        if len(rows) == len(texts) and all(
+            old_context == context and old_text == text
+            for (_, old_context, old_text), context, text in zip(
+                rows, full_contexts, texts, strict=True,
+            )
+        ):
+            return IndexResult(current, len(rows), 0, pages_failed=extracted.pages_failed)
     chunk_ids = store.replace_chunks_for_source(
         source_id, texts, sha256=extracted.sha256, contexts=full_contexts
     )

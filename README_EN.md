@@ -106,6 +106,12 @@ added or removed in the current version.
 
 `shoin source diff <source_id>` compares the previous version to the
 current one; add `--from-rev <revision>` to compare a specific saved version.
+
+After upgrading Shoin, use `shoin source refresh <source_id> --reextract` to
+run the current extractor even if the original bytes have not changed. The
+source ID stays the same. If the extracted passages differ, they replace the
+current text, including manual index edits, and the previous version is saved.
+
 New answers search only current text. Their citations open the version used
 to answer. Text lost before this feature cannot be recovered. For citations
 without a version number, use the saved excerpt and browse the source's history.

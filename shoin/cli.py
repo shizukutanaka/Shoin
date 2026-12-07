@@ -381,6 +381,9 @@ _STRINGS: dict[str, dict[str, str]] = {
         "help.note": "ノート管理",
         "help.source": "ソース管理",
         "help.source.refresh": "ソースの再取込 (URL、または元ファイルが残るファイルソース)",
+        "help.source.reextract": (
+            "元データが同一でも再抽出する（索引の手動編集は現行版から置き換わります）"
+        ),
         "help.source.refresh_all": "ノートブック内の全ソースを一括再取込 (cron向け)",
         "help.source.diff": "過去の版から追加・削除された箇所を表示",
         "src.diff.none": "保存済みの旧版がありません。",
@@ -704,6 +707,7 @@ _STRINGS: dict[str, dict[str, str]] = {
         "help.source.refresh": (
             "Re-fetch a source (URL, or a file source whose original file still exists)"
         ),
+        "help.source.reextract": "Re-extract unchanged source bytes (replaces indexed edits)",
         "help.source.refresh_all": "Re-fetch every source in a notebook (for cron)",
         "help.source.diff": "Show added and removed passages since an earlier revision",
         "src.diff.none": "No previous revision saved.",
@@ -861,6 +865,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "refresh", help=_t("help.source.refresh")
     )
     src_ref.add_argument("source_id", type=int)
+    src_ref.add_argument("--reextract", action="store_true", help=_t("help.source.reextract"))
     src_diff = srcsub.add_parser("diff", help=_t("help.source.diff"))
     src_diff.add_argument("source_id", type=int)
     src_diff.add_argument("--from-rev", type=int)
@@ -2265,7 +2270,7 @@ def _cmd_source(store: Store, llm: ChatBackend, args: argparse.Namespace) -> int
         printed_title = str(args.title).strip()[:MAX_TITLE_LEN]
         print(_t("src.renamed", id=str(src.id), title=_one_line(printed_title)))
     elif action == "refresh":
-        result = refresh_source(store, int(args.source_id), llm)
+        result = refresh_source(store, int(args.source_id), llm, reextract=args.reextract)
         print(
             _t(
                 "src.refreshed",
