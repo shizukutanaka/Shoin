@@ -21737,6 +21737,7 @@ class TestResidualGuards(unittest.TestCase):
             # the pure-Python path, never escape into a search/ingest.
             "accel.py": ["Exception", "ImportError"],
             "archive.py": [
+                "(ArchiveError,ValueError)",
                 "(EOFError,ET.ParseError,LookupError,ValueError,zipfile.BadZipFile,zlib.error)",
             ],
             "ocr.py": [
@@ -21998,6 +21999,7 @@ class TestResidualGuards(unittest.TestCase):
         trivial_baseline = {
             # accel.py +1: _call's degrade-to-fallback return (v0.2.750).
             "accel.py": 1,
+            "archive.py": 1,  # Optional EPUB image links may be non-local or invalid.
             # config.py +1: llm_retries()'s parse failure falls back to the
             # default 2, same contract as port()'s range fallback.
             # config.py +2: endpoint_is_external's probes degrade to a

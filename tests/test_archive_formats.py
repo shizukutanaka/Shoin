@@ -440,6 +440,30 @@ def sample_svg_epub(*, fallback: bool = False) -> bytes:
     return _zip(members)
 
 
+def sample_embedded_svg_epub() -> bytes:
+    with ZipFile(BytesIO(sample_svg_epub())) as book:
+        members = {name: book.read(name).decode() for name in book.namelist()}
+    members["OPS/book.opf"] = members["OPS/book.opf"].replace(
+        "</manifest>",
+        '<item id="unused" media-type="image/svg+xml" href="pages/旧版.svg"/></manifest>',
+    ).replace('<itemref idref="svg"/>', '<itemref idref="b"/>')
+    members["OPS/text/b page.xhtml"] = (
+        '<html xmlns="http://www.w3.org/1999/xhtml"><head><title>停電対応</title></head><body>'
+        '<p>受付簿は管理室にあります。</p>'
+        '<img src="../pages/%E5%81%9C%E9%9B%BB.svg" alt="停電時手順"/>'
+        '<img src="https://example.invalid/remote.svg" alt="外部画像"/>'
+        '<template><img src="../pages/旧版.svg" alt="旧版"/></template>'
+        '<img src="../pages/旧版.svg" hidden="hidden"/>'
+        '<img src="../pages/旧版.svg#preview" alt="部分表示"/>'
+        '<img src="../pages/未登録.svg" alt="未登録"/>'
+        '<p>点検結果を記録してください。</p></body></html>'
+    )
+    obsolete = '<svg xmlns="http://www.w3.org/2000/svg"><text>索引に不要な文章</text></svg>'
+    members["OPS/pages/旧版.svg"] = obsolete
+    members["OPS/pages/未登録.svg"] = obsolete
+    return _zip(members)
+
+
 def _epub_with_chapter(chapter: bytes) -> bytes:
     with ZipFile(BytesIO(sample_epub())) as book:
         members = {name: book.read(name) for name in book.namelist()}
@@ -608,6 +632,25 @@ class TestArchiveFormats(unittest.TestCase):
             self.assertEqual(len(hits), 1)
             self.assertIn(passage, hits[0].text)
             self.assertEqual(extract_file(path).text, f"{passage}\n\n受付に声をかけてください。")
+
+    def test_epub_indexes_manifest_svg_embedded_in_xhtml_reading_order(self) -> None:
+        passage = "非常用発電機の鍵は防災室にあります。"
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "停電時手順.epub"
+            path.write_bytes(sample_embedded_svg_epub())
+            self.assertEqual(
+                extract_file(path).text,
+                f"受付簿は管理室にあります。\n{passage}\n受付に声をかけてください。"
+                "\n点検結果を記録してください。",
+            )
+            db = str(Path(tmp) / "index.sqlite3")
+            with Store(db) as store:
+                nb = store.create_notebook("停電時手順").id
+            with redirect_stdout(StringIO()):
+                self.assertEqual(main(["--db", db, "add", str(nb), str(path)], _NoEmbed()), 0)
+            with Store(db) as store:
+                [hit] = retrieve(store, nb, "非常用発電機の鍵", k=1)
+                self.assertIn(passage, hit.text)
 
     def test_epub_svg_with_xhtml_fallback_preserves_existing_chapter(self) -> None:
         with TemporaryDirectory() as tmp:
