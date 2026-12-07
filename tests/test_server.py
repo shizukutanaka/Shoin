@@ -3273,6 +3273,48 @@ class MidStreamLLMErrorTest(unittest.TestCase):
         self.assertEqual(report["cited"], [1])
         self.assertEqual(report["invalid"], [])
 
+    def test_stream_fallback_citation_keeps_displayed_passage_and_partial_evidence(self) -> None:
+        from shoin.llm import LLMError
+
+        key = "非常用発電機の鍵"
+        first = f"{key}に関する平日の点検記録は担当内で共有します。"
+        passage = f"{key}は夜間受付の管理箱（番号３１７）にあります。"
+        last = f"{key}の貸出台帳を監査担当に提出してください。"
+        instructions = "保管箱の封印と返却時刻を確認し、当直責任者に報告します。" * 3
+        document = f"{first}\n\n{passage}\n\n{instructions}\n\n{last}"
+
+        def stream(partial: bool) -> Iterator[str]:
+            if partial:
+                yield f"{last} [S1]"
+            raise LLMError("SYSTEM_LLM_TIMEOUT", "unavailable")
+
+        for partial in (False, True):
+            with self.subTest(partial=partial):
+                with Store(Path(self.tmp.name) / "mid.db") as store:
+                    nb = store.create_notebook("休日停電対応").id
+                    store.update_notebook_settings(nb, {"source_text_tokens": 64})
+                    source = store.add_source(nb, "txt", "停電手順", "停電手順.txt", "test")
+                    [chunk_id] = store.add_chunks(source.id, [document])
+
+                with patch.object(self.llm, "chat_stream", return_value=stream(partial)):
+                    events = parse_sse(self._sse(f"/api/notebooks/{nb}/ask", {"question": key}))
+                text = "".join(str(data["text"]) for event, data in events if event == "delta")
+                _, excerpt = text.rsplit("[S1] …", 1)
+                self.assertIn(passage, excerpt)
+                self.assertNotIn(last[:20], excerpt)
+                report = events[-1][1]["report"]
+                self.assertEqual(report["source_chunk_ids"], {"S1": [chunk_id]})
+                if partial:
+                    self.assertIn(excerpt, report["source_excerpts"]["S1"])
+                    self.assertIn(last, text)
+                    self.assertIn(last[:20], report["source_excerpts"]["S1"])
+                else:
+                    self.assertEqual(report["source_excerpts"], {"S1": excerpt})
+                _, detail = self._json("GET", f"/api/notebooks/{nb}")
+                self.assertEqual(
+                    detail["messages"][-1]["report"], {**report, "answer_question": key},
+                )
+
 
 class TruncatedStreamTest(unittest.TestCase):
     """v0.2.245: a stream ending at finish_reason "length" must surface as

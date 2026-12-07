@@ -76,12 +76,12 @@ from .qa import (
 from .qa import (
     ChatBackend,
     _check_embed_model_ok,
-    _degraded_text,
     _embed_model_stale,
     _query_vector,
     build_context,
     build_messages,
     check_source_scope,
+    degraded_context,
     expand_query,
     history_messages,
     prepare_retrieval,
@@ -1919,7 +1919,9 @@ class _Handler(BaseHTTPRequestHandler):
                     truncated = getattr(self.llm, "last_finish_reason", None) == "length"
             except LLMError:
                 degraded = True
-                text = _degraded_text(context.hits, query=retrieval_q)
+                text, context = degraded_context(
+                    context, query=retrieval_q, keep_prompt_evidence=any(parts),
+                )
                 parts.append(text)
                 try:
                     self._sse("delta", {"text": text})

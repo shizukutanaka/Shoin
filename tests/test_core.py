@@ -7525,17 +7525,17 @@ class TestQA(unittest.TestCase):
 
 
     def test_degraded_text_s_numbers_match_unique_sources_not_hits(self) -> None:
-        """_degraded_text must assign S-numbers per unique source, not per hit.
+        """The fallback must assign S-numbers per unique source, not per hit.
 
         When hits[0] and hits[1] come from the same source, the old code emitted
         [S1] for hit0 and [S2] for hit1 — but build_context assigns [S2] to the
         SECOND unique source.  make_report then attributed [S2] to the wrong source
         in the citation report.
 
-        Fix: skip duplicate source_ids in _degraded_text so S-numbers align with
+        Fix: skip duplicate source_ids in the fallback so S-numbers align with
         build_context's first-seen-unique-source ordering.
         """
-        from shoin.qa import _degraded_text
+        from shoin.qa import build_context, degraded_context
         from shoin.search import Hit
 
         # Two hits from source 5, then one hit from source 7
@@ -7544,7 +7544,8 @@ class TestQA(unittest.TestCase):
             Hit(chunk_id=2, source_id=5, text="chunk B from src5", score=0.9),
             Hit(chunk_id=3, source_id=7, text="chunk from src7", score=0.8),
         ]
-        text = _degraded_text(hits)
+        with make_store() as store:
+            text, evidence = degraded_context(build_context(store, hits), query="")
         # [S1] must reference source 5, [S2] must reference source 7
         # The old code would put [S2] on "chunk B from src5" — the fix shows
         # only ONE entry for source 5 (as [S1]) and one for source 7 (as [S2])
@@ -7555,6 +7556,7 @@ class TestQA(unittest.TestCase):
         lines = [ln for ln in text.splitlines() if "[S2]" in ln]
         self.assertTrue(lines, "[S2] line must exist")
         self.assertIn("src7", lines[0], "[S2] must show content from source 7, not source 5")
+        self.assertEqual(evidence.source_chunk_ids, [[1], [3]])
 
     def test_build_context_zero_token_text_respects_budget(self) -> None:
         """build_context must cap zero-token text (Arabic/Cyrillic/punctuation).
@@ -18242,11 +18244,12 @@ class TestResidualGuards(unittest.TestCase):
     def test_degraded_text_caps_at_three_sources(self) -> None:
         """The degraded fallback enumerates at most 3 sources — a fourth must
         be dropped rather than overflowing the no-LLM notice."""
-        from shoin.qa import _degraded_text
+        from shoin.qa import build_context, degraded_context
         from shoin.search import Hit
 
         hits = [Hit(i, i, f"テキスト{i}", 1.0) for i in range(1, 5)]
-        text = _degraded_text(hits)
+        with make_store() as store:
+            text, _ = degraded_context(build_context(store, hits), query="")
         self.assertIn("[S3]", text)
         self.assertNotIn("[S4]", text)
 
