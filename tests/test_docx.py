@@ -101,6 +101,42 @@ class CitationReplay(_NoEmbed):
 
 
 class TestDocx(unittest.TestCase):
+    def test_word_compatibility_choices_do_not_cite_inactive_text_boxes(self) -> None:
+        mc = "http://schemas.openxmlformats.org/markup-compatibility/2006"
+        shapes = "http://schemas.microsoft.com/office/word/2010/wordprocessingShape"
+        current = "非常用発電機の鍵は北口防災室にあります。"
+        stale = "非常用発電機の鍵は中央倉庫にあります。"
+        fallback = "停電時の緊急連絡は守衛室です。"
+
+        def box(text: str) -> str:
+            return f"<w:txbxContent><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:txbxContent>"
+
+        with TemporaryDirectory() as tmp, Store(":memory:") as store:
+            path = Path(tmp) / "夜間点検手順.docx"
+            path.write_bytes(make_docx(document=(
+                f'<w:document xmlns:w="{NS}" xmlns:mc="{mc}" xmlns:shape="{shapes}"'
+                ' xmlns:future="urn:unsupported" xmlns:v="urn:schemas-microsoft-com:vml">'
+                '<w:body><w:p><w:r><mc:AlternateContent>'
+                '<mc:Choice Requires="shape" xmlns:shape="urn:shadowed">'
+                f'{box("互換性のない案内")}</mc:Choice>'
+                f'<mc:Choice Requires="shape"><w:drawing><shape:wsp><shape:txbx>{box(current)}'
+                '</shape:txbx></shape:wsp></w:drawing></mc:Choice>'
+                f'<mc:Choice Requires="shape">{box("第２候補")}</mc:Choice>'
+                f'<mc:Fallback><w:pict><v:shape><v:textbox>{box(stale)}'
+                '</v:textbox></v:shape></w:pict></mc:Fallback></mc:AlternateContent></w:r></w:p>'
+                '<w:p><w:r><mc:AlternateContent><mc:Choice Requires="shape future">'
+                f'{box("未対応形式の記述")}</mc:Choice><mc:Fallback>{box(fallback)}'
+                '</mc:Fallback></mc:AlternateContent></w:r></w:p></w:body></w:document>'
+            )))
+            self.assertEqual(extract_file(path).text, current + "\n\n" + fallback)
+            nb = store.create_notebook("夜間点検")
+            index_source(store, nb.id, str(path))
+            answer = ask(store, _NoEmbed(), nb.id, "非常用発電機の鍵", k=1, persist=False)
+            self.assertIn("[S1]", answer.text)
+            self.assertIn(current, answer.text)
+            self.assertNotIn(stale, answer.text)
+            self.assertEqual(retrieve(store, nb.id, "中央倉庫", k=1), [])
+
     def test_tracked_table_row_deletion_does_not_enter_japanese_search(self) -> None:
         with TemporaryDirectory() as tmp, Store(":memory:") as store:
             path = Path(tmp) / "非常時連絡網.docx"
