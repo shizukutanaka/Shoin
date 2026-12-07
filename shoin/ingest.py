@@ -1143,9 +1143,46 @@ _DOCX_REL_NAMESPACES = (
     "http://purl.oclc.org/ooxml/officeDocument/relationships",
 )
 _DOCX_MAIN_REL_TYPES = tuple(uri + "/officeDocument" for uri in _DOCX_REL_NAMESPACES)
+_DOCX_MC = "{http://schemas.openxmlformats.org/markup-compatibility/2006}"
+_DOCX_CHOICE_NAMESPACES = frozenset(ns[1:-1] for ns in _DOCX_NAMESPACES) | {
+    "http://schemas.microsoft.com/office/word/2010/wordprocessingShape",
+    "http://schemas.microsoft.com/office/word/2010/wordprocessingGroup",
+}
 
 
 class _DocxTree(ET.TreeBuilder):
+    def __init__(self) -> None:
+        super().__init__()
+        self.namespaces: dict[str, list[str]] = {}
+        self.supported_choices: set[ET.Element] = set()
+
+    def start_ns(self, prefix: str, uri: str) -> None:
+        self.namespaces.setdefault(prefix, []).append(uri)
+
+    def end_ns(self, prefix: str) -> None:
+        bindings = self.namespaces[prefix]
+        bindings.pop()
+        if not bindings:
+            self.namespaces.pop(prefix)
+
+    def end(self, tag: str) -> ET.Element:
+        element = super().end(tag)
+        if tag == _DOCX_MC + "Choice":
+            requires = element.get("Requires", "").split()
+            if requires and all(
+                prefix in self.namespaces
+                and self.namespaces[prefix][-1] in _DOCX_CHOICE_NAMESPACES
+                for prefix in requires
+            ):
+                self.supported_choices.add(element)
+        elif tag == _DOCX_MC + "AlternateContent":
+            branch = next((child for child in element if child in self.supported_choices), None)
+            if branch is None:
+                branch = next(element.iterfind(_DOCX_MC + "Fallback"), None)
+            self.supported_choices.difference_update(element)
+            element[:] = [branch] if branch is not None else []
+        return element
+
     def doctype(self, name: str, pubid: str | None, system: str | None) -> None:
         raise IngestError("INGEST_PARSE_FAILED", "DOCX XML must not contain a DTD")
 
