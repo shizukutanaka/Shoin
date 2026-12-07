@@ -3509,6 +3509,39 @@ class TestIngest(unittest.TestCase):
             p.write_bytes("日本語テキスト".encode("cp932"))
             self.assertIn("日本語", extract_file(p).text)
 
+    def test_local_iso2022jp_text_is_searchable_and_citable(self) -> None:
+        from shoin.pipeline import _NoEmbed, index_source
+        from shoin.qa import ask
+
+        evidence = "設備異常時の連絡先は夜間受付の内線３１７です。"
+        text = "MAINTENANCE / NIGHT SHIFT\n\n" + evidence
+        encoded = text.encode("iso2022_jp")
+        with tempfile.TemporaryDirectory() as tmp, make_store() as store:
+            path = Path(tmp) / "設備点検引継ぎ.txt"
+            path.write_bytes(encoded)
+            self.assertEqual(extract_file(path).text, text)
+            nb = store.create_notebook("点検記録")
+            index_source(store, nb.id, str(path))
+            answer = ask(store, _NoEmbed(), nb.id, "設備異常時の連絡先", k=1, persist=False)
+            self.assertIn("[S1]", answer.text)
+            self.assertIn(evidence, answer.text)
+
+            legacy = Path(tmp) / "設備点検引継ぎ.md"
+            legacy.write_bytes(encoded.replace(b"\x1b$B", b"\x1b$@"))
+            self.assertEqual(extract_file(legacy).text, text)
+
+    def test_local_text_keeps_non_jis_escape_sequences(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "設備点検ログ.txt"
+            for text in (
+                "MAINTENANCE / NIGHT SHIFT: \x1b[32mOK\x1b[0m",
+                "MAINTENANCE / NIGHT SHIFT: \x1b$B!",
+                "設備点検記録: \x1b$B!!\x1b(B",
+            ):
+                with self.subTest(text=text):
+                    path.write_bytes(text.encode("utf-8"))
+                    self.assertEqual(extract_file(path).text, text)
+
     def test_utf8_bom_stripped(self) -> None:
         """UTF-8 BOM (EF BB BF) from Windows Notepad must be stripped, not left as U+FEFF."""
         with tempfile.TemporaryDirectory() as tmp:

@@ -1008,7 +1008,11 @@ def extract_file(path: Path | str) -> Extracted:
     elif kind == "vtt":
         text = _vtt_to_text(data)
     else:
-        text = _decode(data)
+        jis = (
+            (b"\x1b$B" in data or b"\x1b$@" in data)
+            and data.isascii() and b"\x00" not in data
+        )
+        text = _decode(data, "iso2022_jp" if jis else None)
     # Strip null bytes (U+0000): str.strip() skips them (category Cc, not whitespace),
     # so a file containing only \x00 bytes would pass the `not text` guard without this.
     text = text.replace("\x00", "").strip()
