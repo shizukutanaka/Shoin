@@ -22136,7 +22136,7 @@ class TestResidualGuards(unittest.TestCase):
             # +1: _decode's binary guard (INGEST_BINARY) — v0.2.673.
             # +11: DOCX ZIP/XML limits, package structure, and encrypted input.
             "ingest.py": ["IngestError"] * 43 + ["zlib.error", "RE-RAISE", "RE-RAISE"],
-            "archive.py": ["ArchiveError"] * 31,  # Includes two SmartArt package guards.
+            "archive.py": ["ArchiveError"] * 32,  # Includes the EPUB SVG root guard.
             "ocr.py": ["OCRError"] * 10 + ["first_error(ref)"],
              # +2: pdf_to_text's page-count + extracted-text bounds —
              #     PDF-internal amplification past the 10MB file cap

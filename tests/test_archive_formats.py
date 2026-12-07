@@ -284,6 +284,27 @@ def _epub_with_spine_fallback(*, broken: bool = False) -> bytes:
     return output.getvalue()
 
 
+def sample_svg_epub(*, fallback: bool = False) -> bytes:
+    with ZipFile(BytesIO(sample_epub("日本語の代替本文を表示します。"))) as book:
+        members = {name: book.read(name).decode() for name in book.namelist()}
+    fallback_attr = ' fallback="b"' if fallback else ""
+    members["OPS/book.opf"] = members["OPS/book.opf"].replace(
+        "</manifest>",
+        '<item id="svg" media-type="image/svg+xml" href="pages/停電.svg"'
+        f'{fallback_attr}/></manifest>',
+    ).replace('<itemref idref="b"/><itemref idref="a"/>', '<itemref idref="svg"/>')
+    members["OPS/pages/停電.svg"] = (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 600">'
+        '<title>内部プレビュー名</title><defs><text>未使用の図版</text></defs>'
+        '<g><text x="20" y="60">非常用発電機の<tspan>鍵</tspan>'
+        '<desc>表示しない説明</desc>は防災室にあります。</text></g>'
+        '<g display="none"><text>廃止された案内</text></g>'
+        '<text x="20" y="100">受付に声をかけてください。</text>'
+        '</svg>'
+    )
+    return _zip(members)
+
+
 def _epub_with_chapter(chapter: bytes) -> bytes:
     with ZipFile(BytesIO(sample_epub())) as book:
         members = {name: book.read(name) for name in book.namelist()}
@@ -436,6 +457,28 @@ class TestArchiveFormats(unittest.TestCase):
             path = Path(tmp) / "蔵書.epub"
             path.write_bytes(_epub_with_spine_fallback(broken=True))
             self.assertEqual(extract_file(path).text, "蔵書は和紙で修復しました。")
+
+    def test_epub_import_indexes_japanese_svg_spine_text(self) -> None:
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "停電時手順.epub"
+            path.write_bytes(sample_svg_epub())
+            passage = "非常用発電機の鍵は防災室にあります。"
+            db = str(Path(tmp) / "index.sqlite3")
+            with Store(db) as store:
+                nb = store.create_notebook("停電時手順").id
+            with redirect_stdout(StringIO()):
+                self.assertEqual(main(["--db", db, "add", str(nb), str(path)], _NoEmbed()), 0)
+            with Store(db) as store:
+                hits = retrieve(store, nb, "非常用発電機の鍵", k=1)
+            self.assertEqual(len(hits), 1)
+            self.assertIn(passage, hits[0].text)
+            self.assertEqual(extract_file(path).text, f"{passage}\n\n受付に声をかけてください。")
+
+    def test_epub_svg_with_xhtml_fallback_preserves_existing_chapter(self) -> None:
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "停電時手順.epub"
+            path.write_bytes(sample_svg_epub(fallback=True))
+            self.assertEqual(extract_file(path).text, "日本語の代替本文を表示します。")
 
     def test_japanese_date_search_finds_xlsx_calendar_values(self) -> None:
         for date_1904 in (False, True):
