@@ -147,6 +147,32 @@ def _drawing_text(root: ET.Element, ns: str) -> Iterator[str]:
             yield text
 
 
+def _diagram_text(
+    pkg: _Package, slide: str, root: ET.Element, links: dict[str, ET.Element], drawing: str,
+) -> Iterator[str]:
+    diagram = (
+        "{http://purl.oclc.org/ooxml/drawingml/diagram}" if "purl.oclc.org" in drawing
+        else "{http://schemas.openxmlformats.org/drawingml/2006/diagram}"
+    )
+    for ref in root.iter(diagram + "relIds"):
+        ident = ref.get("{" + _REL + "}dm") or ref.get("{" + _STRICT_REL + "}dm") or ""
+        link = links.get(ident)
+        if link is None:
+            raise ArchiveError("missing diagram data relationship")
+        model = pkg.xml(_related(link, slide, "diagramData"))
+        if model.tag != diagram + "dataModel":
+            raise ArchiveError("invalid diagram data member")
+        for point in model.iterfind(f"{diagram}ptLst/{diagram}pt"):
+            if point.get("type", "node") not in ("node", "asst"):
+                continue
+            props = point.find(diagram + "prSet")
+            if props is not None and props.get("phldr") in ("1", "true"):
+                continue
+            body = point.find(diagram + "t")
+            if body is not None:
+                yield from _drawing_text(body, drawing)
+
+
 def _slides(pkg: _Package) -> Iterator[str]:
     part = _find_related(_relationships(pkg, ""), "", "officeDocument", required=True)
     presentation = pkg.xml(part)
@@ -167,7 +193,9 @@ def _slides(pkg: _Package) -> Iterator[str]:
         directory, name = posixpath.split(slide)
         if posixpath.join(directory, "_rels", name + ".rels") not in pkg.entries:
             continue
-        notes = _find_related(_relationships(pkg, slide), slide, "notesSlide")
+        slide_links = _relationships(pkg, slide)
+        yield from _diagram_text(pkg, slide, root, slide_links, drawing)
+        notes = _find_related(slide_links, slide, "notesSlide")
         if notes:
             root = pkg.xml(notes)
             if root.tag != ns + "notes":
