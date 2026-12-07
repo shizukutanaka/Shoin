@@ -1,4 +1,4 @@
-"""Offline import of HTML documents with Japanese encoding declarations."""
+"""Offline import of Japanese HTML documents."""
 
 import unittest
 from pathlib import Path
@@ -13,6 +13,32 @@ from shoin.store import Store
 
 
 class TestHtmlImport(unittest.TestCase):
+    def test_comment_heavy_report_checks_only_nearby_comment_spans(self) -> None:
+        class CountedSpans:
+            def __init__(self, spans: list[tuple[int, int]]) -> None:
+                self.spans = spans
+                self.reads = 0
+
+            def __len__(self) -> int:
+                return len(self.spans)
+
+            def __getitem__(self, index: int) -> tuple[int, int]:
+                self.reads += 1
+                return self.spans[index]
+
+        rows = 512
+        record = "夜間の巡回点検を記録しました。"
+        answer = "非常用発電機の鍵は防災室にあります。"
+        html = (
+            "<!-- <template>未公開の見出し</template> -->"
+            f"<p>{record}</p><template>補助情報</template>"
+        ) * rows + f"<p>{answer}</p>"
+        spans = CountedSpans(ing._comment_spans(html))
+        with patch.object(ing, "_comment_spans", return_value=spans):
+            _, text = ing.html_to_text(html)
+        self.assertEqual(text, "\n".join([record] * rows + [answer]))
+        self.assertLess(spans.reads, 48 * rows)
+
     def test_declared_legacy_japanese_html_is_searchable_and_citable(self) -> None:
         passage = "夜間の受け付けは北口の管理室です。"
         title = "夜間の受付案内"
