@@ -171,6 +171,57 @@ def sample_xlsx() -> bytes:
     })
 
 
+def sample_chart_xlsx(*, chart_sheet: bool) -> bytes:
+    sheet = "chartsheet" if chart_sheet else "worksheet"
+    part = f"{sheet}s/sheet1.xml"
+    data = "" if chart_sheet else '<sheetData><row r="1"><c r="A1"><v>12</v></c></row></sheetData>'
+    xdr = "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing"
+    return _zip({
+        "_rels/.rels": _rels(("main", "officeDocument", "xl/workbook.xml")),
+        "xl/workbook.xml": (
+            f'<workbook xmlns="{_XLS}" xmlns:r="{_REL}"><sheets>'
+            '<sheet name="月次点検" sheetId="1" r:id="report"/></sheets></workbook>'
+        ),
+        "xl/_rels/workbook.xml.rels": _rels(("report", sheet, part)),
+        f"xl/{part}": (
+            f'<{sheet} xmlns="{_XLS}" xmlns:r="{_REL}">'
+            f'{data}<drawing r:id="visual"/></{sheet}>'
+        ),
+        f"xl/{sheet}s/_rels/sheet1.xml.rels": _rels(
+            ("visual", "drawing", "../drawings/drawing1.xml"),
+        ),
+        "xl/drawings/drawing1.xml": (
+            f'<xdr:wsDr xmlns:xdr="{xdr}" xmlns:a="{_DRAWING}" xmlns:c="{_CHART}" xmlns:r="{_REL}">'
+            '<xdr:absoluteAnchor><xdr:pos x="0" y="0"/><xdr:ext cx="4200000" cy="3000000"/>'
+            '<xdr:graphicFrame><xdr:nvGraphicFramePr><xdr:cNvPr id="1" name="点検グラフ"/>'
+            '<xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr>'
+            '<xdr:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/></xdr:xfrm>'
+            f'<a:graphic><a:graphicData uri="{_CHART}"><c:chart r:id="chart"/>'
+            '</a:graphicData></a:graphic></xdr:graphicFrame><xdr:clientData/>'
+            '</xdr:absoluteAnchor></xdr:wsDr>'
+        ),
+        "xl/drawings/_rels/drawing1.xml.rels": _rels(
+            ("chart", "chart", "../charts/chart1.xml"),
+            ("orphan", "chart", "../charts/orphan.xml"),
+        ),
+        "xl/charts/chart1.xml": (
+            f'<c:chartSpace xmlns:c="{_CHART}" xmlns:a="{_DRAWING}"><c:chart>'
+            '<c:title><c:tx><c:rich><a:bodyPr/><a:p>'
+            '<a:r><a:t>非常用発電機の予備燃料は北地区防災倉庫にあります。</a:t></a:r>'
+            '</a:p></c:rich></c:tx></c:title>'
+            '<c:plotArea><c:pieChart><c:ser><c:idx val="0"/><c:order val="0"/>'
+            '<c:cat><c:strLit><c:ptCount val="1"/><c:pt idx="0"><c:v>軽油</c:v></c:pt>'
+            '</c:strLit></c:cat><c:val><c:numLit><c:formatCode>General</c:formatCode>'
+            '<c:ptCount val="1"/><c:pt idx="0"><c:v>12</c:v></c:pt>'
+            '</c:numLit></c:val></c:ser></c:pieChart></c:plotArea></c:chart></c:chartSpace>'
+        ),
+        "xl/charts/orphan.xml": (
+            f'<c:chartSpace xmlns:c="{_CHART}"><c:chart><c:title>'
+            '<c:tx><c:v>旧版の指示</c:v></c:tx></c:title></c:chart></c:chartSpace>'
+        ),
+    })
+
+
 def _dated_xlsx(date_1904: bool) -> bytes:
     flag, serial = (1, 44731) if date_1904 else (0, 46193)
     return _zip({
@@ -479,6 +530,25 @@ class TestArchiveFormats(unittest.TestCase):
             path = Path(tmp) / "停電時手順.epub"
             path.write_bytes(sample_svg_epub(fallback=True))
             self.assertEqual(extract_file(path).text, "日本語の代替本文を表示します。")
+
+    def test_xlsx_indexes_saved_japanese_chart_text_on_both_sheet_types(self) -> None:
+        passage = "非常用発電機の予備燃料は北地区防災倉庫にあります。"
+        for chart_sheet in (True, False):
+            with self.subTest(chart_sheet=chart_sheet), TemporaryDirectory() as tmp:
+                path = Path(tmp) / "月次点検.xlsx"
+                path.write_bytes(sample_chart_xlsx(chart_sheet=chart_sheet))
+                cells = "" if chart_sheet else "\n\nA1: 12"
+                self.assertEqual(
+                    extract_file(path).text, f"月次点検{cells}\n\n{passage}\n\n軽油",
+                )
+                db = str(Path(tmp) / "index.sqlite3")
+                with Store(db) as store:
+                    nb = store.create_notebook("防災").id
+                with redirect_stdout(StringIO()):
+                    self.assertEqual(main(["--db", db, "add", str(nb), str(path)], _NoEmbed()), 0)
+                with Store(db) as store:
+                    [hit] = retrieve(store, nb, "非常用発電機の予備燃料", k=1)
+                    self.assertIn(passage, hit.text)
 
     def test_japanese_date_search_finds_xlsx_calendar_values(self) -> None:
         for date_1904 in (False, True):
