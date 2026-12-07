@@ -156,7 +156,7 @@ or weak passphrases against offline guessing.
 
 ### Import Word documents
 
-Use the Web UI file picker or `shoin add 1 ./report.docx` to search and cite body text, headings, table cells, footnotes, and endnotes offline. Ruby keeps the base text without pronunciation annotations. Images, headers, footers, legacy `.doc` files, and password-protected files are not supported.
+Use the Web UI file picker or `shoin add 1 ./report.docx` to search and cite body text, headings, table cells, footnotes, endnotes, and text from headers and footers referenced by document sections offline. Ruby keeps the base text without pronunciation annotations. Images, legacy `.doc` files, and password-protected files are not supported.
 
 Tracked table-row deletions are excluded; inserted rows are included.
 

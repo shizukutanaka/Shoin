@@ -21792,8 +21792,8 @@ class TestResidualGuards(unittest.TestCase):
                 "(OSError,http.client.HTTPException)",
                 "ArchiveError",  # Map archive failures to filename-bearing ingest errors.
                 "OCRError", "OCRError",  # Keep native text or report the filename.
-                # Corrupt ZIP data or invalid XML maps to INGEST_PARSE_FAILED.
-                "(EOFError,ET.ParseError,LookupError,NotImplementedError,"
+                # Corrupt ZIP/XML or invalid package links map to INGEST_PARSE_FAILED.
+                "(ArchiveError,EOFError,ET.ParseError,LookupError,NotImplementedError,"
                 "ValueError,zipfile.BadZipFile,zlib.error)",
                 # v0.2.619: _decode's candidate loop degrades malformed codec
                 # names (embedded NUL from a hostile Content-Type charset)
@@ -22138,7 +22138,7 @@ class TestResidualGuards(unittest.TestCase):
             "export.py": ["ValueError", "StoreError"],  # Invalid answer export format.
             # +1: _decode's binary guard (INGEST_BINARY) — v0.2.673.
             # +11: DOCX ZIP/XML limits, package structure, and encrypted input.
-            "ingest.py": ["IngestError"] * 43 + ["zlib.error", "RE-RAISE", "RE-RAISE"],
+            "ingest.py": ["IngestError"] * 46 + ["zlib.error", "RE-RAISE", "RE-RAISE"],
             "archive.py": ["ArchiveError"] * 32,  # Includes the EPUB SVG root guard.
             "ocr.py": ["OCRError"] * 10 + ["first_error(ref)"],
              # +2: pdf_to_text's page-count + extracted-text bounds —
