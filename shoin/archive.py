@@ -177,13 +177,15 @@ def _diagram_text(
 
 
 def _chart_text(
-    pkg: _Package, slide: str, root: ET.Element, links: dict[str, ET.Element], drawing: str,
+    pkg: _Package, owner: str, root: ET.Element, links: dict[str, ET.Element] | None, drawing: str,
 ) -> Iterator[str]:
     transitional = "http://schemas.openxmlformats.org/drawingml/2006/chart"
     strict = "http://purl.oclc.org/ooxml/drawingml/chart"
     chart = "{" + (strict if "purl.oclc.org" in drawing else transitional) + "}"
     for ref in root.iterfind(f".//{drawing}graphicData/{chart}chart"):
-        part = _related(_link(links, ref), slide, "chart")
+        if links is None:
+            links = _relationships(pkg, owner)
+        part = _related(_link(links, ref), owner, "chart")
         space = pkg.xml(part)
         ns = _ns(space, "chartSpace", transitional, strict)
         yield from _drawing_text(space, drawing)
@@ -287,6 +289,19 @@ def _date_cell(value: str, epoch: int, date_1904: bool) -> str:
     return f"{day_date.year}年{day_date.month}月{day_date.day}日"
 
 
+def _sheet_chart_text(pkg: _Package, sheet: str, root: ET.Element, ns: str) -> Iterator[str]:
+    drawing = (
+        "{http://purl.oclc.org/ooxml/drawingml/main}" if "purl.oclc.org" in ns
+        else "{http://schemas.openxmlformats.org/drawingml/2006/main}"
+    )
+    for ref in root.iterfind(ns + "drawing"):
+        part = _related(_link(_relationships(pkg, sheet), ref), sheet, "drawing")
+        contents = pkg.xml(part)
+        _ns(contents, "wsDr", "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing",
+            "http://purl.oclc.org/ooxml/drawingml/spreadsheetDrawing")
+        yield from _chart_text(pkg, part, contents, None, drawing)
+
+
 def _sheets(pkg: _Package) -> Iterator[str]:
     part = _find_related(_relationships(pkg, ""), "", "officeDocument", required=True)
     workbook = pkg.xml(part)
@@ -312,12 +327,15 @@ def _sheets(pkg: _Package) -> Iterator[str]:
             raise ArchiveError("missing sheet name")
         rel = _link(links, sheet)
         if rel.get("Type") in (_REL + "/chartsheet", _STRICT_REL + "/chartsheet"):
-            chart = pkg.xml(_related(rel, part, "chartsheet"))
+            sheet_part = _related(rel, part, "chartsheet")
+            chart = pkg.xml(sheet_part)
             if chart.tag != ns + "chartsheet":
                 raise ArchiveError("invalid chart sheet member")
             yield name
+            yield from _sheet_chart_text(pkg, sheet_part, chart, ns)
             continue
-        root = pkg.xml(_related(rel, part, "worksheet"))
+        sheet_part = _related(rel, part, "worksheet")
+        root = pkg.xml(sheet_part)
         if root.tag != ns + "worksheet":
             raise ArchiveError("invalid worksheet member")
         yield name
@@ -337,6 +355,7 @@ def _sheets(pkg: _Package) -> Iterator[str]:
             if value:
                 ref = cell.get("r")
                 yield f"{ref}: {value}" if ref else value
+        yield from _sheet_chart_text(pkg, sheet_part, root, ns)
 
 
 def _epub_font_obfuscation_only(
