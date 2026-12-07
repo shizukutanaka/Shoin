@@ -17,6 +17,7 @@ import ssl
 import urllib.parse
 import zipfile
 import zlib
+from bisect import bisect_right
 from collections import Counter, deque
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -383,9 +384,10 @@ def _comment_spans(html: str) -> list[tuple[int, int]]:
 
 def _live(html: str, pos: int, spans: list[tuple[int, int]]) -> bool:
     """True when pos fires as markup — outside tags and outside comments."""
-    return _outside_tag(html, pos) and not any(
-        s <= pos < e for s, e in spans
-    )
+    if not _outside_tag(html, pos):
+        return False
+    previous = bisect_right(spans, (pos, len(html))) - 1
+    return previous < 0 or pos >= spans[previous][1]
 
 
 def html_to_text(html: str) -> tuple[str, str]:
