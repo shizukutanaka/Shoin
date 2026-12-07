@@ -97,11 +97,11 @@ class TestOCR(unittest.TestCase):
         ):
             file = Path(temp) / "点検.pdf"
             file.write_bytes(b"test pdf")
-            pages.return_value = ([(1, "避難経路"), (2, "")], 0)
+            pages.return_value = ([(1, "避難経路"), (2, "")], 0, [])
             extracted = extract_file(file)
             self.assertEqual((extracted.text, extracted.pages_failed), ("避難経路", 1))
             self.assertEqual(extracted.sections, (("Page 1", "避難経路"),))
-            pages.return_value = ([(1, "")], 0)
+            pages.return_value = ([(1, "")], 0, [])
             with self.assertRaises(IngestError) as raised:
                 extract_file(file)
             self.assertEqual(raised.exception.code, "INGEST_OCR_SETUP")
@@ -128,7 +128,7 @@ class TestOCR(unittest.TestCase):
         with TemporaryDirectory() as temp, patch("shoin.ingest._pdf_pages") as pages:
             file = Path(temp) / "点検.pdf"
             file.write_bytes(b"test pdf")
-            pages.return_value = ([(n, "") for n in range(1, 24)], 0)
+            pages.return_value = ([(n, "") for n in range(1, 24)], 0, [])
             with patch("shoin.ocr.subprocess.run", side_effect=fake_ocr) as run:
                 extracted = extract_file(file)
                 self.assertEqual((len(extracted.sections), extracted.pages_failed), (20, 3))

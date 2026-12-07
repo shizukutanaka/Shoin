@@ -2,12 +2,20 @@ import unittest
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 from pypdf import PdfWriter
-from pypdf.generic import ArrayObject, DecodedStreamObject, DictionaryObject, NameObject
+from pypdf.generic import (
+    ArrayObject,
+    DecodedStreamObject,
+    DictionaryObject,
+    NameObject,
+    NumberObject,
+)
 
 from shoin.citation import make_report
 from shoin.ingest import extract_file, pdf_to_text
+from shoin.ocr import OCRError
 from shoin.pipeline import index_source
 from shoin.qa import build_context
 from shoin.search import retrieve
@@ -16,7 +24,10 @@ from shoin.store import Store
 _HEADER = "Regional Emergency Response and Evacuation Plan"
 
 
-def _pdf(pages: list[list[tuple[int, str]]], *, japanese: bool = False) -> bytes:
+def _pdf(
+    pages: list[list[tuple[int, str]]], *,
+    japanese: bool = False, scanned: frozenset[int] = frozenset(),
+) -> bytes:
     writer = PdfWriter()
     fonts = DictionaryObject({
         NameObject("/F1"): DictionaryObject({
@@ -41,13 +52,31 @@ def _pdf(pages: list[list[tuple[int, str]]], *, japanese: bool = False) -> bytes
     def encoded(line: str) -> str:
         return f"<{line.encode('utf-16-be').hex()}>" if japanese else f"({line})"
 
-    for rows in pages:
+    for number, rows in enumerate(pages, 1):
         page = writer.add_blank_page(612, 792)
-        page[NameObject("/Resources")] = DictionaryObject({NameObject("/Font"): fonts})
+        resources = DictionaryObject({NameObject("/Font"): fonts})
+        page[NameObject("/Resources")] = resources
+        commands = []
+        if number in scanned:
+            image = DecodedStreamObject()
+            image.update({
+                NameObject("/Type"): NameObject("/XObject"),
+                NameObject("/Subtype"): NameObject("/Image"),
+                NameObject("/Width"): NumberObject(1),
+                NameObject("/Height"): NumberObject(1),
+                NameObject("/BitsPerComponent"): NumberObject(8),
+                NameObject("/ColorSpace"): NameObject("/DeviceGray"),
+            })
+            image.set_data(b"\xff")
+            resources[NameObject("/XObject")] = DictionaryObject({
+                NameObject("/Scan"): writer._add_object(image),
+            })
+            commands.append("q 612 0 0 792 0 0 cm /Scan Do Q")
         stream = DecodedStreamObject()
-        stream.set_data("\n".join(
+        commands.extend(
             f"BT /F1 10 Tf 54 {y} Td {encoded(line)} Tj ET" for y, line in rows
-        ).encode("ascii"))
+        )
+        stream.set_data("\n".join(commands).encode("ascii"))
         page[NameObject("/Contents")] = writer._add_object(stream)
     with BytesIO() as output:
         writer.write(output)
@@ -55,6 +84,30 @@ def _pdf(pages: list[list[tuple[int, str]]], *, japanese: bool = False) -> bytes
 
 
 class TestPdfMargins(unittest.TestCase):
+    def test_numbered_scan_uses_ocr_and_retains_page_label_without_tools(self) -> None:
+        body = "指定避難先は中央公民館です。"
+        data = _pdf(
+            [[(24, "1")], [(600, "2")], [(24, "3")], [(24, "Room 4")]],
+            scanned=frozenset({1, 2, 4}),
+        )
+        with TemporaryDirectory() as folder, Store(":memory:") as store:
+            path = Path(folder) / "避難手順.pdf"
+            path.write_bytes(data)
+            self.assertEqual(pdf_to_text(data), ("1\n\n2\n\n3\n\nRoom 4", 0))
+            nb = store.create_notebook("防災")
+            with patch("shoin.ingest.scan", return_value={1: body}) as scan:
+                result = index_source(store, nb.id, str(path))
+            scan.assert_called_once_with(data, "pdf", pages=[1])
+            self.assertEqual(result.pages_failed, 0)
+            [hit] = retrieve(store, nb.id, "中央公民館", k=1)
+            self.assertEqual(hit.text, body)
+            self.assertTrue(hit.context.endswith(" > Page 1 (OCR)"))
+
+            with patch("shoin.ingest.scan", side_effect=OCRError("INGEST_OCR_SETUP", "offline")):
+                extracted = extract_file(path)
+            self.assertEqual(extracted.sections[0], ("Page 1", "1"))
+            self.assertEqual(extracted.pages_failed, 1)
+
     def test_native_japanese_pdf_citations_keep_page_boundaries(self) -> None:
         first = "各部署で緊急連絡先を確認します。"
         second = "指定避難先は中央公民館です。"
