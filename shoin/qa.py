@@ -33,7 +33,7 @@ from .config import (
 )
 from .llm import LLMError, Message
 from .log import emit, one_line
-from .search import _ASCII_STOPWORDS, Hit, query_terms, retrieve, retrieve_multi
+from .search import _ASCII_STOPWORDS, Hit, query_terms, retrieve, retrieve_multi, strip_neg_terms
 from .store import Store, StoreError, page_chunk_context
 
 CONTEXT_TOKENS = 2400  # lightweight-LLM friendly context budget: the TOTAL prompt
@@ -927,18 +927,27 @@ def retrieve_for_question(
     return retrieve_prepared(store, notebook_id, queries, vecs, k=k, source_ids=source_ids)
 
 
-def _degraded_text(hits: list[Hit]) -> str:
+def _degraded_text(hits: list[Hit], *, query: str = "") -> str:
     # Enumerate unique sources (first-seen order), not individual hits, so S-numbers
     # match build_context's per-source assignment.  If hits[0] and hits[1] are both
     # from the same source, enumerating hits would emit [S2] for a second chunk of
     # source 0 — but context.source_titles[1] (S2 in make_report) is a different source.
     seen: set[int] = set()
     lines: list[str] = []
+    terms = _excerpt_terms(strip_neg_terms(query))
+    excerpt_chars = 120
+    lead_in = excerpt_chars // 5
     for h in hits:
         if h.source_id in seen:
             continue
         seen.add(h.source_id)
-        lines.append(f"[S{len(seen)}] …{h.text[:120]}")
+        match = terms.search(h.text) if terms else None
+        start = (
+            match.start() - lead_in
+            if match is not None and match.start() > excerpt_chars - lead_in
+            else 0
+        )
+        lines.append(f"[S{len(seen)}] …{h.text[start:start + excerpt_chars]}")
         if len(seen) >= 3:
             break
     return _t("degraded_prefix") + "\n".join(lines)
@@ -1054,7 +1063,7 @@ def ask(
                 if getattr(llm, "last_finish_reason", None) == "length":
                     answer.report["truncated"] = True
             except LLMError:
-                text = _degraded_text(context.hits)
+                text = _degraded_text(context.hits, query=retrieval_q)
                 report = make_report(
                     text,
                     context.source_titles,

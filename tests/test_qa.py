@@ -427,6 +427,24 @@ class TestAsk(unittest.TestCase):
                     self.assertEqual(answer.report["cited"], expected)
                     self.assertEqual(answer.report["invalid"], [])
 
+    def test_degraded_answer_shows_japanese_match_late_in_chunk(self) -> None:
+        prefix = "夜間は静かに移動し、係員の誘導に従ってください。" * 7
+        passage = "非常用発電機の鍵は防災室にあります。"
+        with Store() as store:
+            nb = store.create_notebook("停電時の手順").id
+            store.update_notebook_settings(nb, {"source_text_tokens": 64})
+            source = store.add_source(nb, "txt", "停電手順", "停電手順.txt", "test")
+            store.add_chunks(source.id, [prefix + passage])
+            answer = ask(store, FakeLLM(chat_error=True), nb, "非常用発電機の鍵", persist=False)
+            self.assertTrue(answer.degraded)
+            self.assertIn(passage, answer.hits[0].text)
+            _, excerpt = answer.text.split("[S1] …", 1)
+            self.assertIn(passage, excerpt)
+            self.assertIn(excerpt, prefix + passage)
+            self.assertLessEqual(len(excerpt), 120)
+            self.assertIn(passage, answer.report["source_excerpts"]["S1"])
+            self.assertEqual(answer.report["invalid"], [])
+
     def test_degraded_response_citations_extract_correctly(self) -> None:
         """Degraded response text must use valid [S#] numbers so citations extract properly.
 
