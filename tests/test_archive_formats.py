@@ -230,6 +230,50 @@ def _epub_with_chapter(chapter: bytes) -> bytes:
 
 
 class TestArchiveFormats(unittest.TestCase):
+    def test_pptx_import_indexes_japanese_smartart(self) -> None:
+        diagram = "http://schemas.openxmlformats.org/drawingml/2006/diagram"
+        passage = "非常用発電機の鍵は防災室にあります。"
+        pptx = _zip({
+            "_rels/.rels": _rels(("office", "officeDocument", "ppt/presentation.xml")),
+            "ppt/presentation.xml": (
+                f'<p:presentation xmlns:p="{_PPT}" xmlns:r="{_REL}"><p:sldIdLst>'
+                '<p:sldId id="256" r:id="slide"/></p:sldIdLst></p:presentation>'
+            ),
+            "ppt/_rels/presentation.xml.rels": _rels(("slide", "slide", "slides/slide1.xml")),
+            "ppt/slides/slide1.xml": (
+                f'<p:sld xmlns:p="{_PPT}" xmlns:a="{_DRAWING}" xmlns:dgm="{diagram}" '
+                f'xmlns:r="{_REL}"><p:cSld><p:spTree>'
+                '<p:sp><p:txBody><a:p><a:r><a:t>停電時の手順</a:t></a:r></a:p></p:txBody></p:sp>'
+                f'<p:graphicFrame><a:graphic><a:graphicData uri="{diagram}">'
+                '<dgm:relIds r:dm="nodes"/></a:graphicData></a:graphic></p:graphicFrame>'
+                '</p:spTree></p:cSld></p:sld>'
+            ),
+            "ppt/slides/_rels/slide1.xml.rels": _rels(
+                ("nodes", "diagramData", "../diagrams/data1.xml"),
+            ),
+            "ppt/diagrams/data1.xml": (
+                f'<dgm:dataModel xmlns:dgm="{diagram}" xmlns:a="{_DRAWING}"><dgm:ptLst>'
+                '<dgm:pt modelId="1"><dgm:t><a:p>'
+                f'<a:r><a:t>{passage}</a:t></a:r></a:p></dgm:t></dgm:pt>'
+                '<dgm:pt modelId="2"><dgm:prSet phldr="1"/><dgm:t><a:p><a:r>'
+                '<a:t>ここに文字を入力</a:t></a:r></a:p></dgm:t></dgm:pt>'
+                '</dgm:ptLst></dgm:dataModel>'
+            ),
+        })
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "停電手順.pptx"
+            path.write_bytes(pptx)
+            db = str(Path(tmp) / "index.sqlite3")
+            with Store(db) as store:
+                nb = store.create_notebook("停電時手順").id
+            with redirect_stdout(StringIO()):
+                self.assertEqual(main(["--db", db, "add", str(nb), str(path)], _NoEmbed()), 0)
+            with Store(db) as store:
+                hits = retrieve(store, nb, "非常用発電機の鍵", k=1)
+            self.assertEqual(len(hits), 1)
+            self.assertIn(passage, hits[0].text)
+            self.assertEqual(extract_file(path).text, f"停電時の手順\n\n{passage}")
+
     def test_epub_xml_declared_legacy_japanese_chapters_are_readable(self) -> None:
         passage = "夜間の受付は管理室です。"
         for encoding, declared in (
