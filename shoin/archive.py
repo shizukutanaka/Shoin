@@ -289,7 +289,7 @@ def _date_cell(value: str, epoch: int, date_1904: bool) -> str:
     return f"{day_date.year}年{day_date.month}月{day_date.day}日"
 
 
-def _sheet_chart_text(pkg: _Package, sheet: str, root: ET.Element, ns: str) -> Iterator[str]:
+def _sheet_drawing_text(pkg: _Package, sheet: str, root: ET.Element, ns: str) -> Iterator[str]:
     drawing = (
         "{http://purl.oclc.org/ooxml/drawingml/main}" if "purl.oclc.org" in ns
         else "{http://schemas.openxmlformats.org/drawingml/2006/main}"
@@ -297,8 +297,12 @@ def _sheet_chart_text(pkg: _Package, sheet: str, root: ET.Element, ns: str) -> I
     for ref in root.iterfind(ns + "drawing"):
         part = _related(_link(_relationships(pkg, sheet), ref), sheet, "drawing")
         contents = pkg.xml(part)
-        _ns(contents, "wsDr", "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing",
-            "http://purl.oclc.org/ooxml/drawingml/spreadsheetDrawing")
+        xdr = _ns(
+            contents, "wsDr", "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing",
+            "http://purl.oclc.org/ooxml/drawingml/spreadsheetDrawing",
+        )
+        for body in contents.iterfind(f".//{xdr}sp/{xdr}txBody"):
+            yield from _drawing_text(body, drawing)
         yield from _chart_text(pkg, part, contents, None, drawing)
 
 
@@ -332,7 +336,7 @@ def _sheets(pkg: _Package) -> Iterator[str]:
             if chart.tag != ns + "chartsheet":
                 raise ArchiveError("invalid chart sheet member")
             yield name
-            yield from _sheet_chart_text(pkg, sheet_part, chart, ns)
+            yield from _sheet_drawing_text(pkg, sheet_part, chart, ns)
             continue
         sheet_part = _related(rel, part, "worksheet")
         root = pkg.xml(sheet_part)
@@ -355,7 +359,7 @@ def _sheets(pkg: _Package) -> Iterator[str]:
             if value:
                 ref = cell.get("r")
                 yield f"{ref}: {value}" if ref else value
-        yield from _sheet_chart_text(pkg, sheet_part, root, ns)
+        yield from _sheet_drawing_text(pkg, sheet_part, root, ns)
 
 
 def _epub_font_obfuscation_only(
