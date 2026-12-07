@@ -528,9 +528,25 @@ def _pdf_footer_key(text: str, number: int, total: int) -> tuple[str, bool]:
 def _pdf_has_raster_image(page: Any) -> bool:
     from pypdf.errors import PdfReadError
 
+    pending = [page]
+    seen: set[int] = set()
     try:
-        images = page["/Resources"]["/XObject"]
-        return any(obj.get_object().get("/Subtype") == "/Image" for obj in images.values())
+        while pending:
+            resources = pending.pop().get("/Resources")
+            if resources is None:
+                continue
+            xobjects = resources.get_object().get("/XObject")
+            if xobjects is None:
+                continue
+            for ref in xobjects.get_object().values():
+                obj = ref.get_object()
+                subtype = obj.get("/Subtype")
+                if subtype == "/Image":
+                    return True
+                if subtype == "/Form" and id(obj) not in seen:
+                    seen.add(id(obj))
+                    pending.append(obj)
+        return False
     except (
         AttributeError, IndexError, KeyError, PdfReadError, RecursionError, TypeError, ValueError,
     ):
