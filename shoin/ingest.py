@@ -478,7 +478,7 @@ def _pdf_page_text(page: Any) -> tuple[str, str, str]:
 
     raw: str = page.extract_text(visitor_text=visit) or ""
     text = raw.strip()
-    if len(first) < 2 or text.count("\n") < 2:
+    if not first:
         return raw, "", ""
     try:
         if page.rotation != 0:
@@ -488,6 +488,12 @@ def _pdf_page_text(page: Any) -> tuple[str, str, str]:
         return raw, "", ""
     margin = min(36.0, (high - low) / 20)
     if margin <= 0:
+        return raw, "", ""
+    if len(first) == 1:
+        fragment, y = first[0]
+        if text == fragment and len(text) <= 120 and y is not None and low <= y <= low + margin:
+            return raw, "", text
+    if len(first) < 2 or text.count("\n") < 2:
         return raw, "", ""
 
     def candidate(
@@ -517,13 +523,25 @@ def _pdf_footer_key(text: str, number: int, total: int) -> tuple[str, bool]:
     return text, False
 
 
+def _pdf_has_raster_image(page: Any) -> bool:
+    from pypdf.errors import PdfReadError
+
+    try:
+        images = page["/Resources"]["/XObject"]
+        return any(obj.get_object().get("/Subtype") == "/Image" for obj in images.values())
+    except (
+        AttributeError, IndexError, KeyError, PdfReadError, RecursionError, TypeError, ValueError,
+    ):
+        return False
+
+
 def pdf_to_text(data: bytes) -> tuple[str, int]:
     """Extract native PDF text and count unreadable pages, without running OCR."""
-    pages, failed = _pdf_pages(data)
+    pages, failed, _ = _pdf_pages(data)
     return "\n\n".join(text for _, text in pages if text), failed
 
 
-def _pdf_pages(data: bytes) -> tuple[list[tuple[int, str]], int]:
+def _pdf_pages(data: bytes) -> tuple[list[tuple[int, str]], int, list[int]]:
     """Extract text per page, tolerating per-page failures.
 
     Discretionary hyphens are removed within each page; hard hyphens remain.
@@ -531,7 +549,8 @@ def _pdf_pages(data: bytes) -> tuple[list[tuple[int, str]], int]:
     Returns (numbered page text, n_failed_pages): pages whose extract_text() raised are
     dropped — a malformed content stream on one page must not discard the
     rest — but the caller learns HOW MANY were lost so it can warn instead
-    of silently indexing a partial document."""
+    of silently indexing a partial document. Also return page numbers for
+    raster pages whose only native text is their bottom-margin page label."""
     try:
         from pypdf import PdfReader
     except ImportError as exc:  # pragma: no cover - environment dependent
@@ -572,11 +591,13 @@ def _pdf_pages(data: bytes) -> tuple[list[tuple[int, str]], int]:
             f"PDF has {n_pages} pages (max {MAX_PDF_PAGES})",
         )
     pages: list[tuple[int, str, str, tuple[str, bool]]] = []
+    numbered_scans: list[int] = []
     n_failed = 0
     total = 0
     for i in range(n_pages):
         try:
-            raw, header, footer_line = _pdf_page_text(page_seq[i])
+            page = page_seq[i]
+            raw, header, footer_line = _pdf_page_text(page)
         except Exception:
             n_failed += 1
             continue
@@ -587,7 +608,13 @@ def _pdf_pages(data: bytes) -> tuple[list[tuple[int, str]], int]:
                 "extracted PDF text exceeds"
                 f" {MAX_EXTRACT_CHARS // (1024 * 1024)}MB limit",
             )
-        pages.append((i + 1, raw.strip(), header, _pdf_footer_key(footer_line, i + 1, n_pages)))
+        text = raw.strip()
+        footer = _pdf_footer_key(footer_line, i + 1, n_pages)
+        if footer_line and text == footer_line:
+            if footer == ("", True) and _pdf_has_raster_image(page):
+                numbered_scans.append(i + 1)
+            footer = ("", False)
+        pages.append((i + 1, text, header, footer))
     min_repeat = max(4, (n_pages * 3 + 3) // 4)
     headers = Counter(header for _, _, header, _ in pages if header)
     footers = Counter(footer for _, _, _, footer in pages if footer != ("", False))
@@ -601,7 +628,7 @@ def _pdf_pages(data: bytes) -> tuple[list[tuple[int, str]], int]:
         text = _PDF_SOFT_HYPHEN.sub("", text).strip()
         if text or not had_text:
             cleaned.append((number, text))
-    return cleaned, n_failed
+    return cleaned, n_failed, numbered_scans
 
 
 def _ocr_sections(
@@ -610,17 +637,17 @@ def _ocr_sections(
     if kind != "pdf":
         text = scan(data, kind).get(1, "")
         return ((("Page 1 (OCR)", text),) if text else ()), 0
-    pages, failed = _pdf_pages(data)
-    blanks = [number for number, text in pages if not text]
-    if not blanks:
+    pages, failed, numbered_scans = _pdf_pages(data)
+    targets = [number for number, text in pages if not text] + numbered_scans
+    if not targets:
         return tuple((f"Page {number}", text) for number, text in pages), failed
     try:
-        scanned = scan(data, kind, pages=blanks)
+        scanned = scan(data, kind, pages=targets)
     except OCRError:
         if not any(text for _, text in pages):
             raise
         scanned = {}
-    failed += len(blanks) - len(scanned)
+    failed += len(targets) - len(scanned)
     return tuple(
         (f"Page {number} (OCR)", scanned[number]) if number in scanned
         else (f"Page {number}", text)

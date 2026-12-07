@@ -21801,6 +21801,9 @@ class TestResidualGuards(unittest.TestCase):
                 "(LookupError,ValueError)",
                 # Unreadable PDF geometry leaves the extracted page intact.
                 "(AttributeError,IndexError,KeyError,TypeError,ValueError)",
+                # Unreadable image resources leave native text intact.
+                "(AttributeError,IndexError,KeyError,PdfReadError,"
+                "RecursionError,TypeError,ValueError)",
                 "Exception", "Exception", "Exception", "Exception",
                 "ImportError",
                 "OSError",
@@ -21967,7 +21970,7 @@ class TestResidualGuards(unittest.TestCase):
             # config.py +2: endpoint_is_external's probes degrade to a
             # verdict (v0.2.674) — unparseable URL → local (cannot
             # transmit = not a leak); non-IP hostname → external.
-            "config.py": 9, "evaluate.py": 1, "export.py": 1, "ingest.py": 1,
+            "config.py": 9, "evaluate.py": 1, "export.py": 1, "ingest.py": 2,
             "llm.py": 2,
             # log.py +1: emit()'s stderr-write guard — logging must never
             # break the operation it reports (v0.2.652).
