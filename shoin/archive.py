@@ -19,6 +19,9 @@ _REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 _STRICT_REL = "http://purl.oclc.org/ooxml/officeDocument/relationships"
 _CONTAINER = "{urn:oasis:names:tc:opendocument:xmlns:container}"
 _OPF = "{http://www.idpf.org/2007/opf}"
+_SVG = "{http://www.w3.org/2000/svg}"
+_EPUB_HTML_TYPES = frozenset({"application/xhtml+xml", "text/html"})
+_EPUB_SVG_TYPES = frozenset({"image/svg+xml"})
 _XLSX_BUILTIN_DATES = frozenset({"14", "15", "16", "17"})
 _XLSX_CUSTOM_DATES = frozenset({
     "yyyy/mm/dd", "yyyy/m/d", "yyyy-mm-dd", "yyyy-m-d", "yy/mm/dd", "yy/m/d",
@@ -370,8 +373,46 @@ def _epub_font_obfuscation_only(
     return True
 
 
-def _epub_html_item(
+def _svg_text_content(root: ET.Element) -> str:
+    inline = {_SVG + "tspan", _SVG + "textPath", _SVG + "a"}
+    parts = [root.text or ""]
+    pending = [(iter(root), "")]
+    while pending:
+        children, tail = pending[-1]
+        node = next(children, None)
+        if node is None:
+            pending.pop()
+            parts.append(tail)
+        elif node.tag in inline and node.get("display") != "none":
+            parts.append(node.text or "")
+            pending.append((iter(node), node.tail or ""))
+        else:
+            parts.append(node.tail or "")
+    return "".join(parts).strip()
+
+
+def _svg_page_text(root: ET.Element) -> Iterator[str]:
+    if root.tag != _SVG + "svg":
+        raise ArchiveError("invalid EPUB SVG document")
+    containers = {_SVG + "svg", _SVG + "g", _SVG + "a"}
+    pending = [iter((root,))]
+    while pending:
+        node = next(pending[-1], None)
+        if node is None:
+            pending.pop()
+        elif node.get("display") == "none":
+            continue
+        elif node.tag == _SVG + "text":
+            text = _svg_text_content(node)
+            if text:
+                yield text
+        elif node.tag in containers:
+            pending.append(iter(node))
+
+
+def _epub_spine_item(
     items: dict[str, ET.Element], item_id: str, resolved: dict[str, ET.Element | None],
+    media_types: frozenset[str],
 ) -> ET.Element | None:
     visited: set[str] = set()
     chapter = None
@@ -383,7 +424,7 @@ def _epub_html_item(
         if item is None:
             break
         visited.add(item_id)
-        if item.get("media-type") in ("application/xhtml+xml", "text/html"):
+        if item.get("media-type") in media_types:
             chapter = item
             break
         item_id = item.get("fallback", "")
@@ -408,14 +449,19 @@ def _chapters(pkg: _Package, chapter_text: Callable[[bytes], str]) -> Iterator[s
         pkg, part, manifest,
     ):
         raise ArchiveError("EPUB declares protected content", "INGEST_ARCHIVE_ENCRYPTED")
-    resolved: dict[str, ET.Element | None] = {}
+    html_items: dict[str, ET.Element | None] = {}
+    svg_items: dict[str, ET.Element | None] = {}
     for entry in spine.findall(_OPF + "itemref"):
         item_id = entry.get("idref", "")
         if item_id not in items:
             raise ArchiveError("missing EPUB spine item")
-        chapter = _epub_html_item(items, item_id, resolved)
+        chapter = _epub_spine_item(items, item_id, html_items, _EPUB_HTML_TYPES)
         if chapter is not None:
             yield chapter_text(pkg.read(_target(part, chapter.get("href", ""))))
+            continue
+        svg = _epub_spine_item(items, item_id, svg_items, _EPUB_SVG_TYPES)
+        if svg is not None:
+            yield from _svg_page_text(pkg.xml(_target(part, svg.get("href", ""))))
 
 
 def archive_to_text(data: bytes, kind: str, chapter_text: Callable[[bytes], str]) -> str:
