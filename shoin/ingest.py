@@ -711,6 +711,11 @@ _SITE_LOCAL_V6 = ipaddress.ip_network("fec0::/10")
 # explicitly or documentation-only addresses pass the check below.
 _DOCUMENTATION_V6 = ipaddress.ip_network("3fff::/20")
 
+# ORCHIDv2 range (2001:20::/28, RFC 7343). ipaddress reports these as global
+# (is_private/is_reserved are both False), so the range must be named
+# explicitly or cryptographic-identifier addresses pass the check below.
+_ORCHID_V2 = ipaddress.ip_network("2001:20::/28")
+
 
 def _validate_resolved(host: str) -> str:
     """Resolve a host, reject any non-public address, return one validated IP.
@@ -745,6 +750,7 @@ def _validate_resolved(host: str) -> str:
             or ip in _SHARED_ADDRESS_SPACE
             or ip in _SITE_LOCAL_V6
             or ip in _DOCUMENTATION_V6
+            or ip in _ORCHID_V2
         ):
             raise IngestError("INGEST_URL_BLOCKED", f"host resolves to non-public address: {ip}")
         if not chosen:
