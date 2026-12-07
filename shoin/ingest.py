@@ -28,7 +28,7 @@ from types import MappingProxyType
 from typing import Any
 from xml.etree import ElementTree as ET
 
-from .archive import ArchiveError, archive_to_text
+from .archive import ArchiveError, _related, archive_to_text
 from .config import (
     MAX_EXTRACT_CHARS,
     MAX_PDF_PAGES,
@@ -1138,10 +1138,11 @@ _DOCX_NAMESPACES = frozenset({
 })
 _DOCX_PACKAGE_NS = "http://schemas.openxmlformats.org/package/2006"
 _DOCX_MAIN_TYPE = "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"
-_DOCX_MAIN_REL_TYPES = (
-    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument",
-    "http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument",
+_DOCX_REL_NAMESPACES = (
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
+    "http://purl.oclc.org/ooxml/officeDocument/relationships",
 )
+_DOCX_MAIN_REL_TYPES = tuple(uri + "/officeDocument" for uri in _DOCX_REL_NAMESPACES)
 
 
 class _DocxTree(ET.TreeBuilder):
@@ -1149,10 +1150,11 @@ class _DocxTree(ET.TreeBuilder):
         raise IngestError("INGEST_PARSE_FAILED", "DOCX XML must not contain a DTD")
 
 
-def _docx_parts(data: bytes) -> dict[str, ET.Element]:
+def _docx_parts(data: bytes) -> tuple[dict[str, ET.Element], dict[str, list[ET.Element]]]:
     if data.startswith(bytes.fromhex("D0CF11E0A1B11AE1")):
         raise IngestError("INGEST_DOCX_ENCRYPTED", "password-protected or legacy Word file")
     parts: dict[str, ET.Element] = {}
+    margins: dict[str, list[ET.Element]] = {"header": [], "footer": []}
     try:
         with zipfile.ZipFile(BytesIO(data)) as archive:
             entries = archive.infolist()
@@ -1161,31 +1163,55 @@ def _docx_parts(data: bytes) -> dict[str, ET.Element]:
             if any(info.flag_bits & 1 for info in entries):
                 raise IngestError("INGEST_DOCX_ENCRYPTED", "password-protected Word file")
             remaining = MAX_UPLOAD_BYTES
-            for info in entries:
-                if info.filename not in (
-                    "[Content_Types].xml", "_rels/.rels",
-                    "word/document.xml", "word/styles.xml",
-                    "word/footnotes.xml", "word/endnotes.xml",
-                ):
-                    continue
+
+            def read(info: zipfile.ZipInfo, budget: int) -> int:
                 if info.filename in parts or info.compress_type not in (
                     zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED,
                 ):
                     raise IngestError("INGEST_PARSE_FAILED", "invalid DOCX archive entry")
-                if info.file_size > remaining:
+                if info.file_size > budget:
                     raise IngestError("INGEST_FILE_TOO_LARGE", "DOCX XML exceeds 10MB limit")
                 with archive.open(info) as part:
-                    xml = part.read(remaining + 1)
-                remaining -= len(xml)
-                if remaining < 0:
+                    xml = part.read(budget + 1)
+                budget -= len(xml)
+                if budget < 0:
                     raise IngestError("INGEST_FILE_TOO_LARGE", "DOCX XML exceeds 10MB limit")
                 parts[info.filename] = ET.fromstring(xml, parser=ET.XMLParser(target=_DocxTree()))
+                return budget
+
+            for info in entries:
+                if info.filename in (
+                    "[Content_Types].xml", "_rels/.rels",
+                    "word/document.xml", "word/styles.xml",
+                    "word/footnotes.xml", "word/endnotes.xml",
+                ):
+                    remaining = read(info, remaining)
+            doc = parts.get("word/document.xml")
+            if doc is not None and _docx_has_main_part(parts):
+                ns = doc.tag.removesuffix("document")
+                refs = list(_docx_section_refs(doc, ns)) if ns in _DOCX_NAMESPACES else []
+                if refs:
+                    rels_path = "word/_rels/document.xml.rels"
+                    for info in entries:
+                        if info.filename == rels_path:
+                            remaining = read(info, remaining)
+                    targets = _docx_margin_targets(parts.get(rels_path), refs)
+                    for info in entries:
+                        if info.filename in targets:
+                            remaining = read(info, remaining)
+                    for part, kind in targets.items():
+                        root = parts.get(part)
+                        if root is None or root.tag != ns + ("hdr" if kind == "header" else "ftr"):
+                            raise IngestError(
+                                "INGEST_PARSE_FAILED", f"missing or invalid Word {kind}",
+                            )
+                        margins[kind].append(root)
     except (
         zipfile.BadZipFile, zlib.error, EOFError, ET.ParseError,
-        LookupError, NotImplementedError, ValueError,
+        LookupError, NotImplementedError, ValueError, ArchiveError,
     ) as exc:
         raise IngestError("INGEST_PARSE_FAILED", "invalid Word document") from exc
-    return parts
+    return parts, margins
 
 
 def _docx_has_main_part(parts: dict[str, ET.Element]) -> bool:
@@ -1223,6 +1249,43 @@ def _docx_elements(root: ET.Element, stop: str, ns: str) -> Iterator[ET.Element]
             yield element
             if element.tag != stop and len(element):
                 pending.append(iter(element))
+
+
+def _docx_section_refs(doc: ET.Element, ns: str) -> Iterator[tuple[str, str]]:
+    def references(section: ET.Element) -> Iterator[tuple[str, str]]:
+        for child in section:
+            for kind in ("header", "footer"):
+                if child.tag == ns + kind + "Reference":
+                    ids = (child.get("{" + uri + "}id", "") for uri in _DOCX_REL_NAMESPACES)
+                    yield kind, next((ident for ident in ids if ident), "")
+
+    for body in doc.iterfind(ns + "body"):
+        for paragraph in _docx_elements(body, ns + "p", ns):
+            if paragraph.tag == ns + "p":
+                for section in paragraph.iterfind(f"{ns}pPr/{ns}sectPr"):
+                    yield from references(section)
+        for section in body.iterfind(ns + "sectPr"):
+            yield from references(section)
+
+
+def _docx_margin_targets(
+    root: ET.Element | None, refs: list[tuple[str, str]],
+) -> dict[str, str]:
+    rel_ns = "{" + _DOCX_PACKAGE_NS + "/relationships}"
+    rows = root.findall(rel_ns + "Relationship") if root is not None else []
+    links = {row.get("Id", ""): row for row in rows}
+    if (
+        root is None or root.tag != rel_ns + "Relationships"
+        or "" in links or len(links) != len(rows)
+    ):
+        raise IngestError("INGEST_PARSE_FAILED", "missing or invalid Word document relationships")
+    targets = {}
+    for kind, ident in dict.fromkeys(refs):
+        link = links.get(ident)
+        if link is None:
+            raise IngestError("INGEST_PARSE_FAILED", f"missing Word {kind} relationship")
+        targets[_related(link, "word/document.xml", kind)] = kind
+    return targets
 
 
 def _docx_outline(properties: ET.Element, ns: str) -> int | None:
@@ -1271,7 +1334,7 @@ def _docx_paragraphs(
 
 
 def _docx_to_text(data: bytes) -> str:
-    parts = _docx_parts(data)
+    parts, margins = _docx_parts(data)
     doc = parts.get("word/document.xml")
     if doc is None or not _docx_has_main_part(parts):
         raise IngestError("INGEST_PARSE_FAILED", "missing or invalid Word document part")
@@ -1309,4 +1372,10 @@ def _docx_to_text(data: bytes) -> str:
             note_blocks.extend(_docx_paragraphs(notes[note_id], ns, styles, {}))
         if note_blocks:
             blocks.extend([f"## {kind.title()}s", *note_blocks])
+    for kind, roots in margins.items():
+        margin_blocks = [
+            block for root in roots for block in _docx_paragraphs(root, ns, styles, {})
+        ]
+        if margin_blocks:
+            blocks.extend([f"## {kind.title()}s", *margin_blocks])
     return "\n\n".join(blocks)

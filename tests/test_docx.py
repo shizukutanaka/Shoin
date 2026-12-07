@@ -77,6 +77,24 @@ def sample_docx() -> bytes:
     )
 
 
+def sample_section_docx() -> bytes:
+    return make_docx(
+        document=f'<w:document xmlns:w="{NS}" xmlns:r="{REL_TYPE}"><w:body>'
+        '<w:p><w:r><w:t>巡回点検の記録は管理課に提出してください。</w:t></w:r></w:p>'
+        '<w:p><w:pPr><w:sectPr><w:headerReference w:type="default" r:id="r2"/>'
+        '</w:sectPr></w:pPr></w:p>'
+        '<w:p><w:r><w:t>夜間の提出は翌朝に確認します。</w:t></w:r></w:p>'
+        '<w:sectPr><w:headerReference w:type="default" r:id="r2"/>'
+        '<w:footerReference w:type="default" r:id="r3"/></w:sectPr></w:body></w:document>',
+        header=f'<w:hdr xmlns:w="{NS}"><w:p><w:r>'
+        '<w:t>非常用発電機の鍵は北口防災室にあります。</w:t></w:r></w:p></w:hdr>',
+        footer=f'<w:ftr xmlns:w="{NS}"><w:p><w:r>'
+        '<w:t>停電時の緊急連絡は守衛室です。</w:t></w:r></w:p></w:ftr>',
+        unused=f'<w:hdr xmlns:w="{NS}"><w:p><w:r>'
+        '<w:t>旧版の鍵は中央倉庫にあります。</w:t></w:r></w:p></w:hdr>',
+    )
+
+
 class CitationReplay(_NoEmbed):
     def chat(self, messages: list[dict[str, str]], temperature: float = 0.2) -> str:
         return "避難経路は北階段です。[S1]"
@@ -142,6 +160,42 @@ class TestDocx(unittest.TestCase):
                 self.assertIn(1, answer.report.get("confirmed", []))
                 self.assertEqual(answer.hits[0].source_id, src.id)
                 self.assertIn("避難経路は北階段です。", answer.hits[0].text)
+
+    def test_section_headers_and_footers_are_searchable_once(self) -> None:
+        header = "非常用発電機の鍵は北口防災室にあります。"
+        footer = "停電時の緊急連絡は守衛室です。"
+        with TemporaryDirectory() as tmp, Store() as store:
+            path = Path(tmp) / "夜間点検手順.docx"
+            path.write_bytes(sample_section_docx())
+            self.assertEqual(extract_file(path).text.split("\n\n"), [
+                "巡回点検の記録は管理課に提出してください。",
+                "夜間の提出は翌朝に確認します。",
+                "## Headers", header, "## Footers", footer,
+            ])
+            nb = store.create_notebook("夜間点検")
+            index_source(store, nb.id, str(path))
+            for query, passage in (("非常用発電機の鍵", header), ("停電時の緊急連絡", footer)):
+                with self.subTest(query=query):
+                    answer = ask(store, _NoEmbed(), nb.id, query, k=1, persist=False)
+                    self.assertIn("[S1]", answer.text)
+                    self.assertIn(passage, answer.text)
+                    self.assertNotIn("中央倉庫", answer.text)
+
+    def test_docx_section_rejects_external_header_relationship(self) -> None:
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "夜間点検手順.docx"
+            with ZipFile(BytesIO(sample_section_docx())) as source, ZipFile(path, "w") as target:
+                for name in source.namelist():
+                    data = source.read(name)
+                    if name == "word/_rels/document.xml.rels":
+                        data = data.replace(
+                            b'Target="header.xml"',
+                            b'Target="https://example.test/header.xml" TargetMode="External"',
+                        )
+                    target.writestr(name, data)
+            with self.assertRaises(IngestError) as raised:
+                extract_file(path)
+            self.assertEqual(raised.exception.code, "INGEST_PARSE_FAILED")
 
     def test_docx_invalid_parts_and_dtd_are_rejected(self) -> None:
         incomplete_package = BytesIO()
