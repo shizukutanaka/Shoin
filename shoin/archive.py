@@ -10,6 +10,7 @@ import zlib
 from collections.abc import Callable, Iterator
 from datetime import date
 from decimal import Decimal, InvalidOperation, localcontext
+from functools import partial
 from xml.etree import ElementTree as ET
 
 from .config import MAX_UPLOAD_BYTES
@@ -37,6 +38,7 @@ _EPUB_FONT_TYPES = frozenset({
     "application/vnd.ms-opentype", "application/font-sfnt", "application/font-woff",
     "application/x-font-otf", "application/x-font-ttf",
 })
+_ChapterText = Callable[[bytes, Callable[[str], str]], str]
 
 
 class ArchiveError(Exception):
@@ -491,7 +493,23 @@ def _epub_spine_item(
     return chapter
 
 
-def _chapters(pkg: _Package, chapter_text: Callable[[bytes], str]) -> Iterator[str]:
+def _epub_local_path(base: str, href: str) -> str | None:
+    try:
+        return _target(base, href)
+    except (ArchiveError, ValueError):
+        return None
+
+
+def _epub_svg_image(pkg: _Package, chapter: str, svg_paths: set[str], source: str) -> str:
+    if "#" in source:
+        return ""
+    path = _epub_local_path(chapter, source)
+    if path is None or path not in svg_paths:
+        return ""
+    return "\n".join(_svg_page_text(pkg.xml(path)))
+
+
+def _chapters(pkg: _Package, chapter_text: _ChapterText) -> Iterator[str]:
     container = pkg.xml("META-INF/container.xml")
     ref = container.find(f"{_CONTAINER}rootfiles/{_CONTAINER}rootfile")
     if container.tag != _CONTAINER + "container" or ref is None:
@@ -509,20 +527,25 @@ def _chapters(pkg: _Package, chapter_text: Callable[[bytes], str]) -> Iterator[s
         raise ArchiveError("EPUB declares protected content", "INGEST_ARCHIVE_ENCRYPTED")
     html_items: dict[str, ET.Element | None] = {}
     svg_items: dict[str, ET.Element | None] = {}
+    svg_paths = {
+        path for item in manifest if item.get("media-type") in _EPUB_SVG_TYPES
+        if (path := _epub_local_path(part, item.get("href", ""))) is not None
+    }
     for entry in spine.findall(_OPF + "itemref"):
         item_id = entry.get("idref", "")
         if item_id not in items:
             raise ArchiveError("missing EPUB spine item")
         chapter = _epub_spine_item(items, item_id, html_items, _EPUB_HTML_TYPES)
         if chapter is not None:
-            yield chapter_text(pkg.read(_target(part, chapter.get("href", ""))))
+            path = _target(part, chapter.get("href", ""))
+            yield chapter_text(pkg.read(path), partial(_epub_svg_image, pkg, path, svg_paths))
             continue
         svg = _epub_spine_item(items, item_id, svg_items, _EPUB_SVG_TYPES)
         if svg is not None:
             yield from _svg_page_text(pkg.xml(_target(part, svg.get("href", ""))))
 
 
-def archive_to_text(data: bytes, kind: str, chapter_text: Callable[[bytes], str]) -> str:
+def archive_to_text(data: bytes, kind: str, chapter_text: _ChapterText) -> str:
     if kind in ("pptx", "xlsx") and data.startswith(bytes.fromhex("D0CF11E0A1B11AE1")):
         raise ArchiveError(
             "password-protected or legacy Office document", "INGEST_ARCHIVE_ENCRYPTED",

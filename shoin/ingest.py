@@ -19,7 +19,7 @@ import zipfile
 import zlib
 from bisect import bisect_right
 from collections import Counter, deque
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from io import BytesIO
@@ -223,8 +223,9 @@ class _HTMLText(HTMLParser):
     # documented, tested mechanism for the <title> raw-text fix above.
     RCDATA_CONTENT_ELEMENTS = ("textarea",)  # type: ignore[misc]
 
-    def __init__(self) -> None:
+    def __init__(self, image_text: Callable[[str], str] | None = None) -> None:
         super().__init__(convert_charrefs=True)
+        self._image_text = image_text
         self.parts: list[str] = []
         self.title_parts: list[str] = []
         # Open skip elements by name, innermost last. A bare counter can't
@@ -261,6 +262,16 @@ class _HTMLText(HTMLParser):
             self._in_title = True
         elif tag == "head":
             self._saw_head = True
+        elif (
+            tag == "img" and self._image_text is not None and not self._skip_depth
+            and not self._in_title and self._ruby_annotation is None
+        ):
+            attributes = dict(attrs)
+            source = attributes.get("src")
+            if source and "hidden" not in attributes:
+                text = self._image_text(source)
+                if text:
+                    self.parts.extend(("\n", text, "\n"))
         elif tag in _BLOCK_TAGS:
             if self._in_title:
                 self._in_title = False  # implicit close: block content can't appear inside <title>
@@ -390,7 +401,9 @@ def _live(html: str, pos: int, spans: list[tuple[int, int]]) -> bool:
     return previous < 0 or pos >= spans[previous][1]
 
 
-def html_to_text(html: str) -> tuple[str, str]:
+def html_to_text(
+    html: str, *, image_text: Callable[[str], str] | None = None,
+) -> tuple[str, str]:
     """Return (title, text) extracted from an HTML document."""
     # An unclosed <!-- comment causes stdlib html.parser.HTMLParser to buffer
     # everything from "<!--" through end-of-document and flush it as one
@@ -448,7 +461,7 @@ def html_to_text(html: str) -> tuple[str, str]:
                 # counter returns to zero rather than staying elevated for
                 # the rest of the document.
                 html = html[: gt + 1] + f"</{tag}>" + html[gt + 1 :]
-    parser = _HTMLText()
+    parser = _HTMLText(image_text)
     parser.feed(html)
     raw = "".join(parser.parts)
     lines = [ln.strip() for ln in raw.splitlines()]
@@ -1049,7 +1062,7 @@ def extract_file(path: Path | str) -> Extracted:
     )
 
 
-def _chapter_text(data: bytes) -> str:
+def _chapter_text(data: bytes, image_text: Callable[[str], str]) -> str:
     has_declaration, encoding = _xml_declaration_encoding(data)
     if not has_declaration:
         decoded = _decode_local_html(data)
@@ -1057,7 +1070,7 @@ def _chapter_text(data: bytes) -> str:
         declared = (encoding or "").strip().casefold()
         charset = _JAPANESE_HTML_CODECS.get(declared, encoding) if encoding else None
         decoded = _decode(data, charset)
-    return html_to_text(decoded)[1]
+    return html_to_text(decoded, image_text=image_text)[1]
 
 
 def _charset_from_ctype(ctype: str) -> str | None:
