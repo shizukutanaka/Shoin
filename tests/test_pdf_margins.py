@@ -144,6 +144,36 @@ class TestPdfMargins(unittest.TestCase):
             self.assertEqual(extracted.sections[0], ("Page 1", "1"))
             self.assertEqual(extracted.pages_failed, 1)
 
+    def test_localized_page_labels_route_only_matching_scanned_footers_to_ocr(self) -> None:
+        labels = ("１／５ページ", "２ページ", "３／４ページ", "会議室４", "５ページ")
+        data = _pdf(
+            [[(24, label)] for label in labels], japanese=True, scanned=frozenset({1, 2, 3, 4}),
+        )
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "防災点検報告書.pdf"
+            path.write_bytes(data)
+            self.assertEqual(pdf_to_text(data), ("\n\n".join(labels), 0))
+            scanned = {1: "予備電源は中央倉庫にあります。", 2: "避難経路は北階段です。"}
+            with patch("shoin.ingest.scan", return_value=scanned) as scan:
+                extracted = extract_file(path)
+            scan.assert_called_once_with(data, "pdf", pages=[1, 2])
+            self.assertEqual(extracted.sections, (
+                ("Page 1 (OCR)", scanned[1]),
+                ("Page 2 (OCR)", scanned[2]),
+                ("Page 3", labels[2]),
+                ("Page 4", labels[3]),
+                ("Page 5", labels[4]),
+            ))
+            self.assertEqual(extracted.pages_failed, 0)
+
+            with patch("shoin.ingest.scan", side_effect=OCRError("INGEST_OCR_SETUP", "offline")):
+                extracted = extract_file(path)
+            self.assertEqual(
+                extracted.sections,
+                tuple((f"Page {i}", label) for i, label in enumerate(labels, 1)),
+            )
+            self.assertEqual(extracted.pages_failed, 2)
+
     def test_native_japanese_pdf_citations_keep_page_boundaries(self) -> None:
         first = "各部署で緊急連絡先を確認します。"
         second = "指定避難先は中央公民館です。"

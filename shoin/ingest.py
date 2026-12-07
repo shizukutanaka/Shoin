@@ -458,7 +458,8 @@ def html_to_text(html: str) -> tuple[str, str]:
 
 _PDF_SOFT_HYPHEN = re.compile(r"(?<=\w)\u00ad[ \t]*\r?\n[ \t]*(?=\w)|\u00ad")
 _PDF_PAGE_LABEL = re.compile(
-    r"(?:(.*?\|)\s*)?(?:page\s+)?([0-9]+)(?:\s*(?:of|/)\s*([0-9]+))?", re.I
+    r"(?:(.*?\|)\s*)?(?:page\s+)?([0-9０-９]+)"
+    r"(?:\s*(?:of|[/／])\s*([0-9０-９]+))?(?:\s*ページ)?", re.I
 )
 
 
