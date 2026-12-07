@@ -20,6 +20,7 @@ _PPT = "http://schemas.openxmlformats.org/presentationml/2006/main"
 _DRAWING = "http://schemas.openxmlformats.org/drawingml/2006/main"
 _CHART = "http://schemas.openxmlformats.org/drawingml/2006/chart"
 _XLS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+_XDR = "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing"
 _CHART_TEXT = "\n\n".join(("避難所の備蓄拠点", "飲料水", "中央公民館", "北地区防災倉庫"))
 
 
@@ -168,6 +169,52 @@ def sample_xlsx() -> bytes:
             f'<worksheet xmlns="{_XLS}"><sheetData><row><c r="B1" t="inlineStr">'
             '<is><t>中央倉庫</t></is></c></row></sheetData></worksheet>'
         ),
+    })
+
+
+def sample_textbox_xlsx() -> bytes:
+    def drawing(text: str) -> str:
+        return (
+            f'<xdr:wsDr xmlns:xdr="{_XDR}" xmlns:a="{_DRAWING}">'
+            '<xdr:absoluteAnchor><xdr:pos x="0" y="0"/><xdr:ext cx="5000000" cy="500000"/>'
+            '<xdr:sp><xdr:nvSpPr><xdr:cNvPr id="1" name="保守用オブジェクト名"/>'
+            '<xdr:cNvSpPr txBox="1"/></xdr:nvSpPr><xdr:spPr/>'
+            '<xdr:txBody><a:bodyPr/><a:lstStyle/><a:p>'
+            f'<a:r><a:t>夜間の</a:t></a:r><a:r><a:t>{text}</a:t></a:r>'
+            '</a:p></xdr:txBody></xdr:sp><xdr:clientData/></xdr:absoluteAnchor></xdr:wsDr>'
+        )
+
+    content = "application/vnd.openxmlformats-officedocument."
+    return _zip({
+        "[Content_Types].xml": (
+            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.'
+            'relationships+xml"/><Default Extension="xml" ContentType="application/xml"/>'
+            '<Override PartName="/xl/workbook.xml" '
+            f'ContentType="{content}spreadsheetml.sheet.main+xml"/>'
+            '<Override PartName="/xl/worksheets/sheet1.xml" '
+            f'ContentType="{content}spreadsheetml.worksheet+xml"/>'
+            f'<Override PartName="/xl/drawings/drawing1.xml" ContentType="{content}drawing+xml"/>'
+            f'<Override PartName="/xl/drawings/orphan.xml" ContentType="{content}drawing+xml"/>'
+            '</Types>'
+        ),
+        "_rels/.rels": _rels(("main", "officeDocument", "xl/workbook.xml")),
+        "xl/workbook.xml": (
+            f'<workbook xmlns="{_XLS}" xmlns:r="{_REL}"><sheets>'
+            '<sheet name="引継ぎ" sheetId="1" r:id="sheet"/></sheets></workbook>'
+        ),
+        "xl/_rels/workbook.xml.rels": _rels(("sheet", "worksheet", "worksheets/sheet1.xml")),
+        "xl/worksheets/sheet1.xml": (
+            f'<worksheet xmlns="{_XLS}" xmlns:r="{_REL}"><sheetData><row r="1">'
+            '<c r="A1" t="inlineStr"><is><t>点検担当は設備管理課です。</t></is></c>'
+            '</row></sheetData><drawing r:id="visual"/></worksheet>'
+        ),
+        "xl/worksheets/_rels/sheet1.xml.rels": _rels(
+            ("visual", "drawing", "../drawings/drawing1.xml"),
+            ("unused", "drawing", "../drawings/orphan.xml"),
+        ),
+        "xl/drawings/drawing1.xml": drawing("漏水時の緊急連絡先は守衛室の内線３１７です。"),
+        "xl/drawings/orphan.xml": drawing("廃止済みの連絡先は内線９９９です。"),
     })
 
 
@@ -549,6 +596,23 @@ class TestArchiveFormats(unittest.TestCase):
                 with Store(db) as store:
                     [hit] = retrieve(store, nb, "非常用発電機の予備燃料", k=1)
                     self.assertIn(passage, hit.text)
+
+    def test_xlsx_indexes_attached_textbox_with_japanese_evidence(self) -> None:
+        passage = "夜間の漏水時の緊急連絡先は守衛室の内線３１７です。"
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "設備点検引継ぎ.xlsx"
+            path.write_bytes(sample_textbox_xlsx())
+            self.assertEqual(
+                extract_file(path).text, f"引継ぎ\n\nA1: 点検担当は設備管理課です。\n\n{passage}",
+            )
+            db = str(Path(tmp) / "index.sqlite3")
+            with Store(db) as store:
+                nb = store.create_notebook("設備管理").id
+            with redirect_stdout(StringIO()):
+                self.assertEqual(main(["--db", db, "add", str(nb), str(path)], _NoEmbed()), 0)
+            with Store(db) as store:
+                [hit] = retrieve(store, nb, "漏水時の緊急連絡先", k=1)
+                self.assertIn(passage, hit.text)
 
     def test_japanese_date_search_finds_xlsx_calendar_values(self) -> None:
         for date_1904 in (False, True):
