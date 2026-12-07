@@ -3233,6 +3233,23 @@ class MidStreamLLMErrorTest(unittest.TestCase):
         persisted_report = assistant_msgs[0].get("report", {})
         self.assertTrue(persisted_report.get("degraded"), "report.degraded must be True in DB")
 
+    def test_stream_fallback_shows_japanese_match_late_in_chunk(self) -> None:
+        prefix = "夜間は静かに移動し、係員の誘導に従ってください。" * 7
+        passage = "非常用発電機の鍵は防災室にあります。"
+        with Store(Path(self.tmp.name) / "mid.db") as store:
+            nb = store.create_notebook("停電時の手順").id
+            store.update_notebook_settings(nb, {"source_text_tokens": 64})
+            source = store.add_source(nb, "txt", "停電手順", "停電手順.txt", "test")
+            store.add_chunks(source.id, [prefix + passage])
+        events = parse_sse(self._sse(f"/api/notebooks/{nb}/ask", {"question": "非常用発電機の鍵"}))
+        text = "".join(str(data["text"]) for event, data in events if event == "delta")
+        self.assertIn("[S1] …", text)
+        self.assertIn(passage, text)
+        report = events[-1][1]["report"]
+        self.assertTrue(report["degraded"])
+        self.assertIn(passage, report["source_excerpts"]["S1"])
+        self.assertEqual(report["invalid"], [])
+
     def test_stream_fallback_cites_only_sources_announced_in_meta(self) -> None:
         with Store(Path(self.tmp.name) / "mid.db") as store:
             nb = store.create_notebook("避難所案内").id
