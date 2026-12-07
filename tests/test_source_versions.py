@@ -6,6 +6,8 @@ import unittest
 from pathlib import Path
 
 from shoin.cli import main
+from shoin.ingest import extract_file
+from shoin.pipeline import _NoEmbed
 from shoin.qa import ask
 from shoin.search import retrieve
 from shoin.store import Store
@@ -28,6 +30,48 @@ class LocalLLM:
 
 
 class SourceVersionTest(unittest.TestCase):
+    def test_reextract_same_bytes_repairs_japanese_index_and_keeps_history(self) -> None:
+        evidence = "設備異常時の連絡先は夜間受付の内線３１７です。"
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "設備点検引継ぎ.txt"
+            data = evidence.encode("iso2022_jp")
+            path.write_bytes(data)
+            stale = data.decode("utf-8")
+            db = str(Path(tmp) / "index.db")
+            with Store(db) as store:
+                nb = store.create_notebook("点検記録")
+                digest = extract_file(path).sha256
+                src = store.add_source(nb.id, "txt", "引継ぎ資料", str(path), digest)
+                [old_id] = store.add_chunks(src.id, [stale])
+
+            backend = _NoEmbed()
+
+            def refresh(*flags: str) -> None:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(
+                        main(["--db", db, "source", "refresh", str(src.id), *flags], backend), 0
+                    )
+
+            refresh()
+            with Store(db) as store:
+                self.assertEqual(store.text_chunks_for_source(src.id), [(0, stale)])
+                self.assertEqual(store.get_source(src.id).content_rev, 0)
+            refresh("--reextract")
+            with Store(db) as store:
+                [current] = store.sources_for_notebook(nb.id)
+                self.assertEqual((current.id, current.title, current.sha256, current.content_rev),
+                                 (src.id, src.title, src.sha256, 1))
+                self.assertEqual(
+                    store.source_revision_rows(src.id, 0, limit=1, offset=0), [(old_id, 0, stale)]
+                )
+                answer = ask(store, backend, nb.id, "設備異常時の連絡先", k=1, persist=False)
+                self.assertIn("[S1]", answer.text)
+                self.assertIn(evidence, answer.text)
+                self.assertNotIn("\x1b", answer.text)
+            refresh("--reextract")
+            with Store(db) as store:
+                self.assertEqual(store.get_source(src.id).content_rev, 1)
+
     def test_trash_restore_preserves_japanese_revisions_and_saved_citations(self) -> None:
         old = "指定避難先は旧体育館です。"
         new = "指定避難先は中央公民館です。"
