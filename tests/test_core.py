@@ -17869,7 +17869,7 @@ _DYNAMIC_COMPILE_CATALOG = {
     # by the v0.2.745 import block + bigram-LRU cache block, to 2040
     # by the v0.2.747 LIKE-score CTE comment block, to 2191 by
     # v0.2.750 (the shifts above plus _vector_search_accel).
-    "search.py:2130",
+    "search.py:2131",
 }
 _ERROR_CODE_CATALOG = {
     # store.py raises (StoreError)
@@ -23755,7 +23755,7 @@ class TestResidualGuards(unittest.TestCase):
             # by the v0.2.747 LIKE-score CTE comment block.
             # The vector scan uses nullcontext for an existing snapshot;
             # the single shared projection also moves the _CJK_RUN_RE site.
-            "search.py": [79, 2130],
+            "search.py": [79, 2131],
         }
         shoin_dir = Path(__file__).resolve().parent.parent / "shoin"
         actual: dict[str, list[int]] = {}

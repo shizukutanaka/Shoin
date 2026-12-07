@@ -1358,6 +1358,7 @@ def _rank_vector_rows(
     query_vec: list[float],
     k: int,
     scope_params: list[str],
+    exclusion: str | None,
 ) -> list[tuple[int, float]]:
     def _scan() -> sqlite3.Cursor:
         cur = store.conn.cursor()
@@ -1367,8 +1368,10 @@ def _rank_vector_rows(
             " JOIN sources s ON s.id = c.source_id"
             " WHERE (? IS NULL OR s.notebook_id = ?) AND c.embedding IS NOT NULL"
             " AND (json_array_length(?) = 0"
-            " OR s.id IN (SELECT value FROM json_each(?)))",
-            (notebook_id, notebook_id, *scope_params),
+            " OR s.id IN (SELECT value FROM json_each(?)))"
+            " AND (? IS NULL OR NOT (shoin_search_matches(?, c.text)"
+            " OR shoin_search_matches(?, c.context)))",
+            (notebook_id, notebook_id, *scope_params, exclusion, exclusion, exclusion),
         )
 
     def _native_rows() -> Iterator[tuple[int, bytes, float | None]]:
@@ -1431,15 +1434,17 @@ def vector_search(
     query_vec: list[float] | None,
     k: int,
     source_ids: list[int] | None = None,
+    *,
+    exclusion: str | None = None,
 ) -> list[Hit]:
     if not query_vec or k <= 0:
         return []
-    # Scan only embeddings, then load the top-k text from the same snapshot.
+    # Filter before ranking; hydrate only the top-k text from the same snapshot.
     # The bounded heap keeps ties in scan order and excludes non-positive scores.
     scope_params = _source_scope_params(source_ids)
     snapshot = nullcontext() if store.conn.in_transaction else store.read_snapshot()
     with snapshot:
-        ranked = _rank_vector_rows(store, notebook_id, query_vec, k, scope_params)
+        ranked = _rank_vector_rows(store, notebook_id, query_vec, k, scope_params, exclusion)
         return _hydrate_vector_hits(store, ranked)
 
 
@@ -2007,19 +2012,15 @@ def retrieve(
     # costs nothing when the first pass already fills the pool, and adds recall
     # for vocabulary-mismatch queries when it does not.
     bm25_hits = bm25_prf_search(store, notebook_id, query, pool, source_ids)
+    pattern = _negative_pattern(negs) if query_vec and negs else None
     vec_hits = (
-        vector_search(store, notebook_id, query_vec, pool, source_ids)
+        vector_search(
+            store, notebook_id, query_vec, pool, source_ids,
+            exclusion=pattern.pattern if pattern is not None else None,
+        )
         if query_vec
         else []
     )
-    # bm25_search() already excludes negated-term hits internally; vector_search()
-    # has no query text to do the same, so filter it here. This must happen BEFORE
-    # fusion/MMR (not after, on the final k results): MMR spends its k-selection
-    # budget against this pool, so filtering post-selection can silently starve
-    # the result set below k (or to zero) when negated hits would otherwise have
-    # been MMR's top picks, even though valid candidates remain lower in the pool.
-    if negs:
-        vec_hits = _apply_neg_filter(vec_hits, negs)
     fused = rrf_fuse(bm25_hits, vec_hits)
     # Normalize RRF scores to [0,1] before lexical rerank so the weight=0.3
     # blend ratio is calibrated correctly. Without this, RRF scores (~0.01-0.03)
@@ -2058,8 +2059,8 @@ def retrieve_multi(
     filter (`-word`) and the lexical-rerank reference, so LLM rewrites can never
     weaken an explicit user exclusion or hijack the rerank signal. Rewrites are
     stripped of any `-token` of their own (a rewrite is not a place to introduce
-    filters) and their BM25/vector lists are filtered by the original negs before
-    fusion — the same pre-fusion placement the single-query path uses (v0.2.73).
+    filters). The original negs filter every vector lane before top-k selection
+    and every BM25 list before fusion.
     """
     if not queries:
         return []
@@ -2069,6 +2070,8 @@ def retrieve_multi(
     clean = strip_neg_terms(primary) if negs else primary
     vecs: list[list[float] | None] = list(query_vecs or [])
     vecs += [None] * (len(queries) - len(vecs))
+    pattern = _negative_pattern(negs) if negs and any(vecs) else None
+    exclusion = pattern.pattern if pattern is not None else None
 
     lists: list[list[Hit]] = []
     total_bm25 = 0
@@ -2092,15 +2095,13 @@ def retrieve_multi(
         lists.append(bm25_hits)
         total_bm25 += len(bm25_hits)
         if qv:
-            vec_hits = vector_search(store, notebook_id, qv, pool, source_ids)
+            vec_hits = vector_search(store, notebook_id, qv, pool, source_ids, exclusion=exclusion)
             if i > 0:
                 # A rewrite's vector phrasing is system-proposed just like its
                 # BM25 vocabulary — mark the lane so _tail_cut does not read
                 # lex==0 against the primary query as term-free.
                 for h in vec_hits:
                     h.detail["exp"] = 1.0
-            if negs:
-                vec_hits = _apply_neg_filter(vec_hits, negs)
             lists.append(vec_hits)
             total_vec += len(vec_hits)
 
