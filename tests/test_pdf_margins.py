@@ -27,6 +27,7 @@ _HEADER = "Regional Emergency Response and Evacuation Plan"
 def _pdf(
     pages: list[list[tuple[int, str]]], *,
     japanese: bool = False, scanned: frozenset[int] = frozenset(),
+    form_depth: int = 0,
 ) -> bytes:
     writer = PdfWriter()
     fonts = DictionaryObject({
@@ -71,6 +72,20 @@ def _pdf(
             resources[NameObject("/XObject")] = DictionaryObject({
                 NameObject("/Scan"): writer._add_object(image),
             })
+            for _ in range(form_depth):
+                form = DecodedStreamObject()
+                form.update({
+                    NameObject("/Type"): NameObject("/XObject"),
+                    NameObject("/Subtype"): NameObject("/Form"),
+                    NameObject("/BBox"): ArrayObject([NumberObject(v) for v in (0, 0, 1, 1)]),
+                    NameObject("/Resources"): DictionaryObject({
+                        NameObject("/XObject"): resources["/XObject"],
+                    }),
+                })
+                form.set_data(b"/Scan Do")
+                resources[NameObject("/XObject")] = DictionaryObject({
+                    NameObject("/Scan"): writer._add_object(form),
+                })
             commands.append("q 612 0 0 792 0 0 cm /Scan Do Q")
         stream = DecodedStreamObject()
         commands.extend(
@@ -84,6 +99,27 @@ def _pdf(
 
 
 class TestPdfMargins(unittest.TestCase):
+    def test_numbered_scan_inside_nested_forms_uses_ocr(self) -> None:
+        body = "予備電源は中央倉庫にあります。"
+        data = _pdf([[(24, "1")]], scanned=frozenset({1}), form_depth=2)
+        with TemporaryDirectory() as folder, Store(":memory:") as store:
+            path = Path(folder) / "防災点検報告書.pdf"
+            path.write_bytes(data)
+            self.assertEqual(pdf_to_text(data), ("1", 0))
+            nb = store.create_notebook("防災")
+            with patch("shoin.ingest.scan", return_value={1: body}) as scan:
+                result = index_source(store, nb.id, str(path))
+            scan.assert_called_once_with(data, "pdf", pages=[1])
+            self.assertEqual(result.pages_failed, 0)
+            [hit] = retrieve(store, nb.id, "中央倉庫", k=1)
+            self.assertEqual(hit.text, body)
+            self.assertTrue(hit.context.endswith(" > Page 1 (OCR)"))
+
+            with patch("shoin.ingest.scan", side_effect=OCRError("INGEST_OCR_SETUP", "offline")):
+                extracted = extract_file(path)
+            self.assertEqual(extracted.sections, (("Page 1", "1"),))
+            self.assertEqual(extracted.pages_failed, 1)
+
     def test_numbered_scan_uses_ocr_and_retains_page_label_without_tools(self) -> None:
         body = "指定避難先は中央公民館です。"
         data = _pdf(
