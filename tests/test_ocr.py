@@ -49,7 +49,8 @@ class TestOCR(unittest.TestCase):
         with (
             TemporaryDirectory() as temp, Store(Path(temp) / "index.db") as store,
             patch("shoin.ingest._pdf_page_text", side_effect=[
-                ("避難経路は北階段です。", "", ""), ValueError("broken page"), ("", "", ""),
+                ("避難経路は北階段です。", "", "", False),
+                ValueError("broken page"), ("", "", "", False),
             ]),
             patch("pypdf.PdfReader") as reader,
             patch("shoin.ocr.subprocess.run", side_effect=fake_ocr) as run,

@@ -476,9 +476,14 @@ _PDF_PAGE_LABEL = re.compile(
 )
 
 
-def _pdf_page_text(page: Any) -> tuple[str, str, str]:
+def _pdf_page_text(page: Any) -> tuple[str, str, str, bool]:
     first: list[tuple[str, float | None]] = []
     last: deque[tuple[str, float | None]] = deque(maxlen=2)
+    inline_image = [False]
+
+    def visit_operator(operator: bytes, _args: object, _cm: object, _tm: object) -> None:
+        if operator == b"INLINE IMAGE":
+            inline_image[0] = True
 
     def visit(text: str, cm: list[float], tm: list[float], _font: object, _size: object) -> None:
         text = text.strip()
@@ -492,25 +497,26 @@ def _pdf_page_text(page: Any) -> tuple[str, str, str]:
             first.append(row)
         last.append(row)
 
-    raw: str = page.extract_text(visitor_text=visit) or ""
+    raw: str = page.extract_text(visitor_text=visit, visitor_operand_before=visit_operator) or ""
+    has_inline_image = inline_image[0]
     text = raw.strip()
     if not first:
-        return raw, "", ""
+        return raw, "", "", has_inline_image
     try:
         if page.rotation != 0:
-            return raw, "", ""
+            return raw, "", "", has_inline_image
         low, high = float(page.cropbox.bottom), float(page.cropbox.top)
     except (AttributeError, IndexError, KeyError, TypeError, ValueError):
-        return raw, "", ""
+        return raw, "", "", has_inline_image
     margin = min(36.0, (high - low) / 20)
     if margin <= 0:
-        return raw, "", ""
+        return raw, "", "", has_inline_image
     if len(first) == 1:
         fragment, y = first[0]
         if text == fragment and len(text) <= 120 and y is not None and low <= y <= low + margin:
-            return raw, "", text
+            return raw, "", text, has_inline_image
     if len(first) < 2 or text.count("\n") < 2:
-        return raw, "", ""
+        return raw, "", "", has_inline_image
 
     def candidate(
         line: str, row: tuple[str, float | None], neighbor: tuple[str, float | None], *, top: bool,
@@ -529,6 +535,7 @@ def _pdf_page_text(page: Any) -> tuple[str, str, str]:
         raw,
         candidate(text.partition("\n")[0], first[0], first[1], top=True),
         candidate(text.rpartition("\n")[2], last[-1], last[0], top=False),
+        has_inline_image,
     )
 
 
@@ -539,7 +546,7 @@ def _pdf_footer_key(text: str, number: int, total: int) -> tuple[str, bool]:
     return text, False
 
 
-def _pdf_has_raster_image(page: Any) -> bool:
+def _pdf_has_image_xobject(page: Any) -> bool:
     from pypdf.errors import PdfReadError
 
     pending = [page]
@@ -629,7 +636,7 @@ def _pdf_pages(data: bytes) -> tuple[list[tuple[int, str]], int, list[int]]:
     for i in range(n_pages):
         try:
             page = page_seq[i]
-            raw, header, footer_line = _pdf_page_text(page)
+            raw, header, footer_line, inline_image = _pdf_page_text(page)
         except Exception:
             n_failed += 1
             continue
@@ -643,7 +650,7 @@ def _pdf_pages(data: bytes) -> tuple[list[tuple[int, str]], int, list[int]]:
         text = raw.strip()
         footer = _pdf_footer_key(footer_line, i + 1, n_pages)
         if footer_line and text == footer_line:
-            if footer == ("", True) and _pdf_has_raster_image(page):
+            if footer == ("", True) and (inline_image or _pdf_has_image_xobject(page)):
                 numbered_scans.append(i + 1)
             footer = ("", False)
         pages.append((i + 1, text, header, footer))

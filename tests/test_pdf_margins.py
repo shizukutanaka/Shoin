@@ -28,6 +28,7 @@ def _pdf(
     pages: list[list[tuple[int, str]]], *,
     japanese: bool = False, scanned: frozenset[int] = frozenset(),
     form_depth: int = 0,
+    inline_scanned: frozenset[int] = frozenset(),
 ) -> bytes:
     writer = PdfWriter()
     fonts = DictionaryObject({
@@ -87,6 +88,8 @@ def _pdf(
                     NameObject("/Scan"): writer._add_object(form),
                 })
             commands.append("q 612 0 0 792 0 0 cm /Scan Do Q")
+        if number in inline_scanned:
+            commands.append("q 612 0 0 792 0 0 cm BI /W 1 /H 1 /BPC 8 /CS /G /F /AHx ID ff> EI Q")
         stream = DecodedStreamObject()
         commands.extend(
             f"BT /F1 10 Tf 54 {y} Td {encoded(line)} Tj ET" for y, line in rows
@@ -99,6 +102,31 @@ def _pdf(
 
 
 class TestPdfMargins(unittest.TestCase):
+    def test_numbered_inline_scan_uses_ocr_without_replacing_native_body_text(self) -> None:
+        data = _pdf(
+            [[(24, "1")], [(695, "受付は本館です。"), (24, "2")]],
+            japanese=True, inline_scanned=frozenset({1, 2}),
+        )
+        body = "予備電源は中央倉庫にあります。"
+        with TemporaryDirectory() as folder, Store(":memory:") as store:
+            path = Path(folder) / "防災点検報告書.pdf"
+            path.write_bytes(data)
+            native = "受付は本館です。\n2"
+            self.assertEqual(pdf_to_text(data), (f"1\n\n{native}", 0))
+            nb = store.create_notebook("防災")
+            with patch("shoin.ingest.scan", return_value={1: body}) as scan:
+                result = index_source(store, nb.id, str(path))
+            scan.assert_called_once_with(data, "pdf", pages=[1])
+            self.assertEqual(result.pages_failed, 0)
+            [hit] = retrieve(store, nb.id, "中央倉庫", k=1)
+            self.assertEqual(hit.text, body)
+            self.assertTrue(hit.context.endswith(" > Page 1 (OCR)"))
+
+            with patch("shoin.ingest.scan", side_effect=OCRError("INGEST_OCR_SETUP", "offline")):
+                extracted = extract_file(path)
+            self.assertEqual(extracted.sections, (("Page 1", "1"), ("Page 2", native)))
+            self.assertEqual(extracted.pages_failed, 1)
+
     def test_numbered_scan_inside_nested_forms_uses_ocr(self) -> None:
         body = "予備電源は中央倉庫にあります。"
         data = _pdf([[(24, "1")]], scanned=frozenset({1}), form_depth=2)
