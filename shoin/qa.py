@@ -18,7 +18,7 @@ import time
 import unicodedata
 from collections import OrderedDict
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Protocol
 
 from .chunk import _LONG_RUN_THRESHOLD, _is_word_char, _match_fold, estimate_tokens, is_cjk
@@ -927,17 +927,18 @@ def retrieve_for_question(
     return retrieve_prepared(store, notebook_id, queries, vecs, k=k, source_ids=source_ids)
 
 
-def _degraded_text(hits: list[Hit], *, query: str = "") -> str:
-    # Enumerate unique sources (first-seen order), not individual hits, so S-numbers
-    # match build_context's per-source assignment.  If hits[0] and hits[1] are both
-    # from the same source, enumerating hits would emit [S2] for a second chunk of
-    # source 0 — but context.source_titles[1] (S2 in make_report) is a different source.
+def degraded_context(
+    context: GroundedContext, *, query: str, keep_prompt_evidence: bool = False,
+) -> tuple[str, GroundedContext]:
+    """Use the same retrieved passages for fallback text and citation evidence."""
     seen: set[int] = set()
     lines: list[str] = []
+    bodies = context.source_bodies.copy()
+    chunk_ids = context.source_chunk_ids.copy()
     terms = _excerpt_terms(strip_neg_terms(query))
     excerpt_chars = 120
     lead_in = excerpt_chars // 5
-    for h in hits:
+    for h in context.hits:
         if h.source_id in seen:
             continue
         seen.add(h.source_id)
@@ -947,10 +948,23 @@ def _degraded_text(hits: list[Hit], *, query: str = "") -> str:
             if match is not None and match.start() > excerpt_chars - lead_in
             else 0
         )
-        lines.append(f"[S{len(seen)}] …{h.text[start:start + excerpt_chars]}")
+        snippet = h.text[start:start + excerpt_chars]
+        number = context.snumber_by_source[h.source_id]
+        lines.append(f"[S{number}] …{snippet}")
+        index = number - 1
+        if keep_prompt_evidence:
+            if snippet not in bodies[index]:
+                bodies[index] = snippet + _EXCERPT_GAP + bodies[index]
+            if h.chunk_id not in chunk_ids[index]:
+                chunk_ids[index] = [h.chunk_id, *chunk_ids[index]]
+        else:
+            bodies[index] = snippet
+            chunk_ids[index] = [h.chunk_id]
         if len(seen) >= 3:
             break
-    return _t("degraded_prefix") + "\n".join(lines)
+    return _t("degraded_prefix") + "\n".join(lines), replace(
+        context, source_bodies=bodies, source_chunk_ids=chunk_ids,
+    )
 
 
 def ask(
@@ -1063,7 +1077,7 @@ def ask(
                 if getattr(llm, "last_finish_reason", None) == "length":
                     answer.report["truncated"] = True
             except LLMError:
-                text = _degraded_text(context.hits, query=retrieval_q)
+                text, context = degraded_context(context, query=retrieval_q)
                 report = make_report(
                     text,
                     context.source_titles,

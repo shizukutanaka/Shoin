@@ -471,6 +471,27 @@ class TestAsk(unittest.TestCase):
                 "coverage must reflect cited sources",
             )
 
+    def test_degraded_citation_shows_the_same_passage_as_the_answer(self) -> None:
+        key = "非常用発電機の鍵"
+        passage = f"{key}は夜間受付の管理箱（番号３１７）にあります。"
+        document = (
+            f"{key}に関する平日の点検記録は担当内で共有します。\n\n"
+            f"{passage}\n\n"
+            f"{key}の貸出台帳を監査担当に提出してください。"
+        )
+        with Store(":memory:") as store:
+            nb = store.create_notebook("施設管理").id
+            store.update_notebook_settings(nb, {"source_text_tokens": 64})
+            source = store.add_source(nb, "txt", "休日停電対応手順", "手順.txt", "test")
+            [chunk_id] = store.add_chunks(source.id, [document], ["休日停電対応手順 > 鍵"])
+            answer = ask(store, FakeLLM(chat_error=True), nb, key)
+            _, excerpt = answer.text.split("[S1] …", 1)
+            self.assertIn(passage, excerpt)
+            self.assertEqual(answer.report["source_excerpts"], {"S1": excerpt})
+            self.assertEqual(answer.report["source_chunk_ids"], {"S1": [chunk_id]})
+            self.assertEqual(answer.report["source_contexts"], {"S1": "鍵"})
+            self.assertEqual(answer.report["source_revisions"], {"S1": source.content_rev})
+
     def test_embed_failure_falls_back_to_bm25(self) -> None:
         s, nb = seeded_store()
         with s:

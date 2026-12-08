@@ -2080,7 +2080,7 @@ def make_report(
     """Build the citation_report attached to every generated answer/output.
 
     check_uncited=False skips uncited_sentences() — used for degraded-mode text
-    (qa._degraded_text), which prepends a system meta-message ("LLM endpoint
+    (qa.degraded_context), which prepends a system meta-message ("LLM endpoint
     unreachable...") that carries no citation but is not a content claim about
     the sources; flagging it as an unsupported assertion would be a false positive.
 
