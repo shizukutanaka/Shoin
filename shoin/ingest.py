@@ -711,10 +711,37 @@ _SITE_LOCAL_V6 = ipaddress.ip_network("fec0::/10")
 # explicitly or documentation-only addresses pass the check below.
 _DOCUMENTATION_V6 = ipaddress.ip_network("3fff::/20")
 
+# Port Control Protocol anycast address (2001:1::1/128, RFC 7723).
+# ipaddress reports it as global (is_private/is_reserved are both False), so
+# the address must be named explicitly or protocol-signaling endpoints pass
+# the check below.
+_PCP_ANYCAST_V6 = ipaddress.ip_network("2001:1::1/128")
+
+# TURN anycast address (2001:1::2/128, RFC 8155). ipaddress reports it as
+# global (is_private/is_reserved are both False), so the address must be
+# named explicitly or protocol-signaling endpoints pass the check below.
+_TURN_ANYCAST_V6 = ipaddress.ip_network("2001:1::2/128")
+
+# AMT range (2001:3::/32, RFC 7450). ipaddress reports these as global
+# (is_private/is_reserved are both False), so the range must be named
+# explicitly or multicast-tunneling addresses pass the check below.
+_AMT_V6 = ipaddress.ip_network("2001:3::/32")
+
+# AS112-v6 range (2001:4:112::/48, RFC 7535). ipaddress reports these as
+# global (is_private/is_reserved are both False), so the range must be named
+# explicitly or sinkhole-service addresses pass the check below.
+_AS112_V6 = ipaddress.ip_network("2001:4:112::/48")
+
 # ORCHIDv2 range (2001:20::/28, RFC 7343). ipaddress reports these as global
 # (is_private/is_reserved are both False), so the range must be named
 # explicitly or cryptographic-identifier addresses pass the check below.
 _ORCHID_V2 = ipaddress.ip_network("2001:20::/28")
+
+# Drone Remote ID Protocol Entity Tags prefix (2001:30::/28, RFC 9374).
+# ipaddress reports these as global (is_private/is_reserved are both False),
+# so the range must be named explicitly or cryptographic-identifier
+# addresses pass the check below.
+_DET_V6 = ipaddress.ip_network("2001:30::/28")
 
 
 def _validate_resolved(host: str) -> str:
@@ -750,7 +777,12 @@ def _validate_resolved(host: str) -> str:
             or ip in _SHARED_ADDRESS_SPACE
             or ip in _SITE_LOCAL_V6
             or ip in _DOCUMENTATION_V6
+            or ip in _PCP_ANYCAST_V6
+            or ip in _TURN_ANYCAST_V6
+            or ip in _AMT_V6
+            or ip in _AS112_V6
             or ip in _ORCHID_V2
+            or ip in _DET_V6
         ):
             raise IngestError("INGEST_URL_BLOCKED", f"host resolves to non-public address: {ip}")
         if not chosen:

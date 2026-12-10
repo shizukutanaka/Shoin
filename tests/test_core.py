@@ -4561,7 +4561,7 @@ class TestIngest(unittest.TestCase):
         addresses = {
             "example.com": "2001:20::1",
             "upper.example.com": "2001:2f:ffff:ffff:ffff:ffff:ffff:ffff",
-            "outside.example.com": "2001:30::1",
+            "outside.example.com": "2001:4860:4860::8888",
         }
 
         def fake_getaddrinfo(host: str, *a: object, **k: object) -> list[object]:
@@ -4572,7 +4572,45 @@ class TestIngest(unittest.TestCase):
                 with self.assertRaises(IngestError) as cm:
                     ing._validate_resolved(host)
                 self.assertEqual(cm.exception.code, "INGEST_URL_BLOCKED")
-            self.assertEqual(ing._validate_resolved("outside.example.com"), "2001:30::1")
+            self.assertEqual(
+                ing._validate_resolved("outside.example.com"),
+                "2001:4860:4860::8888",
+            )
+
+    def test_validate_resolved_v6_special_service_addresses_blocked(self) -> None:
+        """IANA special-purpose service/identifier ranges in 2001::/23 are
+        reported as global by ipaddress, so the guard must name them
+        explicitly — otherwise protocol-signaling anycast endpoints and
+        cryptographic-identifier space pass the SSRF check as if they were
+        ordinary Web origins."""
+        import shoin.ingest as ing
+
+        addresses = {
+            "pcp.example.com": "2001:1::1",
+            "turn.example.com": "2001:1::2",
+            "amt.example.com": "2001:3::1",
+            "amt-upper.example.com": "2001:3:ffff:ffff:ffff:ffff:ffff:ffff",
+            "as112.example.com": "2001:4:112::1",
+            "as112-upper.example.com": "2001:4:112:ffff:ffff:ffff:ffff:ffff",
+            "det.example.com": "2001:30::1",
+            "det-upper.example.com": "2001:3f:ffff:ffff:ffff:ffff:ffff:ffff",
+            "public.example.com": "2001:4860:4860::8888",
+        }
+
+        def fake_getaddrinfo(host: str, *a: object, **k: object) -> list[object]:
+            return [(socket.AF_INET6, socket.SOCK_STREAM, 6, "", (addresses[host], 0, 0, 0))]
+
+        blocked_hosts = tuple(addresses)[:-1]
+
+        with patch.object(ing.socket, "getaddrinfo", fake_getaddrinfo):
+            for host in blocked_hosts:
+                with self.assertRaises(IngestError) as cm:
+                    ing._validate_resolved(host)
+                self.assertEqual(cm.exception.code, "INGEST_URL_BLOCKED", host)
+            self.assertEqual(
+                ing._validate_resolved("public.example.com"),
+                "2001:4860:4860::8888",
+            )
 
     def test_fetch_url_corrupt_deflate_raises(self) -> None:
         """A deflate body that fails decompression must raise
