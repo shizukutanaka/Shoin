@@ -2,6 +2,7 @@
 
 この文書は、曖昧なバグ報告を受けたエージェントが自力で該当機能へ辿り、再現できるようにするための地図である。
 記載は現行コード（`shoin/`・`shoin/static/`・`shoin/cli.py`・`shoin/server.py`、version 0.2.750）の実測に基づく。コードに存在しない機能は載せていない。
+2026-12-10 に現行 main で再実測して改訂した（`qa.degraded_context()` への改名追随、`source refresh --reextract`、URL 検証の名前付き特殊レンジ、Office/EPUB 抽出カバレッジの拡張を反映）。地図が引用する識別子の実在は `tests/test_feature_map.py` が固定する。
 
 **現行の約束（地図の前提）**
 - Shoin は単一ユーザー・ローカル専用。Web サーバーは loopback（`127.0.0.1` / `::1`）にだけ bind し、認証・クラウド同期・マルチユーザーはない。
@@ -161,7 +162,7 @@
 | `shoin note delete NOTE_ID` | `_cmd_note()` → `Store.delete_note()` | ノート削除（trash へ） |
 | `shoin source delete SOURCE_ID` | `_cmd_source()` → `Store.delete_source()` | ソース削除（chunks/embeddings ごと trash へ） |
 | `shoin source rename SOURCE_ID TITLE` | `_cmd_source()` → `pipeline.rename_source()` | title と chunk context/embedding を更新 |
-| `shoin source refresh SOURCE_ID` | `_cmd_source()` → `pipeline.refresh_source()` | URL 再取得または記録済みファイル再読込。source id を維持して chunk 差し替え |
+| `shoin source refresh SOURCE_ID [--reextract]` | `_cmd_source()` → `pipeline.refresh_source()` | URL 再取得または記録済みファイル再読込。source id を維持して chunk 差し替え。`--reextract` は元データが同一でも再抽出し、索引側の手動編集を現行版で置き換える |
 | `shoin source diff SOURCE_ID [--from-rev N]` | `_cmd_source()` | 保存済み版間の追加/削除 passage を表示 |
 | `shoin source refresh-all NB` | `_cmd_source()` → `pipeline.refresh_all_sources()` | refreshable source を一括更新し、件数を status 別に表示 |
 | `shoin source missing NB DIRECTORY` | `_cmd_source()` → `_list_missing_sources()` | 指定配下の file source で元ファイルが消えたものを列挙 |
@@ -266,12 +267,12 @@
 
 | 拡張子 / kind | 抽出識別子 | 補足 |
 |---|---|---|
-| `.txt` / txt、`.csv` / csv、`.md` `.markdown` / md | `extract_file()` → `_decode()` | UTF-8/UTF-16/UTF-32/cp932 等を BOM・NUL 配置・charset で判定 |
+| `.txt` / txt、`.csv` / csv、`.md` `.markdown` / md | `extract_file()` → `_decode()` | UTF-8/UTF-16/UTF-32/cp932 等を BOM・NUL 配置・charset で判定。ISO-2022-JP も判定対象 |
 | `.html` `.htm` / html | `html_to_text()` / `_decode_local_html()` | `<title>` を title に採用。nav/footer/form を boilerplate として除外 |
-| `.pdf` / pdf | `_ocr_sections()` → `_pdf_pages()` / `pdf_to_text()`、必要時 `ocr.scan()` | pypdf でページ毎抽出し、textless page だけローカル OCR。失敗ページ数を `pages_failed` へ |
+| `.pdf` / pdf | `_ocr_sections()` → `_pdf_pages()` / `pdf_to_text()`、必要時 `ocr.scan()` | pypdf でページ毎抽出し、textless page だけローカル OCR。ページラベル・form XObject・インライン画像つきスキャンも OCR 対象。失敗ページ数を `pages_failed` へ |
 | `.png` / png、`.jpg` `.jpeg` / jpeg | `_ocr_sections()` → `ocr.scan()` | ローカル Tesseract。外部送信なし |
-| `.docx` / docx | `_docx_to_text()` | OOXML/strict namespace、見出し outline を考慮 |
-| `.pptx` `.xlsx` `.epub` / pptx,xlsx,epub | `archive.archive_to_text()` | ZIP package を slide/sheet/chapter 単位で展開 |
+| `.docx` / docx | `_docx_to_text()` | OOXML/strict namespace、見出し outline を考慮。参照されるヘッダー/フッターと現行の互換ブランチも索引対象 |
+| `.pptx` `.xlsx` `.epub` / pptx,xlsx,epub | `archive.archive_to_text()` | ZIP package を slide/sheet/chapter 単位で展開。PowerPoint の SmartArt（`_diagram_text()`）とチャート（`_chart_text()`）、Excel のセルノート・テキストボックス・チャート（`_sheet_notes()` / `_sheet_extras()`）、EPUB の SVG ページ・章内 SVG テキスト（`_svg_page_text()`）も証拠として索引する |
 | `.vtt` / vtt | `_vtt_to_text()` | WEBVTT cue から字幕本文を抽出 |
 | URL / url | `extract_url()` | Content-Type と内容先頭から pdf/html/plain text を判別。kind は常に `url` |
 
@@ -282,7 +283,7 @@
 URL は `extract_url()` → `fetch_url()` → `validate_public_url()` → `_validate_resolved()`。重要な検証点:
 
 - scheme は `http`/`https` のみ。`file:` 等は `INGEST_URL_BLOCKED`。
-- DNS 解決結果が private/loopback/link-local/reserved/multicast/unspecified/shared-address-space/site-local/documentation range なら拒否。
+- DNS 解決結果が private/loopback/link-local/reserved/multicast/unspecified/shared-address-space/site-local/documentation range なら拒否。`ipaddress` が global と報告する特殊用途レンジは名前付き定数で明示的に拒否する: `_SITE_LOCAL_V6`（fec0::/10）、`_DOCUMENTATION_V6`（3fff::/20）、`_PCP_ANYCAST_V6`（2001:1::1/128）、`_TURN_ANYCAST_V6`（2001:1::2/128）、`_AMT_V6`（2001:3::/32）、`_AS112_V6`（2001:4:112::/48）、`_ORCHID_V2`（2001:20::/28）、`_DET_V6`（2001:30::/28）。
 - 接続は検証済み IP に pin する `_PinnedHTTPConnection` / `_PinnedHTTPSConnection`。HTTPS でも cert/SNI は元 hostname。
 - redirect は最大 `URL_MAX_REDIRECTS=3`、cycle 検出あり、各 hop で再検証。
 - response は 10MiB 上限、gzip/deflate は展開中にも上限適用。未対応 Content-Encoding は拒否。
@@ -292,7 +293,7 @@ URL は `extract_url()` → `fetch_url()` → `validate_public_url()` → `_vali
 
 `pipeline.index_source()` の順序は、抽出（`extract_file()`/`extract_url()`）→ chunking（`_source_chunks()`）→ notebook chunk 上限確認（`MAX_CHUNKS_PER_NOTEBOOK=50_000`）→ `Store.add_source()` → `Store.add_chunks()` → `_embed_chunks()`。途中失敗では source 行を best-effort rollback し、0-chunk orphan を残さない。embedding 失敗は致命的ではなく BM25-only で利用できる。
 
-chunking は `chunk.split_text_with_context()`。既定は `SHOIN_CHUNK_TOKENS=512` / `SHOIN_CHUNK_OVERLAP=64`。context は `_chunk_context()`、PDF/OCR sections は `page_chunk_context()`。rename では `pipeline.rename_source()` が context と embedding を更新する。refresh/replace は `_replace_source()` が sha256 変化時だけ chunks を置き換え、revision 履歴を残す。
+chunking は `chunk.split_text_with_context()`。既定は `SHOIN_CHUNK_TOKENS=512` / `SHOIN_CHUNK_OVERLAP=64`。context は `_chunk_context()`、PDF/OCR sections は `page_chunk_context()`。rename では `pipeline.rename_source()` が context と embedding を更新する。refresh/replace は `_replace_source()` が sha256 変化時だけ chunks を置き換え、revision 履歴を残す。例外は CLI `source refresh --reextract`（`pipeline.refresh_source()` の `reextract=True`）で、元データが同一でも再抽出して索引側の手動編集を置き換える（再抽出結果が既存 chunk と完全一致なら置き換えはしない）。
 
 ---
 
@@ -324,7 +325,7 @@ CLI は `_cmd_ask()` → `qa.ask()`。Web は `_h_ask_sse()`。両者とも hist
 - context 構築: `qa.build_context()`。`GroundedContext` に source title/id/body/context/chunk ids/detail/revisions を保持。
 - prompt 構築: `qa.build_messages()`。履歴は `qa.history_messages()`。旧 turn の `[S#]` は剥がす。
 - LLM client: `llm.LLMClient`（OpenAI 互換 `/chat/completions` `/embeddings`、blocking/SSE streaming、timeout/retry）。
-- degraded: LLMError 時は `_degraded_text()` が retrieval excerpt を返し `report["degraded"]`。
+- degraded: LLMError 時は `qa.degraded_context()` が表示する retrieval excerpt と引用検証の根拠を同じ passage に揃えた context を返し `report["degraded"]`。
 - no-hit: retrieval 0件なら LLM を呼ばず no-hit メッセージ。
 - persistence: `Store.add_message()` / `Store.add_answer()`。SSE client 切断後も生成を完了して完全回答を保存する。
 - saved question: `qa.run_saved_question()` は `persist=False,use_history=False` で実行し、answer/evidence hash の前回差分を `Store.record_saved_question_run()` へ記録。
@@ -453,7 +454,7 @@ notebook 個別 override は `notebooks.settings`（`Store.update_notebook_setti
 | indexing/refresh | `shoin/pipeline.py` | `index_source()` / `refresh_source()` / `_replace_source()` / `reindex_notebook()` / `_embed_chunks()` |
 | chunking/token estimate | `shoin/chunk.py` | `split_text_with_context()` / `split_text()` / `estimate_tokens()` |
 | retrieval | `shoin/search.py` | `retrieve()` / `retrieve_multi()` / `bm25_prf_search()` / `vector_search()` / `rrf_fuse()` / `mmr()` |
-| Q&A orchestration | `shoin/qa.py` | `ask()` / `build_context()` / `build_messages()` / `prepare_retrieval()` / `retrieve_prepared()` / `run_saved_question()` |
+| Q&A orchestration | `shoin/qa.py` | `ask()` / `build_context()` / `build_messages()` / `prepare_retrieval()` / `retrieve_prepared()` / `run_saved_question()` / `degraded_context()` |
 | citation verification | `shoin/citation.py` | `make_report()` / `verify_grounding()` / `uncited_sentences()` / 各 mismatch checker |
 | Studio generation | `shoin/studio.py` | `generate()` / `overview_hits()` / `suggest_questions()` |
 | persistence | `shoin/store.py` | `Store` / `StoreError` / `validate_source_meta()` / `validate_notebook_settings()` |
@@ -479,7 +480,7 @@ notebook 個別 override は `notebooks.settings`（`Store.update_notebook_setti
 | 「引用番号が壊れている」 | `citation.validate_citations()` / `make_report()` / `source_id_map` / UI `renderWithSeals()` |
 | 「引用先が違う」 | `verify_grounding()` / `quote_mismatches()` / `openSeal()` / `showSource()` |
 | 「回答が途中で終わる」 | `LLMClient.last_finish_reason` / report `truncated` / `build_messages()` budget |
-| 「検索だけになる」 | report `degraded` / `qa._degraded_text()` / `#degBadge` / `health()` |
+| 「検索だけになる」 | report `degraded` / `qa.degraded_context()` / `#degBadge` / `health()` |
 | 「更新しても古い」 | `refresh_source()` / `_replace_source()` / sha256 no-op path / revision API |
 | 「rename 後の検索が変」 | `pipeline.rename_source()` / `_rewrite_chunk_context_titles()` / `reindex_notebook()` |
 | 「定型質問の変化が出ない」 | `qa.run_saved_question()` / `Store.record_saved_question_run()` |
