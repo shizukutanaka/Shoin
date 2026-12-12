@@ -701,6 +701,33 @@ def _ocr_sections(
 # explicitly or CGNAT addresses pass the public-address check below.
 _SHARED_ADDRESS_SPACE = ipaddress.ip_network("100.64.0.0/10")
 
+# Port Control Protocol anycast address (192.0.0.9/32, RFC 7723).
+# ipaddress reports it as global (is_private/is_reserved are both False), so
+# the address must be named explicitly or protocol-signaling endpoints pass
+# the check below.
+_PCP_ANYCAST_V4 = ipaddress.ip_network("192.0.0.9/32")
+
+# TURN anycast address (192.0.0.10/32, RFC 8155). ipaddress reports it as
+# global (is_private/is_reserved are both False), so the address must be
+# named explicitly or protocol-signaling endpoints pass the check below.
+_TURN_ANYCAST_V4 = ipaddress.ip_network("192.0.0.10/32")
+
+# AS112-v4 range (192.31.196.0/24, RFC 7535). ipaddress reports these as
+# global (is_private/is_reserved are both False), so the range must be named
+# explicitly or sinkhole-service addresses pass the check below.
+_AS112_V4 = ipaddress.ip_network("192.31.196.0/24")
+
+# AMT range (192.52.193.0/24, RFC 7450). ipaddress reports these as global
+# (is_private/is_reserved are both False), so the range must be named
+# explicitly or multicast-tunneling addresses pass the check below.
+_AMT_V4 = ipaddress.ip_network("192.52.193.0/24")
+
+# AS112 direct delegation range (192.175.48.0/24, RFC 7534). ipaddress
+# reports these as global (is_private/is_reserved are both False), so the
+# range must be named explicitly or sinkhole-service addresses pass the
+# check below.
+_AS112_DIRECT_V4 = ipaddress.ip_network("192.175.48.0/24")
+
 # Deprecated IPv6 site-local range (fec0::/10, RFC 3879). ipaddress reports
 # these as global (is_private/is_reserved are both False), so the range must
 # be named explicitly or site-local addresses pass the check below.
@@ -775,6 +802,11 @@ def _validate_resolved(host: str) -> str:
             or ip.is_multicast
             or ip.is_unspecified
             or ip in _SHARED_ADDRESS_SPACE
+            or ip in _PCP_ANYCAST_V4
+            or ip in _TURN_ANYCAST_V4
+            or ip in _AS112_V4
+            or ip in _AMT_V4
+            or ip in _AS112_DIRECT_V4
             or ip in _SITE_LOCAL_V6
             or ip in _DOCUMENTATION_V6
             or ip in _PCP_ANYCAST_V6

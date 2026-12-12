@@ -4612,6 +4612,38 @@ class TestIngest(unittest.TestCase):
                 "2001:4860:4860::8888",
             )
 
+    def test_validate_resolved_v4_special_service_addresses_blocked(self) -> None:
+        """IANA special-purpose IPv4 ranges (PCP/TURN anycast, AS112, AMT)
+        are reported as global by ipaddress, so the guard must name them
+        explicitly — otherwise protocol-signaling anycast endpoints and
+        sinkhole-service addresses pass the SSRF check as if they were
+        ordinary Web origins."""
+        import shoin.ingest as ing
+
+        addresses = {
+            "pcp.example.com": "192.0.0.9",
+            "turn.example.com": "192.0.0.10",
+            "as112.example.com": "192.31.196.1",
+            "as112-upper.example.com": "192.31.196.255",
+            "amt.example.com": "192.52.193.1",
+            "amt-upper.example.com": "192.52.193.255",
+            "as112-direct.example.com": "192.175.48.1",
+            "as112-direct-upper.example.com": "192.175.48.255",
+            "public.example.com": "8.8.8.8",
+        }
+
+        def fake_getaddrinfo(host: str, *a: object, **k: object) -> list[object]:
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (addresses[host], 0))]
+
+        blocked_hosts = tuple(addresses)[:-1]
+
+        with patch.object(ing.socket, "getaddrinfo", fake_getaddrinfo):
+            for host in blocked_hosts:
+                with self.assertRaises(IngestError) as cm:
+                    ing._validate_resolved(host)
+                self.assertEqual(cm.exception.code, "INGEST_URL_BLOCKED", host)
+            self.assertEqual(ing._validate_resolved("public.example.com"), "8.8.8.8")
+
     def test_fetch_url_corrupt_deflate_raises(self) -> None:
         """A deflate body that fails decompression must raise
         INGEST_FETCH_FAILED — never index the raw compressed bytes."""
