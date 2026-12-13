@@ -89,7 +89,10 @@ class FeatureMapTests(unittest.TestCase):
         mods = _module_names()
         missing = []
         for token in TOKENS:
-            for mod, fn in re.findall(r"(?:shoin\.)?\b([a-z][a-z0-9_]*)\.([A-Za-z_]\w*)\(\)", token):
+            found = re.findall(
+                r"(?:shoin\.)?\b([a-z][a-z0-9_]*)\.([A-Za-z_]\w*)\(\)", token
+            )
+            for mod, fn in found:
                 if mod in mods and fn not in mods[mod]:
                     missing.append(f"{mod}.{fn}()")
         self.assertEqual(sorted(set(missing)), [], "map cites functions that do not exist")
