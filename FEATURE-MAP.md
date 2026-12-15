@@ -283,7 +283,7 @@
 URL は `extract_url()` → `fetch_url()` → `validate_public_url()` → `_validate_resolved()`。重要な検証点:
 
 - scheme は `http`/`https` のみ。`file:` 等は `INGEST_URL_BLOCKED`。
-- DNS 解決結果が private/loopback/link-local/reserved/multicast/unspecified/shared-address-space/site-local/documentation range なら拒否。`ipaddress` が global と報告する特殊用途レンジは名前付き定数で明示的に拒否する: `_SITE_LOCAL_V6`（fec0::/10）、`_DOCUMENTATION_V6`（3fff::/20）、`_PCP_ANYCAST_V6`（2001:1::1/128）、`_TURN_ANYCAST_V6`（2001:1::2/128）、`_AMT_V6`（2001:3::/32）、`_AS112_V6`（2001:4:112::/48）、`_ORCHID_V2`（2001:20::/28）、`_DET_V6`（2001:30::/28）、`_PCP_ANYCAST_V4`（192.0.0.9/32）、`_TURN_ANYCAST_V4`（192.0.0.10/32）、`_AS112_V4`（192.31.196.0/24）、`_AMT_V4`（192.52.193.0/24）、`_AS112_DIRECT_V4`（192.175.48.0/24）。
+- DNS 解決結果が private/loopback/link-local/reserved/multicast/unspecified/shared-address-space/site-local/documentation range なら拒否。`ipaddress` が global と報告する特殊用途レンジは名前付き定数で明示的に拒否する: `_SITE_LOCAL_V6`（fec0::/10）、`_DOCUMENTATION_V6`（3fff::/20）、`_PCP_ANYCAST_V6`（2001:1::1/128）、`_TURN_ANYCAST_V6`（2001:1::2/128）、`_AMT_V6`（2001:3::/32）、`_AS112_V6`（2001:4:112::/48）、`_ORCHID_V2`（2001:20::/28）、`_DET_V6`（2001:30::/28）、`_PCP_ANYCAST_V4`（192.0.0.9/32）、`_TURN_ANYCAST_V4`（192.0.0.10/32）、`_AS112_V4`（192.31.196.0/24）、`_AMT_V4`（192.52.193.0/24）、`_AS112_DIRECT_V4`（192.175.48.0/24）、`_SIXTO4_RELAY_ANYCAST_V4`（192.88.99.0/24）。
 - 接続は検証済み IP に pin する `_PinnedHTTPConnection` / `_PinnedHTTPSConnection`。HTTPS でも cert/SNI は元 hostname。
 - redirect は最大 `URL_MAX_REDIRECTS=3`、cycle 検出あり、各 hop で再検証。
 - response は 10MiB 上限、gzip/deflate は展開中にも上限適用。未対応 Content-Encoding は拒否。
