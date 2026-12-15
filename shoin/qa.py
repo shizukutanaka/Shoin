@@ -670,15 +670,18 @@ def build_messages(
 
 
 def expand_query(question: str, history: list[Message]) -> str:
-    """Prepend the last user question to improve retrieval for short follow-ups.
+    """Prepend context from the last user question for short follow-ups.
 
     "それを詳しく" alone returns no hits; combined with the prior question the
     retrieval pipeline finds the right chunks.  Only applied when the current
-    question is short (< 30 chars) and there is a prior user turn.
+    question is short (< 30 chars) and there is a prior user turn. Exclusions
+    apply to the current question only.
     """
     if len(question) >= 30:
         return question
-    prev = next((m["content"] for m in reversed(history) if m["role"] == "user"), None)
+    prev = next((m["content"] for m in reversed(history) if m["role"] == "user"), "")
+    while (clean := strip_neg_terms(prev)) != prev:
+        prev = clean
     if not prev:
         return question
     # The expanded string feeds the FTS5 OR-expression directly, so it must

@@ -790,6 +790,37 @@ class TestMultiTurn(unittest.TestCase):
     def test_query_no_expand_empty_history(self) -> None:
         self.assertEqual(expand_query("短問", []), "短問")
 
+    def test_query_expand_keeps_only_current_exclusions(self) -> None:
+        question = "西棟は？ −東棟"
+        history = [{"role": "user", "content": "停電時連絡先 －西棟 -旧版"}]
+        self.assertEqual(expand_query(question, history), f"停電時連絡先 {question}")
+        self.assertEqual(expand_query(question, [{"role": "user", "content": "-西棟"}]), question)
+        history = [{"role": "user", "content": "停電時連絡先 -旧版-暫定"}]
+        self.assertEqual(expand_query(question, history), f"停電時連絡先 {question}")
+
+    def test_followup_can_cite_a_source_excluded_in_the_previous_turn(self) -> None:
+        with Store(":memory:") as store:
+            nb = store.create_notebook("庁舎設備の引き継ぎ").id
+            east = store.add_source(nb, "txt", "東棟", "東棟の停電時手順.txt", "east")
+            west = store.add_source(nb, "txt", "西棟", "西棟の停電時手順.txt", "west")
+            east_text = "東棟の停電時連絡先は設備管理室の内線２１４です。"
+            west_text = "西棟の停電時連絡先は夜間受付の内線３１７です。"
+            store.add_chunks(east.id, [east_text])
+            store.add_chunks(west.id, [west_text])
+            llm = FakeLLM(chat_error=True)
+
+            first = ask(store, llm, nb, "停電時連絡先 -西棟", k=1)
+            self.assertIn(east_text, first.text)
+            self.assertEqual(first.report["source_id_map"], {"S1": east.id})
+
+            followup = ask(store, llm, nb, "西棟の停電時連絡先は？", k=1, persist=False)
+            self.assertIn(west_text, followup.text)
+            self.assertEqual(followup.report["source_id_map"], {"S1": west.id})
+
+            filtered = ask(store, llm, nb, "西棟の停電時連絡先は？ -西棟", k=1, persist=False)
+            self.assertIn(east_text, filtered.text)
+            self.assertEqual(filtered.report["source_id_map"], {"S1": east.id})
+
     def test_query_expand_respects_max_question_len(self) -> None:
         """v0.2.254: a max-length prior turn must not push the expanded query
         past MAX_QUESTION_LEN — the expanded string feeds the FTS5 OR-expression
