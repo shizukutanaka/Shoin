@@ -4644,6 +4644,31 @@ class TestIngest(unittest.TestCase):
                 self.assertEqual(cm.exception.code, "INGEST_URL_BLOCKED", host)
             self.assertEqual(ing._validate_resolved("public.example.com"), "8.8.8.8")
 
+    def test_validate_resolved_6to4_relay_anycast_blocked(self) -> None:
+        """192.88.99.0/24 (deprecated 6to4 relay anycast, RFC 7526) is
+        reported as global by ipaddress, so the guard must name the range
+        explicitly — while neighboring ordinary addresses remain accepted."""
+        import shoin.ingest as ing
+
+        addresses = {
+            "relay-network.example.com": "192.88.99.0",
+            "relay.example.com": "192.88.99.1",
+            "relay-upper.example.com": "192.88.99.255",
+            "before.example.com": "192.88.98.1",
+            "after.example.com": "192.88.100.1",
+        }
+
+        def fake_getaddrinfo(host: str, *a: object, **k: object) -> list[object]:
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (addresses[host], 0))]
+
+        with patch.object(ing.socket, "getaddrinfo", fake_getaddrinfo):
+            for host in tuple(addresses)[:3]:
+                with self.assertRaises(IngestError) as cm:
+                    ing._validate_resolved(host)
+                self.assertEqual(cm.exception.code, "INGEST_URL_BLOCKED", host)
+            for host in tuple(addresses)[3:]:
+                self.assertEqual(ing._validate_resolved(host), addresses[host])
+
     def test_fetch_url_corrupt_deflate_raises(self) -> None:
         """A deflate body that fails decompression must raise
         INGEST_FETCH_FAILED — never index the raw compressed bytes."""

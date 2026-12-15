@@ -728,6 +728,12 @@ _AMT_V4 = ipaddress.ip_network("192.52.193.0/24")
 # check below.
 _AS112_DIRECT_V4 = ipaddress.ip_network("192.175.48.0/24")
 
+# Deprecated 6to4 relay anycast range (192.88.99.0/24, RFC 7526). ipaddress
+# reports these as global (is_private/is_reserved are both False), so the
+# range must be named explicitly or deprecated relay-anycast addresses pass
+# the check below.
+_SIXTO4_RELAY_ANYCAST_V4 = ipaddress.ip_network("192.88.99.0/24")
+
 # Deprecated IPv6 site-local range (fec0::/10, RFC 3879). ipaddress reports
 # these as global (is_private/is_reserved are both False), so the range must
 # be named explicitly or site-local addresses pass the check below.
@@ -807,6 +813,7 @@ def _validate_resolved(host: str) -> str:
             or ip in _AS112_V4
             or ip in _AMT_V4
             or ip in _AS112_DIRECT_V4
+            or ip in _SIXTO4_RELAY_ANYCAST_V4
             or ip in _SITE_LOCAL_V6
             or ip in _DOCUMENTATION_V6
             or ip in _PCP_ANYCAST_V6
