@@ -4669,6 +4669,31 @@ class TestIngest(unittest.TestCase):
             for host in tuple(addresses)[3:]:
                 self.assertEqual(ing._validate_resolved(host), addresses[host])
 
+    def test_validate_resolved_as112_direct_v6_blocked(self) -> None:
+        """2620:4f:8000::/48 (Direct Delegation AS112 Service, RFC 7534) is
+        reported as global by ipaddress, so the guard must name the range
+        explicitly — while neighboring ordinary addresses remain accepted."""
+        import shoin.ingest as ing
+
+        addresses = {
+            "as112-direct-network.example.com": "2620:4f:8000::",
+            "as112-direct.example.com": "2620:4f:8000::1",
+            "as112-direct-upper.example.com": "2620:4f:8000:ffff:ffff:ffff:ffff:ffff",
+            "after.example.com": "2620:4f:8001::1",
+            "public.example.com": "2606:4700:4700::1111",
+        }
+
+        def fake_getaddrinfo(host: str, *a: object, **k: object) -> list[object]:
+            return [(socket.AF_INET6, socket.SOCK_STREAM, 6, "", (addresses[host], 0, 0, 0))]
+
+        with patch.object(ing.socket, "getaddrinfo", fake_getaddrinfo):
+            for host in tuple(addresses)[:3]:
+                with self.assertRaises(IngestError) as cm:
+                    ing._validate_resolved(host)
+                self.assertEqual(cm.exception.code, "INGEST_URL_BLOCKED", host)
+            for host in tuple(addresses)[3:]:
+                self.assertEqual(ing._validate_resolved(host), addresses[host])
+
     def test_fetch_url_corrupt_deflate_raises(self) -> None:
         """A deflate body that fails decompression must raise
         INGEST_FETCH_FAILED — never index the raw compressed bytes."""

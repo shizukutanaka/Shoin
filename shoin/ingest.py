@@ -765,6 +765,12 @@ _AMT_V6 = ipaddress.ip_network("2001:3::/32")
 # explicitly or sinkhole-service addresses pass the check below.
 _AS112_V6 = ipaddress.ip_network("2001:4:112::/48")
 
+# AS112 direct delegation range (2620:4f:8000::/48, RFC 7534). ipaddress
+# reports these as global (is_private/is_reserved are both False), so the
+# range must be named explicitly or sinkhole-service addresses pass the
+# check below.
+_AS112_DIRECT_V6 = ipaddress.ip_network("2620:4f:8000::/48")
+
 # ORCHIDv2 range (2001:20::/28, RFC 7343). ipaddress reports these as global
 # (is_private/is_reserved are both False), so the range must be named
 # explicitly or cryptographic-identifier addresses pass the check below.
@@ -820,6 +826,7 @@ def _validate_resolved(host: str) -> str:
             or ip in _TURN_ANYCAST_V6
             or ip in _AMT_V6
             or ip in _AS112_V6
+            or ip in _AS112_DIRECT_V6
             or ip in _ORCHID_V2
             or ip in _DET_V6
         ):
