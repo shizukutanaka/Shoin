@@ -437,9 +437,12 @@ def ensure_sentinel(entries: list[RegistryEntry]) -> list[RegistryEntry]:
 
 
 def summarize(results: list[ProbeResult]) -> dict[str, int]:
-    summary: dict[str, int] = {}
+    # Keep zero-valued keys explicit: automation consuming JSON must not have to
+    # distinguish "no confirmed gaps" from "this probe version never emitted
+    # that counter".
+    summary = {"covered": 0, "conditional-pass": 0, "confirmed-gap": 0, "probe-error": 0}
     for result in results:
-        summary[result.classification] = summary.get(result.classification, 0) + 1
+        summary[result.classification] += 1
     return summary
 
 
