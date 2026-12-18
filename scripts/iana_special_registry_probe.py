@@ -13,8 +13,10 @@ Exit status is 0 when no confirmed gap is found, 1 when at least one confirmed
 gap is found, and 2 when fetching/parsing/measuring fails. A confirmed gap is
 exactly the lane-defined shape: the registry says Globally Reachable=False,
 ipaddress says the representative is non-global, and Shoin accepts it anyway.
-Rows for which any of those three conditions differ remain conditional and are
-reported separately; they are not sufficient evidence for a code change.
+When Shoin accepts a row but any of those three conditions differ, the row is
+conditional rather than confirmed and is not sufficient evidence for a code
+change. Rows Shoin rejects are covered; registry/ipaddress signal disagreements
+on those rows remain visible in the JSON alignment field but are not exposures.
 """
 
 from __future__ import annotations
