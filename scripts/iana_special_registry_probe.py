@@ -177,12 +177,16 @@ def fetch_csv(url: str) -> tuple[bytes, str]:
     curl_errors: list[str] = []
     if shutil.which("curl"):
         for attempt in range(2):
-            completed = subprocess.run(
-                ["curl", "-fsSL", "--max-time", "30", "-A", USER_AGENT, url],
-                check=False,
-                capture_output=True,
-                timeout=35,
-            )
+            try:
+                completed = subprocess.run(
+                    ["curl", "-fsSL", "--max-time", "30", "-A", USER_AGENT, url],
+                    check=False,
+                    capture_output=True,
+                    timeout=35,
+                )
+            except (OSError, subprocess.SubprocessError) as exc:
+                curl_errors.append(f"attempt {attempt + 1}: {type(exc).__name__}: {exc}")
+                continue
             if completed.returncode == 0 and completed.stdout:
                 return completed.stdout, "curl-fallback"
             detail = completed.stderr.decode("utf-8", errors="replace").strip()
@@ -219,10 +223,16 @@ def parse_registry(
             f"{family} registry header changed: expected {EXPECTED_FIELDS!r}, "
             f"got {reader.fieldnames!r}"
         )
-    rows: list[dict[str, str]] = [
-        {str(key): "" if value is None else str(value) for key, value in raw_row.items()}
-        for raw_row in reader
-    ]
+    rows: list[dict[str, str]] = []
+    for csv_line, raw_row in enumerate(reader, start=2):
+        if None in raw_row:
+            raise ProbeError(f"{family} registry CSV line {csv_line} has extra columns")
+        missing = [field for field in EXPECTED_FIELDS if raw_row.get(field) is None]
+        if missing:
+            raise ProbeError(
+                f"{family} registry CSV line {csv_line} is missing columns: {missing!r}"
+            )
+        rows.append({str(key): str(value) for key, value in raw_row.items()})
 
     entries: list[RegistryEntry] = []
     for row_number, row in enumerate(rows, start=1):
