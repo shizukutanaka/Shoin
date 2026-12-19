@@ -25354,6 +25354,47 @@ class TestNbExportImport(unittest.TestCase):
             self.assertEqual(len(with_blobs), 1)
             self.assertIsInstance(with_blobs[0]["embedding"]["$blob"], str)
 
+    def test_import_recomputes_embedding_norm_cache(self) -> None:
+        with make_store() as s:
+            nb = s.create_notebook("norms")
+            src = s.add_source(nb.id, "txt", "t", "mem://norms", "sha-norms")
+            chunk_ids = s.add_chunks(src.id, ["first", "second"])
+            s.set_embedding(chunk_ids[0], [1.0, 0.0])
+            s.set_embedding(chunk_ids[1], [0.7, 0.7])
+            original = vector_search(s, nb.id, [1.0, 0.0], 2)
+            self.assertEqual(original[0].chunk_id, chunk_ids[0])
+
+            doc = self._tree_doc(s, nb.id)
+            for chunk in doc["chunks"]:
+                if chunk["seq"] == 0:
+                    chunk["embedding_norm"] = 10.0
+            imp = s.import_notebook(doc)
+            rows = s.conn.execute(
+                "SELECT c.id, c.seq, c.embedding_norm FROM chunks c"
+                " JOIN sources src ON src.id=c.source_id"
+                " WHERE src.notebook_id=?",
+                (imp.id,),
+            ).fetchall()
+            norms = {int(r["seq"]): float(r["embedding_norm"]) for r in rows}
+            self.assertEqual(norms[0], 1.0)
+
+            imported = vector_search(s, imp.id, [1.0, 0.0], 2)
+            seq_by_id = {int(r["id"]): int(r["seq"]) for r in rows}
+            self.assertEqual(seq_by_id[imported[0].chunk_id], 0)
+
+            legacy = self._tree_doc(s, nb.id)
+            for chunk in legacy["chunks"]:
+                if chunk["seq"] == 0:
+                    chunk["embedding_norm"] = None
+            imp_legacy = s.import_notebook(legacy)
+            row = s.conn.execute(
+                "SELECT c.embedding_norm FROM chunks c"
+                " JOIN sources src ON src.id=c.source_id"
+                " WHERE src.notebook_id=? AND c.seq=0",
+                (imp_legacy.id,),
+            ).fetchone()
+            self.assertEqual(float(row["embedding_norm"]), 1.0)
+
     def test_import_round_trip_under_fresh_ids(self) -> None:
         with make_store() as s:
             nb_id, src_ids = self._seed_with_report(s)

@@ -755,6 +755,20 @@ def unpack_vector(blob: bytes) -> list[float]:
     return list(a)
 
 
+def _norm_for_embedding_blob(blob: bytes) -> float:
+    vec = array.array("f")
+    vec.frombytes(blob)
+    return math.sqrt(sum(map(operator.mul, vec, vec)))
+
+
+def _decode_tree_embedding(chunk: dict[str, Any]) -> None:
+    if chunk["embedding"] is None:
+        chunk["embedding_norm"] = None
+        return
+    chunk["embedding"] = base64.b64decode(chunk["embedding"]["$blob"])
+    chunk["embedding_norm"] = _norm_for_embedding_blob(chunk["embedding"])
+
+
 def _remap_report_source_ids(
     report_json: str | None,
     id_map: dict[Any, int],
@@ -1346,8 +1360,7 @@ class Store:
                 studio_outputs = payload["studio_outputs"]
                 messages = payload["messages"]
                 for c in chunks:
-                    if c["embedding"] is not None:
-                        c["embedding"] = base64.b64decode(c["embedding"]["$blob"])
+                    _decode_tree_embedding(c)
                 # Normalize meta inside the same corrupt-payload boundary — a
                 # garbage meta field is the same defect class as a broken
                 # embedding tag, and must surface SYSTEM_INTERNAL_ERROR, not
@@ -1359,8 +1372,7 @@ class Store:
                 src = payload["source"]
                 chunks = payload["chunks"]
                 for c in chunks:
-                    if c["embedding"] is not None:
-                        c["embedding"] = base64.b64decode(c["embedding"]["$blob"])
+                    _decode_tree_embedding(c)
                 src["meta"] = _meta_text(src.get("meta"))
                 nb_id = int(src["notebook_id"])
                 nb_created_at = payload.get("nb_created_at")
@@ -1707,7 +1719,7 @@ class Store:
                             "NOTEBOOK_IMPORT_INVALID",
                             "export embedding blob exceeds the field limit",
                         )
-                    c["embedding"] = base64.b64decode(blob64)
+                _decode_tree_embedding(c)
             for n in notes:
                 for k in ("title", "body", "created_at"):
                     n[k]
@@ -2006,10 +2018,7 @@ class Store:
                 doc["source_history"] = self._notebook_source_history(source_id)
                 payload = json.dumps(doc, ensure_ascii=False)
                 for c in doc["chunks"]:
-                    if c["embedding"] is not None:
-                        c["embedding"] = base64.b64decode(
-                            c["embedding"]["$blob"]
-                        )
+                    _decode_tree_embedding(c)
                 self._insert_tree_rows(
                     target_id,
                     doc["sources"],
