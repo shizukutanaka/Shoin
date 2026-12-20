@@ -1026,7 +1026,7 @@ def fetch_url(url: str) -> tuple[bytes, str, str]:
             # to exports/backups. Userinfo credentials are never used for
             # the fetch itself (requests carry no Authorization), so they
             # are dead weight that must never be persisted.
-            return body, ctype, redact_url_credentials(current)
+            return body, ctype, redact_url_credentials(parsed.geturl())
         except (OSError, http.client.HTTPException) as exc:
             raise IngestError("INGEST_FETCH_FAILED", f"fetch failed: {exc}") from exc
         finally:

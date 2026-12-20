@@ -4446,6 +4446,47 @@ class TestIngest(unittest.TestCase):
         self.assertEqual(cm.exception.code, "INGEST_FETCH_FAILED")
         self.assertNotIn("pw", str(cm.exception))
 
+    def test_fetch_url_final_url_uses_parser_representation(self) -> None:
+        """The persisted final URL must be the URL the parser actually fetched.
+
+        urlparse lowercases the scheme and strips ASCII newline, carriage-return,
+        and tab characters. Persisting the raw input instead stored an uppercase
+        scheme that refresh did not recognize as a URL, and could store a control
+        character inside the host even though the wire request went to the
+        stripped host.
+        """
+        import shoin.ingest as ing
+
+        def fake_getaddrinfo(host: str, *a: object, **k: object) -> list[object]:
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))]
+
+        class Resp:
+            status = 200
+
+            def getheader(self, name: str) -> str | None:
+                return "text/plain" if name == "Content-Type" else None
+
+            def read(self, n: int = -1) -> bytes:
+                return b"hello"
+
+        class FakeConn:
+            def request(self, *a: object, **k: object) -> None:
+                pass
+
+            def getresponse(self) -> Resp:
+                return Resp()
+
+            def close(self) -> None:
+                pass
+
+        with (
+            patch.object(ing.socket, "getaddrinfo", fake_getaddrinfo),
+            patch.object(ing, "_PinnedHTTPConnection", lambda *a, **k: FakeConn()),
+        ):
+            _body, _ctype, final = ing.fetch_url("HTTP://exa\nmple.com:080/x")
+        self.assertEqual(final, "http://example.com:080/x")
+        self.assertNotIn("\n", final)
+
     def test_extract_url_empty_error_strips_userinfo(self) -> None:
         """v0.2.677 (product-review #61): INGEST_EMPTY echoes the input
         URL — an error surfaced to the UI/stderr/log must not replay a
