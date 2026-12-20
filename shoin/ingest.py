@@ -791,6 +791,11 @@ def _validate_resolved(host: str) -> str:
     """
     try:
         infos = socket.getaddrinfo(host, None)
+    except UnicodeError as exc:
+        # getaddrinfo raises UnicodeError (not gaierror) when the IDNA codec
+        # rejects a label before resolution — an invalid-host input rejection,
+        # not a DNS reachability failure, and never a raw 500-class escape.
+        raise IngestError("INGEST_URL_BLOCKED", f"invalid host: {host!r}") from exc
     except socket.gaierror as exc:
         raise IngestError("INGEST_FETCH_FAILED", f"DNS resolution failed: {host}") from exc
     chosen = ""
@@ -1027,6 +1032,17 @@ def fetch_url(url: str) -> tuple[bytes, str, str]:
             # the fetch itself (requests carry no Authorization), so they
             # are dead weight that must never be persisted.
             return body, ctype, redact_url_credentials(parsed.geturl())
+        except UnicodeError as exc:
+            # http.client serializes the request target as ASCII and header
+            # values as Latin-1. Raw non-ASCII input (directly or via a
+            # redirect Location) is therefore rejected by the stdlib as
+            # UnicodeEncodeError — a ValueError, outside the OSError /
+            # HTTPException pair below. Keep the same rejection, but deliver
+            # it in the product's coded form rather than as a raw escape.
+            raise IngestError(
+                "INGEST_URL_BLOCKED",
+                f"URL cannot be encoded for an HTTP request: {exc}",
+            ) from exc
         except (OSError, http.client.HTTPException) as exc:
             raise IngestError("INGEST_FETCH_FAILED", f"fetch failed: {exc}") from exc
         finally:

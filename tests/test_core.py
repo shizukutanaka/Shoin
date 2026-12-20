@@ -4221,6 +4221,136 @@ class TestIngest(unittest.TestCase):
                 validate_public_url(url)
             self.assertEqual(cm.exception.code, "INGEST_URL_BLOCKED")
 
+    def test_fetch_url_raw_non_ascii_wire_fields_are_coded(self) -> None:
+        """Raw non-ASCII path/query/host input must fail as a coded rejection.
+
+        http.client serializes the request target as ASCII and header values as
+        Latin-1. A pasted IRI such as /日本 therefore fails inside the stdlib
+        with UnicodeEncodeError, which is neither OSError nor HTTPException and
+        used to escape the INGEST_* envelope as a raw 500/traceback. Shoin does
+        not percent-encode or IDNA-normalize such input (that would be an
+        acceptance-policy change); the rejection itself is correct, but it must
+        arrive as INGEST_URL_BLOCKED.
+        """
+        import shoin.ingest as ing
+
+        def fake_getaddrinfo(host: str, *a: object, **k: object) -> list[object]:
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))]
+
+        def fake_create_connection(addr: tuple[str, int], *a: object, **k: object) -> object:
+            raise OSError("short-circuit before real network")
+
+        for url in (
+            "http://example.com/日本",
+            "http://example.com/x?q=日本",
+            "http://日本.example/",
+            "http://ｅｘａｍｐｌｅ.com/",
+        ):
+            with (
+                self.subTest(url=url),
+                patch.object(ing.socket, "getaddrinfo", fake_getaddrinfo),
+                patch.object(ing.socket, "create_connection", fake_create_connection),
+                self.assertRaises(IngestError) as cm,
+            ):
+                ing.fetch_url(url)
+            self.assertEqual(cm.exception.code, "INGEST_URL_BLOCKED")
+
+    def test_fetch_url_percent_encoded_unicode_and_fragment_still_reach_connect(self) -> None:
+        """Containment must not narrow the inputs the fetch path already accepted.
+
+        A percent-encoded UTF-8 path is ASCII on the wire, and a fragment is not
+        sent at all. Both used to reach the connect stage; with the network
+        short-circuited they must still surface the ordinary coded fetch failure,
+        not the new invalid-wire-input rejection.
+        """
+        import shoin.ingest as ing
+
+        def fake_getaddrinfo(host: str, *a: object, **k: object) -> list[object]:
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))]
+
+        def fake_create_connection(addr: tuple[str, int], *a: object, **k: object) -> object:
+            raise OSError("short-circuit before real network")
+
+        for url in (
+            "http://example.com/%E6%97%A5%E6%9C%AC",
+            "http://example.com/x#日本",
+        ):
+            with (
+                self.subTest(url=url),
+                patch.object(ing.socket, "getaddrinfo", fake_getaddrinfo),
+                patch.object(ing.socket, "create_connection", fake_create_connection),
+                self.assertRaises(IngestError) as cm,
+            ):
+                ing.fetch_url(url)
+            self.assertEqual(cm.exception.code, "INGEST_FETCH_FAILED")
+
+    def test_fetch_url_redirect_to_raw_non_ascii_target_is_coded(self) -> None:
+        """A redirect Location carrying raw non-ASCII hits the same wire boundary.
+
+        The first hop is well-formed; the server-supplied target is what fails.
+        The fake connection reproduces http.client's relevant encodings (ASCII
+        request target, Latin-1 headers) so the pre-fix failure is the raw
+        UnicodeEncodeError rather than a test-double artifact.
+        """
+        import shoin.ingest as ing
+
+        def fake_getaddrinfo(host: str, *a: object, **k: object) -> list[object]:
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))]
+
+        calls = [0]
+
+        class Resp:
+            def __init__(self, status: int) -> None:
+                self.status = status
+
+            def getheader(self, name: str, default: str = "") -> str:
+                if name == "Location" and self.status == 302:
+                    return "/日本"
+                return "text/plain" if name == "Content-Type" else default
+
+            def read(self, n: int = -1) -> bytes:
+                return b"ok"
+
+        class FakeConn:
+            def request(self, method: str, path: str, headers: dict[str, str]) -> None:
+                path.encode("ascii")
+                for value in headers.values():
+                    value.encode("latin-1")
+
+            def getresponse(self) -> Resp:
+                calls[0] += 1
+                return Resp(302 if calls[0] == 1 else 200)
+
+            def close(self) -> None:
+                pass
+
+        with (
+            patch.object(ing.socket, "getaddrinfo", fake_getaddrinfo),
+            patch.object(ing, "_PinnedHTTPConnection", lambda *a, **k: FakeConn()),
+            self.assertRaises(IngestError) as cm,
+        ):
+            ing.fetch_url("http://example.com/start")
+        self.assertEqual(cm.exception.code, "INGEST_URL_BLOCKED")
+        self.assertEqual(calls[0], 1)
+
+    def test_validate_public_url_idna_unicode_error_is_coded(self) -> None:
+        """IDNA-invalid non-ASCII hosts must not escape getaddrinfo as UnicodeError.
+
+        A zero-width joiner label is non-ASCII input Python's IDNA codec rejects
+        before DNS resolution. socket.getaddrinfo surfaces that as UnicodeError,
+        not socket.gaierror, so it bypassed both existing coded branches.
+        """
+        import shoin.ingest as ing
+
+        with (
+            patch.object(
+                ing.socket, "getaddrinfo", side_effect=UnicodeError("label empty or too long")
+            ),
+            self.assertRaises(IngestError) as cm,
+        ):
+            ing.validate_public_url("http://\u200d.example/")
+        self.assertEqual(cm.exception.code, "INGEST_URL_BLOCKED")
+
     def test_ssrf_fetch_pins_validated_ip(self) -> None:
         """fetch_url must connect to the IP it validated with exactly one DNS call per hop.
 
@@ -22354,6 +22484,11 @@ class TestResidualGuards(unittest.TestCase):
                 # brackets eagerly (before the lazy .port check) — mapped
                 # to INGEST_URL_BLOCKED like every other malformed URL.
                 "ValueError", "ValueError", "ValueError",
+                # UnicodeError covers the stdlib's non-gaierror IDNA failure
+                # and http.client's non-ASCII wire serialization failure;
+                # both are classified into INGEST_*
+                # rather than escaping as raw 500-class exceptions.
+                "UnicodeError", "UnicodeError",
                 "socket.gaierror", "zlib.error", "zlib.error", "zlib.error",
             ],
             "llm.py": [
@@ -22686,7 +22821,9 @@ class TestResidualGuards(unittest.TestCase):
             "export.py": ["ValueError", "StoreError"],  # Invalid answer export format.
             # +1: _decode's binary guard (INGEST_BINARY) — v0.2.673.
             # +11: DOCX ZIP/XML limits, package structure, and encrypted input.
-            "ingest.py": ["IngestError"] * 46 + ["zlib.error", "RE-RAISE", "RE-RAISE"],
+            # +2: raw non-ASCII/IDNA-invalid URL input is re-raised as coded
+            #     INGEST_URL_BLOCKED at the getaddrinfo and http.client boundaries.
+            "ingest.py": ["IngestError"] * 48 + ["zlib.error", "RE-RAISE", "RE-RAISE"],
             "archive.py": ["ArchiveError"] * 33,  # Includes the worksheet notes root guard.
             "ocr.py": ["OCRError"] * 10 + ["first_error(ref)"],
              # +2: pdf_to_text's page-count + extracted-text bounds —
