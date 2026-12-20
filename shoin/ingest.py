@@ -982,7 +982,8 @@ def fetch_url(url: str) -> tuple[bytes, str, str]:
         default_port = 443 if parsed.scheme == "https" else 80
         port = parsed.port or default_port
         # RFC 7230 §5.4: Host header must include port when non-default.
-        host_header = host if port == default_port else f"{host}:{port}"
+        header_host = f"[{host}]" if ":" in host else host
+        host_header = header_host if port == default_port else f"{header_host}:{port}"
         path = parsed.path or "/"
         if parsed.query:
             path = f"{path}?{parsed.query}"

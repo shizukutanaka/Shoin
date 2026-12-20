@@ -4317,6 +4317,83 @@ class TestIngest(unittest.TestCase):
             "default port 80 must not appear in the Host header",
         )
 
+    def test_fetch_url_host_header_ipv6_literal_includes_non_default_port(self) -> None:
+        """RFC 7230 §5.4/§5.3: an IPv6 literal Host must keep its brackets.
+
+        urllib.parse strips the brackets into parsed.hostname, so rebuilding
+        the header as '{host}:{port}' produces the ambiguous invalid value
+        '2606:4700:4700::1111:8080'. The correct header is bracketed.
+        """
+        import shoin.ingest as ing
+
+        captured_headers: dict[str, str] = {}
+
+        def fake_getaddrinfo(host: str, *a: object, **k: object) -> list[object]:
+            return [(
+                socket.AF_INET6,
+                socket.SOCK_STREAM,
+                6,
+                "",
+                ("2606:4700:4700::1111", 0, 0, 0),
+            )]
+
+        class FakeConn:
+            def request(self, method: str, path: str, headers: dict[str, str]) -> None:
+                captured_headers.update(headers)
+                raise OSError("short-circuit")
+
+            def close(self) -> None:
+                pass
+
+        with (
+            patch.object(ing.socket, "getaddrinfo", fake_getaddrinfo),
+            patch.object(ing, "_PinnedHTTPConnection", lambda *a, **k: FakeConn()),
+            self.assertRaises(IngestError),
+        ):
+            ing.fetch_url("http://[2606:4700:4700::1111]:8080/path")
+
+        self.assertEqual(
+            captured_headers.get("Host"),
+            "[2606:4700:4700::1111]:8080",
+            "IPv6 literal with non-default port must be bracketed in the Host header",
+        )
+
+    def test_fetch_url_host_header_ipv6_literal_omits_default_port(self) -> None:
+        """Default-port IPv6 literal Host is '[addr]' with no port suffix."""
+        import shoin.ingest as ing
+
+        captured_headers: dict[str, str] = {}
+
+        def fake_getaddrinfo(host: str, *a: object, **k: object) -> list[object]:
+            return [(
+                socket.AF_INET6,
+                socket.SOCK_STREAM,
+                6,
+                "",
+                ("2606:4700:4700::1111", 0, 0, 0),
+            )]
+
+        class FakeConn:
+            def request(self, method: str, path: str, headers: dict[str, str]) -> None:
+                captured_headers.update(headers)
+                raise OSError("short-circuit")
+
+            def close(self) -> None:
+                pass
+
+        with (
+            patch.object(ing.socket, "getaddrinfo", fake_getaddrinfo),
+            patch.object(ing, "_PinnedHTTPConnection", lambda *a, **k: FakeConn()),
+            self.assertRaises(IngestError),
+        ):
+            ing.fetch_url("http://[2606:4700:4700::1111]/path")
+
+        self.assertEqual(
+            captured_headers.get("Host"),
+            "[2606:4700:4700::1111]",
+            "IPv6 literal with default port must be bracketed in the Host header",
+        )
+
     def test_fetch_url_strips_userinfo_from_final_url_and_errors(self) -> None:
         """v0.2.677 (product-review #61): the URL fetch_url returns
         becomes sources.origin — persisted in the DB and propagated to
