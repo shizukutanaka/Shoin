@@ -71,10 +71,8 @@ def seed(store: Store) -> int:
     return nb.id
 
 
-def fetch_with_raw_location(
-    location_template: bytes, extra_location_templates: tuple[bytes, ...] = ()
-):
-    """Fetch through a real loopback server emitting Location as exact bytes.
+def fetch_with_raw_responses(response_factory, operation):
+    """Run one fetch operation against exact-byte responses from a loopback server.
 
     DNS resolution is test-controlled to a public pinned address and the
     connect step is then redirected to the loopback listener, so the product's
@@ -90,14 +88,14 @@ def fetch_with_raw_location(
     listener.listen()
     listener.settimeout(0.2)
     port = listener.getsockname()[1]
-    location = location_template.replace(b"{PORT}", str(port).encode())
+    responses = response_factory(port)
     requests: list[bytes] = []
     validated: list[str] = []
 
     def serve() -> None:
         accepted = 0
         with listener:
-            while accepted < 2:
+            while accepted < len(responses):
                 try:
                     conn, _addr = listener.accept()
                 except TimeoutError:
@@ -120,22 +118,8 @@ def fetch_with_raw_location(
                     if not data:
                         continue
                     requests.append(data)
+                    response = responses[accepted]
                     accepted += 1
-                    if accepted == 1:
-                        locations = (location,) + tuple(
-                            template.replace(b"{PORT}", str(port).encode())
-                            for template in extra_location_templates
-                        )
-                        response = (
-                            b"HTTP/1.1 302 Found\r\n"
-                            + b"".join(b"Location: " + value + b"\r\n" for value in locations)
-                            + b"Content-Length: 0\r\nConnection: close\r\n\r\n"
-                        )
-                    else:
-                        response = (
-                            b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
-                            b"Content-Length: 2\r\nConnection: close\r\n\r\nok"
-                        )
                     try:
                         conn.sendall(response)
                     except BrokenPipeError:
@@ -166,7 +150,7 @@ def fetch_with_raw_location(
             patch.object(ing.socket, "create_connection", create_connection_for_probe),
         ):
             try:
-                outcome = ("success", ing.fetch_url(f"http://example.com:{port}/start"))
+                outcome = ("success", operation(f"http://example.com:{port}/start"))
             except Exception as exc:  # deliberately inspect the exact product failure shape
                 outcome = ("error", exc)
     finally:
@@ -175,6 +159,45 @@ def fetch_with_raw_location(
             listener.close()
             thread.join(1)
     return outcome, requests, validated, port
+
+
+def fetch_with_raw_location(
+    location_template: bytes, extra_location_templates: tuple[bytes, ...] = ()
+):
+    """Fetch through a real loopback server emitting Location as exact bytes."""
+    import shoin.ingest as ing
+
+    def response_factory(port: int) -> tuple[bytes, bytes]:
+        location = location_template.replace(b"{PORT}", str(port).encode())
+        locations = (location,) + tuple(
+            template.replace(b"{PORT}", str(port).encode())
+            for template in extra_location_templates
+        )
+        redirect = (
+            b"HTTP/1.1 302 Found\r\n"
+            + b"".join(b"Location: " + value + b"\r\n" for value in locations)
+            + b"Content-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+        success = (
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
+            b"Content-Length: 2\r\nConnection: close\r\n\r\nok"
+        )
+        return redirect, success
+
+    return fetch_with_raw_responses(response_factory, ing.fetch_url)
+
+
+def raw_http_response(
+    headers: tuple[tuple[bytes, bytes], ...], body: bytes, *, declare_length: bool = True
+) -> bytes:
+    """Build a minimal HTTP/1.1 200 response with exact header lines."""
+    return (
+        b"HTTP/1.1 200 OK\r\n"
+        + b"".join(name + b": " + value + b"\r\n" for name, value in headers)
+        + (b"Content-Length: " + str(len(body)).encode() + b"\r\n" if declare_length else b"")
+        + b"Connection: close\r\n\r\n"
+        + body
+    )
 
 
 class _RacyConn:
@@ -4621,6 +4644,128 @@ class TestIngest(unittest.TestCase):
         self.assertEqual(validated, ["example.com", "other.example"])
         self.assertEqual(len(requests), 2)
         self.assertIn(b"GET /pr HTTP/1.1", requests[1])
+
+    def test_extract_url_duplicate_identical_content_type_preserves_charset(self) -> None:
+        """Redundant identical Content-Type lines must keep their single charset.
+
+        HTTPResponse.getheader() comma-joins the duplicate singleton into a
+        value never sent as one field line. Before the containment, that made
+        the charset parameter `iso-8859-1, text/plain`, so the Latin-1 body
+        fell through to replacement-character mojibake even though both wire
+        lines named the same charset.
+        """
+        import shoin.ingest as ing
+
+        text = "café au lait - texte suffisamment long."
+        body = text.encode("iso-8859-1")
+        ctype = b"text/plain; charset=iso-8859-1"
+        for second in (ctype, ctype + b" \t"):
+            with self.subTest(second=second):
+                response = raw_http_response(
+                    ((b"Content-Type", ctype), (b"Content-Type", second)), body
+                )
+                outcome, requests, _validated, _port = fetch_with_raw_responses(
+                    lambda _port, response=response: (response,), ing.extract_url
+                )
+                kind, result = outcome
+                self.assertEqual(kind, "success")
+                self.assertEqual(result.text, text)
+                self.assertEqual(len(requests), 1)
+
+    def test_extract_url_conflicting_duplicate_content_type_is_contained(self) -> None:
+        """Conflicting Content-Type repetitions have no single wire meaning.
+
+        They must stop as a coded fetch failure rather than letting an invented
+        comma+space select type dispatch or erase a charset parameter.
+        """
+        import shoin.ingest as ing
+
+        body = "café au lait".encode("iso-8859-1")
+        latin = b"text/plain; charset=iso-8859-1"
+        for pair in (
+            (latin, b"text/plain; charset=utf-8"),
+            (latin, b"text/html; charset=iso-8859-1"),
+        ):
+            with self.subTest(pair=pair):
+                response = raw_http_response(
+                    ((b"Content-Type", pair[0]), (b"Content-Type", pair[1])), body
+                )
+                outcome, requests, _validated, _port = fetch_with_raw_responses(
+                    lambda _port, response=response: (response,), ing.extract_url
+                )
+                kind, result = outcome
+                self.assertEqual(kind, "error")
+                self.assertIsInstance(result, IngestError)
+                self.assertEqual(result.code, "INGEST_FETCH_FAILED")
+                self.assertEqual(len(requests), 1)
+
+    def test_extract_url_combined_content_type_repetition_is_interpreted(self) -> None:
+        """A proxy-combined singleton is the same repetition shape as duplicate lines."""
+        import shoin.ingest as ing
+
+        text = "café au lait - texte suffisamment long."
+        body = text.encode("iso-8859-1")
+        latin = b"text/plain; charset=iso-8859-1"
+        for label, combined in (
+            ("identical", latin + b", " + latin),
+            ("conflicting", latin + b", text/plain; charset=utf-8"),
+        ):
+            with self.subTest(label=label):
+                response = raw_http_response(((b"Content-Type", combined),), body)
+                outcome, requests, _validated, _port = fetch_with_raw_responses(
+                    lambda _port, response=response: (response,), ing.extract_url
+                )
+                kind, result = outcome
+                if label == "identical":
+                    self.assertEqual(kind, "success")
+                    self.assertEqual(result.text, text)
+                else:
+                    self.assertEqual(kind, "error")
+                    self.assertIsInstance(result, IngestError)
+                    self.assertEqual(result.code, "INGEST_FETCH_FAILED")
+                self.assertEqual(len(requests), 1)
+
+    def test_extract_url_single_content_type_quoted_comma_still_decodes(self) -> None:
+        """A comma inside one quoted parameter is wire text, not duplication."""
+        import shoin.ingest as ing
+
+        text = "café au lait - texte suffisamment long."
+        body = text.encode("iso-8859-1")
+        response = raw_http_response(
+            ((b"Content-Type", b'text/plain; note="a,b"; charset=iso-8859-1'),),
+            body,
+        )
+        outcome, requests, _validated, _port = fetch_with_raw_responses(
+            lambda _port: (response,), ing.extract_url
+        )
+        kind, result = outcome
+        self.assertEqual(kind, "success")
+        self.assertEqual(result.text, text)
+        self.assertEqual(len(requests), 1)
+
+    def test_extract_url_duplicate_content_encoding_remains_list_concatenation(self) -> None:
+        """Content-Encoding is a list field, so duplicate gzip means two layers."""
+        import gzip as _gzip
+
+        import shoin.ingest as ing
+
+        plain = b"plain ascii body text"
+        body = _gzip.compress(_gzip.compress(plain))
+        response = raw_http_response(
+            (
+                (b"Content-Type", b"text/plain"),
+                (b"Content-Encoding", b"gzip"),
+                (b"Content-Encoding", b"gzip"),
+            ),
+            body,
+        )
+        outcome, requests, _validated, _port = fetch_with_raw_responses(
+            lambda _port: (response,), ing.extract_url
+        )
+        kind, result = outcome
+        self.assertEqual(kind, "success")
+        self.assertEqual(result.text, plain.decode())
+        self.assertEqual(len(requests), 1)
 
     def test_validate_public_url_idna_unicode_error_is_coded(self) -> None:
         """IDNA-invalid non-ASCII hosts must not escape getaddrinfo as UnicodeError.
@@ -23123,7 +23268,9 @@ class TestResidualGuards(unittest.TestCase):
             #     coded raise moved into _redirect_location_text, whose duplicate,
             #     empty-after-OWS, ASCII-control, and authority-less guards are all
             #     coded IngestError containment rather than generic escapes.
-            "ingest.py": ["IngestError"] * 52 + ["zlib.error", "RE-RAISE", "RE-RAISE"],
+            # +1: conflicting duplicate Content-Type response headers are a
+            #     coded fetch failure rather than comma-synthesized metadata.
+            "ingest.py": ["IngestError"] * 53 + ["zlib.error", "RE-RAISE", "RE-RAISE"],
             "archive.py": ["ArchiveError"] * 33,  # Includes the worksheet notes root guard.
             "ocr.py": ["OCRError"] * 10 + ["first_error(ref)"],
              # +2: pdf_to_text's page-count + extracted-text bounds —

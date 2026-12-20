@@ -946,6 +946,21 @@ def _location_text(location: str) -> str:
         return location
 
 
+def _response_header_values(resp: http.client.HTTPResponse, name: str) -> list[str]:
+    """Return repeated field lines separately when the real header map is present."""
+    headers = getattr(resp, "headers", None)
+    get_all = getattr(headers, "get_all", None) if headers is not None else None
+    if callable(get_all):
+        values = get_all(name)
+        if values is not None:
+            return [str(value) for value in values]
+    value = resp.getheader(name)
+    # Response test doubles commonly use an empty-string default for absence;
+    # a real HTTPResponse is handled through get_all() above, so this fallback
+    # cannot confuse that shim with a present empty field line.
+    return [] if value is None or value == "" else [value]
+
+
 def _location_values(resp: http.client.HTTPResponse) -> list[str]:
     """Return Location values without combining singleton headers.
 
@@ -955,14 +970,64 @@ def _location_values(resp: http.client.HTTPResponse) -> list[str]:
     fragment-bearing Locations can become one successful fetch whose persisted
     final URL was never any single server-supplied target.
     """
-    headers = getattr(resp, "headers", None)
-    get_all = getattr(headers, "get_all", None) if headers is not None else None
-    if callable(get_all):
-        values = get_all("Location")
-        if values is not None:
-            return [str(value) for value in values]
-    value = resp.getheader("Location")
-    return [] if value is None else [value]
+    return _response_header_values(resp, "Location")
+
+
+def _content_type_field_values(value: str) -> list[str]:
+    """Split a comma-combined Content-Type only at commas outside quoted strings."""
+    parts: list[str] = []
+    part: list[str] = []
+    quoted = False
+    escaped = False
+    significant = ""
+    for ch in value:
+        if escaped:
+            part.append(ch)
+            escaped = False
+            continue
+        if quoted and ch == "\\":
+            part.append(ch)
+            escaped = True
+            continue
+        if ch == '"' and (quoted or significant == "="):
+            part.append(ch)
+            quoted = not quoted
+            if not quoted:
+                significant = ch
+            continue
+        if ch == "," and not quoted:
+            parts.append("".join(part).strip(" \t"))
+            part = []
+            significant = ""
+            continue
+        part.append(ch)
+        if not quoted and ch not in " \t":
+            significant = ch
+    parts.append("".join(part).strip(" \t"))
+    return parts
+
+
+def _content_type_text(resp: http.client.HTTPResponse) -> str:
+    """Read Content-Type without interpreting a comma-combined singleton.
+
+    Content-Type is defined as one media-type, not a list field. Repeating the
+    same field line — directly or through the combined comma form — is redundant
+    but unambiguous; preserving that single value keeps its charset effective.
+    Conflicting repetitions have no single wire interpretation, and the invented
+    comma+space can otherwise erase the charset or change the type dispatch, so
+    they are contained as a fetch failure.
+    """
+    values: list[str] = []
+    for line in _response_header_values(resp, "Content-Type"):
+        values.extend(_content_type_field_values(line.strip(" \t")))
+    if not values:
+        return ""
+    first = values[0]
+    if any(value != first for value in values[1:]):
+        raise IngestError(
+            "INGEST_FETCH_FAILED", "response has conflicting Content-Type headers"
+        )
+    return first
 
 
 def _redirect_location_text(resp: http.client.HTTPResponse) -> str:
@@ -1103,7 +1168,7 @@ def fetch_url(url: str) -> tuple[bytes, str, str]:
                 )
             _check_size(body)
             body = _decode_content_encoding(resp.getheader("Content-Encoding"), body)
-            ctype = resp.getheader("Content-Type") or ""
+            ctype = _content_type_text(resp)
             # v0.2.677 (product-review #61): the returned URL becomes the
             # source's stored origin — persisted in the DB and propagated
             # to exports/backups. Userinfo credentials are never used for
