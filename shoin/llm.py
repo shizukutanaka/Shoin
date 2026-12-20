@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import math
 import sys
 import time
 import urllib.error
@@ -437,15 +438,40 @@ class LLMClient:
             EMBED_TIMEOUT_SEC,
         )
         try:
-            items = sorted(data["data"], key=lambda d: int(d.get("index", 0)))
-            vecs = [[float(x) for x in item["embedding"]] for item in items]
+            raw_indexed = []
+            for d in data["data"]:
+                index = d.get("index", 0)
+                if isinstance(index, bool) or not isinstance(index, int):
+                    index = -1
+                raw_indexed.append((index, d))
+            indexed = sorted(raw_indexed, key=lambda pair: pair[0])
+            if len(indexed) != len(texts) or [i for i, _ in indexed] != list(
+                range(len(texts))
+            ):
+                raise LLMError(
+                    "SYSTEM_LLM_BAD_RESPONSE",
+                    f"embedding count/index mismatch: got {len(indexed)}, expected {len(texts)}",
+                )
+            vecs = []
+            for _, item in indexed:
+                raw_vec = item["embedding"]
+                if (
+                    not isinstance(raw_vec, list)
+                    or not raw_vec
+                    or any(
+                        isinstance(x, bool)
+                        or not isinstance(x, (int, float))
+                        or not math.isfinite(float(x))
+                        for x in raw_vec
+                    )
+                    or not any(float(x) != 0.0 for x in raw_vec)
+                ):
+                    raise LLMError(
+                        "SYSTEM_LLM_BAD_RESPONSE", "invalid embedding vector in response"
+                    )
+                vecs.append([float(x) for x in raw_vec])
         except (KeyError, TypeError, ValueError, OverflowError, AttributeError) as exc:
             raise LLMError("SYSTEM_LLM_BAD_RESPONSE", "missing embeddings in response") from exc
-        if len(vecs) != len(texts):
-            raise LLMError(
-                "SYSTEM_LLM_BAD_RESPONSE",
-                f"embedding count mismatch: got {len(vecs)}, expected {len(texts)}",
-            )
         dims = {len(v) for v in vecs}
         if len(dims) > 1:
             raise LLMError(

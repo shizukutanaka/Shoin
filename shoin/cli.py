@@ -1490,6 +1490,11 @@ def _cmd_backup(
     return 0
 
 
+def _read_capped_file(path: Path, limit: int) -> bytes:
+    with path.open(mode="rb") as stream:
+        return stream.read(limit + 1)
+
+
 def _cmd_import(store: Store, args: argparse.Namespace) -> int:
     """`shoin import <file>` (v0.2.655) — rebuild a notebook from an
     `export --format tree` document under fresh ids. "-" reads stdin so
@@ -1514,7 +1519,7 @@ def _cmd_import(store: Store, args: argparse.Namespace) -> int:
             p = Path(str(args.file)).expanduser()
             if p.stat().st_size > MAX_IMPORT_BYTES:
                 raise oversize
-            raw_bytes = p.read_bytes()
+            raw_bytes = _read_capped_file(p, MAX_IMPORT_BYTES)
             if len(raw_bytes) > MAX_IMPORT_BYTES:
                 raise oversize
         raw = json.loads(raw_bytes.decode("utf-8"))
@@ -1584,7 +1589,7 @@ def _cmd_eval(store: Store, llm: ChatBackend, args: argparse.Namespace) -> int:
         p = Path(str(args.cases)).expanduser()
         if p.stat().st_size > MAX_IMPORT_BYTES:
             raise oversize
-        raw_bytes = p.read_bytes()
+        raw_bytes = _read_capped_file(p, MAX_IMPORT_BYTES)
         if len(raw_bytes) > MAX_IMPORT_BYTES:
             raise oversize
         raw = json.loads(raw_bytes.decode("utf-8"))
@@ -1634,7 +1639,7 @@ def _cmd_eval(store: Store, llm: ChatBackend, args: argparse.Namespace) -> int:
             base_p = Path(str(args.diff)).expanduser()
             if base_p.stat().st_size > MAX_IMPORT_BYTES:
                 raise base_oversize
-            base_bytes = base_p.read_bytes()
+            base_bytes = _read_capped_file(base_p, MAX_IMPORT_BYTES)
             if len(base_bytes) > MAX_IMPORT_BYTES:
                 raise base_oversize
             base_raw = json.loads(base_bytes.decode("utf-8"))

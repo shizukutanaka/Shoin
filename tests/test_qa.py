@@ -1485,6 +1485,94 @@ class TestLLMClient(unittest.TestCase):
             result = client.embed(["hello"])
         self.assertEqual(result, [[0.1, 0.2, 0.3]])
 
+    def test_embed_rejects_duplicate_or_out_of_range_indices(self) -> None:
+        """Index fields must be a permutation of the requested batch.
+
+        Count equality alone is not enough: duplicate or out-of-range indices
+        still yield len(data) == len(texts), while sorting silently assigns a
+        vector to the wrong input text. Out-of-order complete responses remain
+        valid and must be restored to input order.
+        """
+        from unittest.mock import patch
+
+        from shoin.llm import LLMClient, LLMError
+
+        client = LLMClient(embedding_model="test-model")
+        bad_responses = (
+            [
+                {"index": 0, "embedding": [1.0, 0.0]},
+                {"index": 0, "embedding": [0.0, 1.0]},
+            ],
+            [
+                {"index": 0, "embedding": [1.0, 0.0]},
+                {"index": 2, "embedding": [0.0, 1.0]},
+            ],
+            [
+                {"index": -1, "embedding": [1.0, 0.0]},
+                {"index": 1, "embedding": [0.0, 1.0]},
+            ],
+            [
+                {"index": 0, "embedding": [1.0, 0.0]},
+                {"index": True, "embedding": [0.0, 1.0]},
+            ],
+            [
+                {"index": 0, "embedding": [1.0, 0.0]},
+                {"index": 1.9, "embedding": [0.0, 1.0]},
+            ],
+            [
+                {"index": 0, "embedding": [1.0, 0.0]},
+                {"index": "1", "embedding": [0.0, 1.0]},
+            ],
+        )
+        for data in bad_responses:
+            with self.subTest(data=data):
+                with patch.object(client, "_post", return_value={"data": data}):
+                    with self.assertRaises(LLMError) as cm:
+                        client.embed(["text one", "text two"])
+                self.assertEqual(cm.exception.code, "SYSTEM_LLM_BAD_RESPONSE")
+
+        out_of_order = {
+            "data": [
+                {"index": 1, "embedding": [0.0, 1.0]},
+                {"index": 0, "embedding": [1.0, 0.0]},
+            ]
+        }
+        with patch.object(client, "_post", return_value=out_of_order):
+            self.assertEqual(
+                client.embed(["text one", "text two"]),
+                [[1.0, 0.0], [0.0, 1.0]],
+            )
+
+    def test_embed_rejects_non_finite_or_coerced_vectors(self) -> None:
+        """Embedding responses must carry non-empty finite float vectors.
+
+        float() coercion accepts bools, numeric strings, NaN and infinities. If
+        those pass this boundary they enter the vector index and then lose every
+        cosine comparison silently, so the malformed endpoint response must be
+        classified as SYSTEM_LLM_BAD_RESPONSE instead.
+        """
+        from unittest.mock import patch
+
+        from shoin.llm import LLMClient, LLMError
+
+        client = LLMClient(embedding_model="test-model")
+        cases = (
+            [],
+            [0.0, 0.0],
+            [float("nan"), 1.0],
+            [float("inf"), 1.0],
+            [float("-inf"), 1.0],
+            [True, 1.0],
+            ["1.0", 0.0],
+        )
+        for embedding in cases:
+            with self.subTest(embedding=embedding):
+                fake_resp = {"data": [{"index": 0, "embedding": embedding}]}
+                with patch.object(client, "_post", return_value=fake_resp):
+                    with self.assertRaises(LLMError) as cm:
+                        client.embed(["hello"])
+                self.assertEqual(cm.exception.code, "SYSTEM_LLM_BAD_RESPONSE")
+
 
 class TestTruncateTokens(unittest.TestCase):
     def test_zero_limit_returns_empty(self) -> None:

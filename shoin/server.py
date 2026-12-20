@@ -412,6 +412,10 @@ class _Handler(BaseHTTPRequestHandler):
             self._drain(n)  # consume (bounded) so the error response reaches the client
             raise IngestError("INGEST_FILE_TOO_LARGE", "request body too large")
         raw = self.rfile.read(n) if n else b"{}"
+        if n and len(raw) != n:
+            raise StoreError(
+                "VALIDATION_FIELD_FORMAT_INVALID", "request body shorter than Content-Length"
+            )
         try:
             data = json.loads(raw.decode("utf-8"), parse_constant=_reject_non_finite)
         except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
@@ -795,7 +799,12 @@ class _Handler(BaseHTTPRequestHandler):
         # a 5xx or truncated tail would only break the optional hook.
         try:
             path = theme_css_path()
-            body = b"" if path.stat().st_size > _THEME_CSS_LIMIT else path.read_bytes()
+            if path.stat().st_size > _THEME_CSS_LIMIT or not path.is_file():
+                body = b""
+            else:
+                with path.open(mode="rb") as f:
+                    data = f.read(_THEME_CSS_LIMIT + 1)
+                body = b"" if len(data) > _THEME_CSS_LIMIT else data
         except OSError:
             body = b""
         self._headers(
@@ -1181,6 +1190,8 @@ class _Handler(BaseHTTPRequestHandler):
             self._drain(n)
             raise IngestError("INGEST_FILE_TOO_LARGE", "upload exceeds 10MB limit")
         data = self.rfile.read(n)
+        if len(data) != n:
+            raise IngestError("INGEST_FETCH_FAILED", "upload body shorter than Content-Length")
         # tmp_path is set as soon as the temp file is created — before the write —
         # so the finally always has a valid path to unlink even if write() fails.
         tmp_path: Path | None = None
