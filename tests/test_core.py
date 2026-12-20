@@ -12,6 +12,7 @@ import socket
 import sqlite3
 import sys
 import tempfile
+import threading
 import unittest
 from collections.abc import Callable
 from pathlib import Path
@@ -68,6 +69,105 @@ def seed(store: Store) -> int:
     src2 = store.add_source(nb.id, "txt", "doc-en", "mem://en", "sha-en")
     store.add_chunks(src2.id, [EN, "The quick brown fox jumps over the lazy dog."])
     return nb.id
+
+
+def fetch_with_raw_location(location_template: bytes):
+    """Fetch through a real loopback server emitting Location as exact bytes.
+
+    DNS resolution is test-controlled to a public pinned address and the
+    connect step is then redirected to the loopback listener, so the product's
+    URL parsing, IDNA failure handling, and SSRF address classification all
+    still run. The requests travel over real sockets through http.client's
+    real header parser and request serializer.
+    """
+    import shoin.ingest as ing
+
+    listener = socket.socket()
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen()
+    listener.settimeout(0.2)
+    port = listener.getsockname()[1]
+    location = location_template.replace(b"{PORT}", str(port).encode())
+    requests: list[bytes] = []
+    validated: list[str] = []
+
+    def serve() -> None:
+        accepted = 0
+        with listener:
+            while accepted < 2:
+                try:
+                    conn, _addr = listener.accept()
+                except TimeoutError:
+                    if accepted:
+                        break
+                    continue
+                except OSError:
+                    break
+                with conn:
+                    conn.settimeout(1)
+                    data = b""
+                    try:
+                        while b"\r\n\r\n" not in data:
+                            piece = conn.recv(4096)
+                            if not piece:
+                                break
+                            data += piece
+                    except TimeoutError:
+                        pass
+                    if not data:
+                        continue
+                    requests.append(data)
+                    accepted += 1
+                    if accepted == 1:
+                        response = (
+                            b"HTTP/1.1 302 Found\r\nLocation: " + location
+                            + b"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
+                    else:
+                        response = (
+                            b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
+                            b"Content-Length: 2\r\nConnection: close\r\n\r\nok"
+                        )
+                    try:
+                        conn.sendall(response)
+                    except BrokenPipeError:
+                        pass
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+
+    def getaddrinfo_for_probe(host: str, *args: object, **kwargs: object) -> list[object]:
+        validated.append(host)
+        host.encode("idna")  # real getaddrinfo rejects IDNA-invalid input before DNS
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))]
+
+    def create_connection_for_probe(address: tuple[str, int], *args: object, **kwargs: object):
+        conn = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            if args:
+                conn.settimeout(args[0])
+            conn.connect(("127.0.0.1", address[1]))
+            return conn
+        except Exception:
+            conn.close()
+            raise
+
+    try:
+        with (
+            patch.object(ing.socket, "getaddrinfo", getaddrinfo_for_probe),
+            patch.object(ing.socket, "create_connection", create_connection_for_probe),
+        ):
+            try:
+                outcome = ("success", ing.fetch_url(f"http://example.com:{port}/start"))
+            except Exception as exc:  # deliberately inspect the exact product failure shape
+                outcome = ("error", exc)
+    finally:
+        thread.join(1)
+        if thread.is_alive():
+            listener.close()
+            thread.join(1)
+    return outcome, requests, validated, port
 
 
 class _RacyConn:
@@ -4332,6 +4432,91 @@ class TestIngest(unittest.TestCase):
             ing.fetch_url("http://example.com/start")
         self.assertEqual(cm.exception.code, "INGEST_URL_BLOCKED")
         self.assertEqual(calls[0], 1)
+
+    def test_fetch_url_redirect_raw_utf8_fragment_matches_direct_input(self) -> None:
+        """Raw UTF-8 fragment bytes must keep their UTF-8 interpretation.
+
+        http.client's header layer exposes wire bytes as Latin-1 characters.
+        Before the redirect decode was reversed, the fragment was fetched as
+        /ascii but persisted as #æ¥æ¬, while directly entering the same URL
+        preserves #日本. The wire bytes here are exactly UTF-8 for 日本.
+        """
+        outcome, requests, _validated, port = fetch_with_raw_location(
+            b"/ascii#" + "日本".encode()
+        )
+        kind, result = outcome
+        self.assertEqual(kind, "success")
+        _body, _ctype, final = result
+        self.assertEqual(final, f"http://example.com:{port}/ascii#日本")
+        self.assertEqual(len(requests), 2)
+        self.assertIn(b"GET /ascii HTTP/1.1", requests[1])
+
+    def test_fetch_url_redirect_raw_utf8_host_validates_utf8_target(self) -> None:
+        """A raw UTF-8 host must be resolved as that host, not its Latin-1 mojibake.
+
+        é is two bytes on the wire. Latin-1 reinterpreting them as Ã© changes
+        the IDNA resolution target from xn--exmple-cva to xn--exmple-jia77b —
+        a different registrable name. The validation boundary is where DNS
+        interpretation happens, so it must receive exémple.com.
+        """
+        outcome, requests, validated, port = fetch_with_raw_location(
+            b"http://ex" + "é".encode() + b"mple.com:{PORT}/ascii"
+        )
+        kind, result = outcome
+        self.assertEqual(kind, "success")
+        _body, _ctype, final = result
+        self.assertEqual(validated[-1], "exémple.com")
+        self.assertEqual(final, f"http://exémple.com:{port}/ascii")
+        self.assertEqual(len(requests), 2)
+        self.assertIn(b"GET /ascii HTTP/1.1", requests[1])
+
+    def test_fetch_url_redirect_raw_utf8_path_and_query_stay_coded_rejections(self) -> None:
+        """UTF-8 interpretation must not smuggle in a new acceptance policy.
+
+        Directly entered raw non-ASCII paths and queries are rejected because
+        http.client's request target is ASCII. A redirect carrying those same
+        characters as raw UTF-8 must meet the same coded boundary, rather than
+        being percent-encoded or fetched as Latin-1 mojibake.
+        """
+        for template in (
+            b"/" + "日本".encode(),
+            b"/x?q=" + "日本".encode(),
+        ):
+            with self.subTest(template=template):
+                outcome, requests, _validated, _port = fetch_with_raw_location(template)
+                kind, result = outcome
+                self.assertEqual(kind, "error")
+                self.assertIsInstance(result, IngestError)
+                self.assertEqual(result.code, "INGEST_URL_BLOCKED")
+                self.assertEqual(len(requests), 1)
+
+    def test_fetch_url_redirect_invalid_utf8_host_bytes_keep_coded_rejection(self) -> None:
+        """Invalid UTF-8 bytes keep their Latin-1 meaning and existing host policy.
+
+        A C1 control is not valid UTF-8 here, so there is no better decoding to
+        invent: the byte-faithful U+0080 host reaches the same IDNA boundary as
+        before and is rejected in coded form rather than connected to.
+        """
+        outcome, requests, validated, _port = fetch_with_raw_location(
+            b"http://ex" + bytes([0x80]) + b"mple.com:{PORT}/ascii"
+        )
+        kind, result = outcome
+        self.assertEqual(kind, "error")
+        self.assertIsInstance(result, IngestError)
+        self.assertEqual(result.code, "INGEST_URL_BLOCKED")
+        self.assertEqual(validated[-1], "ex" + chr(0x80) + "mple.com")
+        self.assertEqual(len(requests), 1)
+
+    def test_fetch_url_redirect_positive_ascii_control_real_server(self) -> None:
+        """The normal redirect path is unchanged on a real byte-level server."""
+        outcome, requests, validated, port = fetch_with_raw_location(b"/final;v=2?q=1")
+        kind, result = outcome
+        self.assertEqual(kind, "success")
+        _body, _ctype, final = result
+        self.assertEqual(final, f"http://example.com:{port}/final;v=2?q=1")
+        self.assertEqual(validated, ["example.com", "example.com"])
+        self.assertEqual(len(requests), 2)
+        self.assertIn(b"GET /final;v=2?q=1 HTTP/1.1", requests[1])
 
     def test_validate_public_url_idna_unicode_error_is_coded(self) -> None:
         """IDNA-invalid non-ASCII hosts must not escape getaddrinfo as UnicodeError.
@@ -22489,6 +22674,10 @@ class TestResidualGuards(unittest.TestCase):
                 # both are classified into INGEST_*
                 # rather than escaping as raw 500-class exceptions.
                 "UnicodeError", "UnicodeError",
+                # Redirect Location bytes that are not valid UTF-8 keep the
+                # stdlib's byte-faithful Latin-1 interpretation; only valid
+                # UTF-8 is re-decoded (wave 279).
+                "UnicodeDecodeError",
                 "socket.gaierror", "zlib.error", "zlib.error", "zlib.error",
             ],
             "llm.py": [
@@ -22653,7 +22842,10 @@ class TestResidualGuards(unittest.TestCase):
             # config.py +2: endpoint_is_external's probes degrade to a
             # verdict (v0.2.674) — unparseable URL → local (cannot
             # transmit = not a leak); non-IP hostname → external.
-            "config.py": 9, "evaluate.py": 1, "export.py": 1, "ingest.py": 2,
+            # ingest.py +1: non-UTF-8 Location bytes keep the stdlib's
+            # byte-faithful Latin-1 text rather than inventing another
+            # decoding policy (wave 279).
+            "config.py": 9, "evaluate.py": 1, "export.py": 1, "ingest.py": 3,
             "llm.py": 2,
             # log.py +1: emit()'s stderr-write guard — logging must never
             # break the operation it reports (v0.2.652).

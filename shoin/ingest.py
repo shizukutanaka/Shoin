@@ -916,6 +916,25 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
 _REDIRECT_CODES = frozenset({301, 302, 303, 307, 308})
 
 
+def _location_text(location: str) -> str:
+    """Decode a Location header's wire bytes as UTF-8 when they are valid UTF-8.
+
+    http.client exposes header bytes through Latin-1, which is lossless for the
+    wire bytes but not the character interpretation web servers use when they
+    emit a raw UTF-8 URL. Reversing that first decode preserves invalid or
+    non-UTF-8 bytes exactly as before; valid UTF-8 is interpreted as the same
+    Unicode URL a user could have entered directly, where the existing input
+    policy then applies unchanged.
+    """
+    if any(ord(ch) > 0xFF for ch in location):
+        return location
+    wire = location.encode("latin-1")
+    try:
+        return wire.decode("utf-8")
+    except UnicodeDecodeError:
+        return location
+
+
 def _inflate(body: bytes, wbits: int, *, multi_member: bool = False) -> bytes:
     """Inflate with the output bounded DURING decompression: a small encoded body
     can expand ~1000x per layer, so checking the size afterwards is too late."""
@@ -1009,7 +1028,7 @@ def fetch_url(url: str) -> tuple[bytes, str, str]:
                 location = resp.getheader("Location")
                 if not location:
                     raise IngestError("INGEST_FETCH_FAILED", "redirect without Location")
-                current = urllib.parse.urljoin(current, location)
+                current = urllib.parse.urljoin(current, _location_text(location))
                 continue
             if resp.status >= 400:
                 raise IngestError(
