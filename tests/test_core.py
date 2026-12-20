@@ -4487,6 +4487,95 @@ class TestIngest(unittest.TestCase):
         self.assertEqual(final, "http://example.com:080/x")
         self.assertNotIn("\n", final)
 
+    def test_fetch_url_semicolon_path_parameters_reach_the_wire(self) -> None:
+        """A semicolon in the final path segment is path data, not a separate
+        request-target component.
+
+        urlparse historically splits that suffix into .params, so building the
+        wire target from .path alone silently fetched /resource while persisting
+        /resource;version=1. HTTP path semantics are urlsplit's: the semicolon
+        stays inside the path on both the wire and in the stored final URL.
+        """
+        import shoin.ingest as ing
+
+        captured_paths: list[str] = []
+
+        def fake_getaddrinfo(host: str, *a: object, **k: object) -> list[object]:
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))]
+
+        class Resp:
+            status = 200
+
+            def getheader(self, name: str) -> str | None:
+                return "text/plain" if name == "Content-Type" else None
+
+            def read(self, n: int = -1) -> bytes:
+                return b"hello"
+
+        class FakeConn:
+            def request(self, method: str, path: str, headers: dict[str, str]) -> None:
+                captured_paths.append(path)
+
+            def getresponse(self) -> Resp:
+                return Resp()
+
+            def close(self) -> None:
+                pass
+
+        with (
+            patch.object(ing.socket, "getaddrinfo", fake_getaddrinfo),
+            patch.object(ing, "_PinnedHTTPConnection", lambda *a, **k: FakeConn()),
+        ):
+            _body, _ctype, final = ing.fetch_url(
+                "http://example.com/resource;version=1?x=1"
+            )
+        self.assertEqual(captured_paths, ["/resource;version=1?x=1"])
+        self.assertEqual(final, "http://example.com/resource;version=1?x=1")
+
+    def test_fetch_url_redirect_semicolon_path_parameters_reach_the_wire(self) -> None:
+        """The same wire/persisted-target identity must hold after a redirect:
+        the final URL names /final;v=2, so the second request must not fetch
+        the different path /final with the suffix silently dropped."""
+        import shoin.ingest as ing
+
+        captured_paths: list[str] = []
+
+        def fake_getaddrinfo(host: str, *a: object, **k: object) -> list[object]:
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))]
+
+        class Resp:
+            def __init__(self, status: int) -> None:
+                self.status = status
+
+            def getheader(self, name: str) -> str | None:
+                if name == "Location":
+                    return "/final;v=2?q=1"
+                return "text/plain" if name == "Content-Type" else None
+
+            def read(self, n: int = -1) -> bytes:
+                return b"hello"
+
+        class FakeConn:
+            calls = 0
+
+            def request(self, method: str, path: str, headers: dict[str, str]) -> None:
+                captured_paths.append(path)
+
+            def getresponse(self) -> Resp:
+                FakeConn.calls += 1
+                return Resp(302 if FakeConn.calls == 1 else 200)
+
+            def close(self) -> None:
+                pass
+
+        with (
+            patch.object(ing.socket, "getaddrinfo", fake_getaddrinfo),
+            patch.object(ing, "_PinnedHTTPConnection", lambda *a, **k: FakeConn()),
+        ):
+            _body, _ctype, final = ing.fetch_url("http://example.com/start")
+        self.assertEqual(captured_paths, ["/start", "/final;v=2?q=1"])
+        self.assertEqual(final, "http://example.com/final;v=2?q=1")
+
     def test_extract_url_empty_error_strips_userinfo(self) -> None:
         """v0.2.677 (product-review #61): INGEST_EMPTY echoes the input
         URL — an error surfaced to the UI/stderr/log must not replay a

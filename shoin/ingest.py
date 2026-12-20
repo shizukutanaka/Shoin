@@ -838,16 +838,16 @@ def _validate_resolved(host: str) -> str:
     return chosen
 
 
-def validate_public_url(url: str) -> tuple[urllib.parse.ParseResult, str]:
+def validate_public_url(url: str) -> tuple[urllib.parse.SplitResult, str]:
     """Reject non-http(s) schemes and hosts resolving to non-public addresses.
 
     Returns (parsed_url, pinned_ip) so callers can connect to the validated IP
     directly without a second DNS lookup.
     """
     try:
-        parsed = urllib.parse.urlparse(url)
+        parsed = urllib.parse.urlsplit(url)
     except ValueError as exc:
-        # urlparse validates bracketed hosts eagerly (e.g. "http://[::1"):
+        # urlsplit validates bracketed hosts eagerly (e.g. "http://[::1"):
         # ValueError must not escape as a 500-class leak — map to the same
         # coded rejection as every other malformed URL (v0.2.45 defect class).
         raise IngestError("INGEST_URL_BLOCKED", f"invalid URL: {exc}") from exc
