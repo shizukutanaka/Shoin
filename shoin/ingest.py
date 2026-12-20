@@ -914,6 +914,17 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
 
 
 _REDIRECT_CODES = frozenset({301, 302, 303, 307, 308})
+# urljoin() treats every false-y netloc as absent. For these two malformed
+# shapes that erases a semantic boundary instead of preserving it:
+#   http:/path  — an explicit http(s) URI with no authority component
+#   ///path     — a network-path reference whose authority is explicitly empty
+# Both are hostless targets, but urljoin() would silently re-root them on the
+# redirecting host. Detect them lexically before resolution; valid //host
+# references are unaffected.
+_REDIRECT_HTTP_NO_AUTHORITY_RE = re.compile(r"\Ahttps?:(?!//)", re.IGNORECASE)
+_REDIRECT_EMPTY_AUTHORITY_RE = re.compile(
+    r"\A(?:https?:)?//(?:[/?#]|\Z)", re.IGNORECASE
+)
 
 
 def _location_text(location: str) -> str:
@@ -933,6 +944,57 @@ def _location_text(location: str) -> str:
         return wire.decode("utf-8")
     except UnicodeDecodeError:
         return location
+
+
+def _location_values(resp: http.client.HTTPResponse) -> list[str]:
+    """Return Location values without combining singleton headers.
+
+    HTTPResponse.getheader() deliberately comma-joins duplicates. Location is
+    not a list-valued field, and fragments make that combination dangerous:
+    the invented comma+space is never sent on the wire, so two conflicting
+    fragment-bearing Locations can become one successful fetch whose persisted
+    final URL was never any single server-supplied target.
+    """
+    headers = getattr(resp, "headers", None)
+    get_all = getattr(headers, "get_all", None) if headers is not None else None
+    if callable(get_all):
+        values = get_all("Location")
+        if values is not None:
+            return [str(value) for value in values]
+    value = resp.getheader("Location")
+    return [] if value is None else [value]
+
+
+def _redirect_location_text(resp: http.client.HTTPResponse) -> str:
+    """Read one Location field as the URI-reference its field value denotes."""
+    locations = _location_values(resp)
+    if len(locations) > 1:
+        raise IngestError(
+            "INGEST_FETCH_FAILED", "redirect with multiple Location headers"
+        )
+    location = locations[0] if locations else None
+    if not location:
+        raise IngestError("INGEST_FETCH_FAILED", "redirect without Location")
+    # HTTP field-value syntax excludes leading/trailing optional whitespace
+    # (OWS) from the value itself. Python's parser already discards leading
+    # OWS but preserves trailing OWS; remove the latter before interpreting
+    # the field as a URI-reference. Interior whitespace is not OWS and is
+    # never valid URI-reference text.
+    location = location.strip(" \t")
+    if not location:
+        raise IngestError("INGEST_FETCH_FAILED", "redirect without Location")
+    if any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in location):
+        raise IngestError(
+            "INGEST_FETCH_FAILED",
+            "redirect Location contains ASCII whitespace/control characters",
+        )
+    if _REDIRECT_HTTP_NO_AUTHORITY_RE.match(location) or _REDIRECT_EMPTY_AUTHORITY_RE.match(
+        location
+    ):
+        raise IngestError(
+            "INGEST_FETCH_FAILED", "redirect Location has no host authority"
+        )
+    return _location_text(location)
 
 
 def _inflate(body: bytes, wbits: int, *, multi_member: bool = False) -> bytes:
@@ -1025,10 +1087,7 @@ def fetch_url(url: str) -> tuple[bytes, str, str]:
             )
             resp = conn.getresponse()
             if resp.status in _REDIRECT_CODES:
-                location = resp.getheader("Location")
-                if not location:
-                    raise IngestError("INGEST_FETCH_FAILED", "redirect without Location")
-                current = urllib.parse.urljoin(current, _location_text(location))
+                current = urllib.parse.urljoin(current, _redirect_location_text(resp))
                 continue
             if resp.status >= 400:
                 raise IngestError(

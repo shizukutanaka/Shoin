@@ -71,7 +71,9 @@ def seed(store: Store) -> int:
     return nb.id
 
 
-def fetch_with_raw_location(location_template: bytes):
+def fetch_with_raw_location(
+    location_template: bytes, extra_location_templates: tuple[bytes, ...] = ()
+):
     """Fetch through a real loopback server emitting Location as exact bytes.
 
     DNS resolution is test-controlled to a public pinned address and the
@@ -120,9 +122,14 @@ def fetch_with_raw_location(location_template: bytes):
                     requests.append(data)
                     accepted += 1
                     if accepted == 1:
+                        locations = (location,) + tuple(
+                            template.replace(b"{PORT}", str(port).encode())
+                            for template in extra_location_templates
+                        )
                         response = (
-                            b"HTTP/1.1 302 Found\r\nLocation: " + location
-                            + b"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            b"HTTP/1.1 302 Found\r\n"
+                            + b"".join(b"Location: " + value + b"\r\n" for value in locations)
+                            + b"Content-Length: 0\r\nConnection: close\r\n\r\n"
                         )
                     else:
                         response = (
@@ -4517,6 +4524,103 @@ class TestIngest(unittest.TestCase):
         self.assertEqual(validated, ["example.com", "example.com"])
         self.assertEqual(len(requests), 2)
         self.assertIn(b"GET /final;v=2?q=1 HTTP/1.1", requests[1])
+
+    def test_fetch_url_redirect_trailing_ows_is_not_part_of_target(self) -> None:
+        """Trailing SP/HTAB is HTTP field padding, not URI text.
+
+        Python's header parser strips leading OWS but preserves trailing OWS.
+        If that padding reaches urlsplit, trailing spaces make http.client reject
+        an otherwise valid redirect target (and trailing tabs only disappear by
+        urlsplit's unrelated control-character cleanup). The wire target is
+        /target in both cases.
+        """
+        for padding in (b"   ", b"\t"):
+            with self.subTest(padding=padding):
+                outcome, requests, _validated, port = fetch_with_raw_location(
+                    b"/target" + padding
+                )
+                kind, result = outcome
+                self.assertEqual(kind, "success")
+                _body, _ctype, final = result
+                self.assertEqual(final, f"http://example.com:{port}/target")
+                self.assertEqual(len(requests), 2)
+                self.assertIn(b"GET /target HTTP/1.1", requests[1])
+
+    def test_fetch_url_redirect_embedded_ascii_whitespace_or_control_is_contained(self) -> None:
+        """URI-invalid ASCII whitespace/controls must not be silently erased.
+
+        urllib.parse applies WHATWG-style cleanup that removes embedded tabs and
+        leading C0 controls. Without a redirect-specific guard, a malformed
+        Location such as /tar<TAB>get is fetched as /target — a different target
+        from the bytes on the wire. These inputs must stop in coded form instead.
+        """
+        for template in (
+            b"/tar\tget",
+            b"\x01/target",
+            b"\x00/target",
+        ):
+            with self.subTest(template=template):
+                outcome, requests, _validated, _port = fetch_with_raw_location(template)
+                kind, result = outcome
+                self.assertEqual(kind, "error")
+                self.assertIsInstance(result, IngestError)
+                self.assertEqual(result.code, "INGEST_FETCH_FAILED")
+                self.assertEqual(len(requests), 1)
+
+    def test_fetch_url_redirect_multiple_location_headers_are_contained(self) -> None:
+        """Duplicate singleton Location headers must not be comma-combined.
+
+        HTTPResponse.getheader() combines duplicates with ', '. For ordinary
+        paths that invented space happens to fail later, but fragments are not
+        sent on the wire: two conflicting fragment-bearing Locations become one
+        successful request whose persisted final URL contains the composite
+        '#one, /same#two' — a value never present as a single wire Location.
+        """
+        outcome, requests, _validated, _port = fetch_with_raw_location(
+            b"/same#one", (b"/same#two",)
+        )
+        kind, result = outcome
+        self.assertEqual(kind, "error")
+        self.assertIsInstance(result, IngestError)
+        self.assertEqual(result.code, "INGEST_FETCH_FAILED")
+        self.assertEqual(len(requests), 1)
+
+    def test_fetch_url_redirect_missing_or_empty_authority_is_contained(self) -> None:
+        """An authority-less absolute http target must not inherit the base host.
+
+        urllib.parse.urljoin() treats a false-y empty netloc as absent. That
+        makes explicitly authority-less wire targets such as http:/x or ///x
+        resolve against the redirecting host even though direct input of the
+        same target has no host and is rejected. These forms cannot be fetched
+        as specified, so the redirect must stop in coded form instead.
+        """
+        for template in (
+            b"http:missing-authority",
+            b"http:/missing-authority",
+            b"http:///missing-authority",
+            b"///missing-authority",
+            b"//?q=1",
+        ):
+            with self.subTest(template=template):
+                outcome, requests, _validated, _port = fetch_with_raw_location(template)
+                kind, result = outcome
+                self.assertEqual(kind, "error")
+                self.assertIsInstance(result, IngestError)
+                self.assertEqual(result.code, "INGEST_FETCH_FAILED")
+                self.assertEqual(len(requests), 1)
+
+    def test_fetch_url_redirect_protocol_relative_host_positive_control(self) -> None:
+        """A network-path reference (//host/path) remains a valid redirect target."""
+        outcome, requests, validated, port = fetch_with_raw_location(
+            b"//other.example:{PORT}/pr"
+        )
+        kind, result = outcome
+        self.assertEqual(kind, "success")
+        _body, _ctype, final = result
+        self.assertEqual(final, f"http://other.example:{port}/pr")
+        self.assertEqual(validated, ["example.com", "other.example"])
+        self.assertEqual(len(requests), 2)
+        self.assertIn(b"GET /pr HTTP/1.1", requests[1])
 
     def test_validate_public_url_idna_unicode_error_is_coded(self) -> None:
         """IDNA-invalid non-ASCII hosts must not escape getaddrinfo as UnicodeError.
@@ -23015,7 +23119,11 @@ class TestResidualGuards(unittest.TestCase):
             # +11: DOCX ZIP/XML limits, package structure, and encrypted input.
             # +2: raw non-ASCII/IDNA-invalid URL input is re-raised as coded
             #     INGEST_URL_BLOCKED at the getaddrinfo and http.client boundaries.
-            "ingest.py": ["IngestError"] * 48 + ["zlib.error", "RE-RAISE", "RE-RAISE"],
+            # +4 net: redirect Location syntax containment — the missing-Location
+            #     coded raise moved into _redirect_location_text, whose duplicate,
+            #     empty-after-OWS, ASCII-control, and authority-less guards are all
+            #     coded IngestError containment rather than generic escapes.
+            "ingest.py": ["IngestError"] * 52 + ["zlib.error", "RE-RAISE", "RE-RAISE"],
             "archive.py": ["ArchiveError"] * 33,  # Includes the worksheet notes root guard.
             "ocr.py": ["OCRError"] * 10 + ["first_error(ref)"],
              # +2: pdf_to_text's page-count + extracted-text bounds —
