@@ -761,11 +761,21 @@ def _norm_for_embedding_blob(blob: bytes) -> float:
     return math.sqrt(sum(map(operator.mul, vec, vec)))
 
 
-def _decode_tree_embedding(chunk: dict[str, Any]) -> None:
+def _valid_embedding_blob(blob: bytes) -> bool:
+    if not blob or len(blob) % 4:
+        return False
+    vec = array.array("f")
+    vec.frombytes(blob)
+    return all(math.isfinite(x) for x in vec) and any(x != 0.0 for x in vec)
+
+
+def _decode_tree_embedding(chunk: dict[str, Any], *, validate: bool = True) -> None:
     if chunk["embedding"] is None:
         chunk["embedding_norm"] = None
         return
     chunk["embedding"] = base64.b64decode(chunk["embedding"]["$blob"])
+    if validate and not _valid_embedding_blob(chunk["embedding"]):
+        raise ValueError("export embedding blob is empty, misaligned, non-finite, or zero-norm")
     chunk["embedding_norm"] = _norm_for_embedding_blob(chunk["embedding"])
 
 
@@ -1360,7 +1370,7 @@ class Store:
                 studio_outputs = payload["studio_outputs"]
                 messages = payload["messages"]
                 for c in chunks:
-                    _decode_tree_embedding(c)
+                    _decode_tree_embedding(c, validate=False)
                 # Normalize meta inside the same corrupt-payload boundary — a
                 # garbage meta field is the same defect class as a broken
                 # embedding tag, and must surface SYSTEM_INTERNAL_ERROR, not
@@ -1372,7 +1382,7 @@ class Store:
                 src = payload["source"]
                 chunks = payload["chunks"]
                 for c in chunks:
-                    _decode_tree_embedding(c)
+                    _decode_tree_embedding(c, validate=False)
                 src["meta"] = _meta_text(src.get("meta"))
                 nb_id = int(src["notebook_id"])
                 nb_created_at = payload.get("nb_created_at")
@@ -2816,10 +2826,27 @@ class Store:
     ) -> None:
         if not vec:
             raise StoreError("EMBEDDING_INVALID", "embedding vector must not be empty")
+        if any(
+            isinstance(x, bool) or not isinstance(x, (int, float)) for x in vec
+        ):
+            raise StoreError(
+                "EMBEDDING_INVALID", "embedding vector elements must be real numbers"
+            )
         # Norm computed from the float32 round-trip (array("f", vec)), not from the
         # float64 input, so it is bit-identical to what search computes on the BLOB
         # it reads back — a float64 norm would shift scores in the last bits.
-        packed = array.array("f", vec)
+        try:
+            packed = array.array("f", vec)
+        except (OverflowError, TypeError, ValueError) as exc:
+            raise StoreError(
+                "EMBEDDING_INVALID", "embedding vector elements must be real numbers"
+            ) from exc
+        if any(not math.isfinite(x) for x in packed) or not any(
+            x != 0.0 for x in packed
+        ):
+            raise StoreError(
+                "EMBEDDING_INVALID", "embedding vector must be finite with nonzero norm"
+            )
         norm = math.sqrt(sum(map(operator.mul, packed, packed)))
         if commit:
             # This call owns the transaction: `with self.conn:` lands both

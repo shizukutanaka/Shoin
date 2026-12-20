@@ -7,6 +7,7 @@ import io
 import json
 import os
 import re
+import socket
 import sys
 import tempfile
 import threading
@@ -2018,6 +2019,31 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(status, 400)
         self.assertEqual(json.loads(raw)["error"]["code"], "INGEST_FILE_TOO_LARGE")
 
+    def test_upload_short_body_is_rejected_not_indexed(self) -> None:
+        """A half-closed upload shorter than Content-Length must fail loudly.
+
+        rfile.read(n) returns short at EOF. Treating those bytes as the file
+        silently indexes a truncated source and returns 201, substituting a
+        partial document for the bytes the client declared.
+        """
+        _, nb = self._json("POST", "/api/notebooks", {"name": "short-upload"})
+        body = b"short upload body with enough text to index."
+        conn = http.client.HTTPConnection("127.0.0.1", self.port)
+        conn.putrequest("POST", f"/api/notebooks/{nb['id']}/upload")
+        conn.putheader("Content-Length", str(len(body) + 1))
+        conn.putheader("X-Filename", "short.txt")
+        conn.endheaders(body)
+        assert conn.sock is not None
+        conn.sock.shutdown(socket.SHUT_WR)
+        resp = conn.getresponse()
+        payload = json.loads(resp.read())
+        conn.close()
+        self.assertEqual(resp.status, 400)
+        self.assertEqual(payload["error"]["code"], "INGEST_FETCH_FAILED")
+        status, detail = self._json("GET", f"/api/notebooks/{nb['id']}")
+        self.assertEqual(status, 200)
+        self.assertEqual(len(detail["sources"]), 0)
+
     def test_upload_malformed_content_length(self) -> None:
         """Non-numeric Content-Length must return 400, not crash the server."""
         _, nb = self._json("POST", "/api/notebooks", {"name": "badcl"})
@@ -2061,6 +2087,30 @@ class ServerTest(unittest.TestCase):
         # Server must still be accepting new connections after the drain.
         status, _ = self._json("GET", "/api/health")
         self.assertEqual(status, 200)
+
+    def test_json_body_short_body_is_rejected(self) -> None:
+        """A half-closed JSON body shorter than Content-Length is not a valid request.
+
+        Unlike a truncated JSON token stream, a body cut immediately after the
+        closing brace still parses as complete JSON. Accepting the short read
+        would silently turn a transport truncation into a committed mutation.
+        """
+        conn = http.client.HTTPConnection("127.0.0.1", self.port)
+        body = b'{"name": "short-json"}'
+        conn.putrequest("POST", "/api/notebooks")
+        conn.putheader("Content-Type", "application/json")
+        conn.putheader("Content-Length", str(len(body) + 1))
+        conn.endheaders(body)
+        assert conn.sock is not None
+        conn.sock.shutdown(socket.SHUT_WR)
+        resp = conn.getresponse()
+        payload = json.loads(resp.read())
+        conn.close()
+        self.assertEqual(resp.status, 400)
+        self.assertEqual(payload["error"]["code"], "VALIDATION_FIELD_FORMAT_INVALID")
+        status, listing = self._json("GET", "/api/notebooks")
+        self.assertEqual(status, 200)
+        self.assertNotIn("short-json", [n["name"] for n in listing["notebooks"]])
 
     def test_json_body_malformed_content_length(self) -> None:
         """Non-numeric Content-Length on a JSON endpoint falls back to empty body."""
@@ -2737,6 +2787,54 @@ class ServerTest(unittest.TestCase):
             status, _, body = self._req("GET", "/api/theme.css")
         self.assertEqual(status, 200)
         self.assertEqual(body, b"")
+
+    def test_theme_css_read_is_bounded(self) -> None:
+        """The size gate must bound the read itself; stat() is only a pre-check."""
+        theme = Path(self.tmp.name) / "theme.css"
+        theme.write_bytes(b"ok\n")
+        read_sizes = []
+        real_open = Path.open
+
+        class Reader:
+            def __init__(self, wrapped):
+                self._wrapped = wrapped
+
+            def __enter__(self):
+                self._wrapped.__enter__()
+                return self
+
+            def __exit__(self, *args):
+                return self._wrapped.__exit__(*args)
+
+            def read(self, size=-1):
+                read_sizes.append(size)
+                return self._wrapped.read(size)
+
+        def guarded_open(path, *args, **kwargs):
+            opened = real_open(path, *args, **kwargs)
+            return Reader(opened) if path == theme and kwargs.get("mode") == "rb" else opened
+
+        with patch.dict(os.environ, {"SHOIN_THEME_CSS": str(theme)}):
+            with patch.object(Path, "open", guarded_open):
+                status, _, body = self._req("GET", "/api/theme.css")
+        self.assertEqual(status, 200)
+        self.assertEqual(body, b"ok\n")
+        self.assertEqual(read_sizes, [_THEME_CSS_LIMIT + 1])
+
+        # A FIFO/device must be rejected before open(): opening it for read can
+        # park the request thread forever even though stat().st_size is zero.
+        real_is_file = Path.is_file
+        read_sizes.clear()
+        with patch.object(
+            Path, "is_file",
+            lambda path: False if path == theme else real_is_file(path),
+        ):
+            with patch.dict(os.environ, {"SHOIN_THEME_CSS": str(theme)}):
+                with patch.object(Path, "open", guarded_open):
+                    status, _, body = self._req("GET", "/api/theme.css")
+        self.assertEqual(status, 200)
+        self.assertEqual(body, b"")
+        self.assertEqual(read_sizes, [])
 
     def test_ui_serves_theme_link_and_csp_allows_self_styles(self) -> None:
         """The theme hook needs both ends wired: index.html <link>s to

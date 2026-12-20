@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import fnmatch
 import json
 import math
@@ -1933,6 +1934,32 @@ class TestStore(unittest.TestCase):
             with self.assertRaises(StoreError) as cm:
                 s.set_embedding(chunk_ids[0], [])
             self.assertEqual(cm.exception.code, "EMBEDDING_INVALID")
+
+    def test_set_embedding_rejects_non_finite_or_non_numeric_values(self) -> None:
+        """Non-finite vectors and coercible non-floats must not enter the index.
+
+        NaN/Inf vectors are silently neutralised by the cosine read guard, so
+        accepting them at the write consumes embedding work while producing a
+        permanently invisible chunk. bools and numeric strings are not embedding
+        elements; float() coercion would silently substitute one dtype contract
+        for another instead of rejecting the corrupt producer output.
+        """
+        with make_store() as s:
+            nb = s.create_notebook("bad-vector")
+            src = s.add_source(nb.id, "txt", "t", "o", "sha-bv")
+            chunk_id = s.add_chunks(src.id, ["text"])[0]
+            for bad in (
+                float("nan"), float("inf"), float("-inf"), True, "1.0",
+            ):
+                with self.subTest(bad=repr(bad)):
+                    with self.assertRaises(StoreError) as cm:
+                        s.set_embedding(chunk_id, [bad, 1.0])  # type: ignore[list-item]
+                    self.assertEqual(cm.exception.code, "EMBEDDING_INVALID")
+                    self.assertIsNone(s.get_chunk(chunk_id).embedding)
+            with self.assertRaises(StoreError) as cm:
+                s.set_embedding(chunk_id, [0.0, 0.0])
+            self.assertEqual(cm.exception.code, "EMBEDDING_INVALID")
+            self.assertIsNone(s.get_chunk(chunk_id).embedding)
 
     def test_delete_notebook_nonexistent_raises(self) -> None:
         """delete_notebook on a missing id must raise NOTEBOOK_NOT_FOUND.
@@ -3998,6 +4025,49 @@ class TestIngest(unittest.TestCase):
                 with self.assertRaises(IngestError) as cm:
                     extract_file(p)
                 self.assertEqual(cm.exception.code, "INGEST_FILE_TOO_LARGE")
+
+    def test_size_limit_read_is_bounded(self) -> None:
+        """stat() is only the pre-check: the file read itself must have a byte limit."""
+        from shoin.config import MAX_UPLOAD_BYTES
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "small.txt"
+            p.write_text("bounded read", encoding="utf-8")
+            real_open = Path.open
+            read_sizes: list[int] = []
+
+            class ReadSpy:
+                def __init__(self, raw):
+                    self.raw = raw
+
+                def read(self, size=-1):
+                    read_sizes.append(size)
+                    return self.raw.read(size)
+
+                def __enter__(self):
+                    self.raw.__enter__()
+                    return self
+
+                def __exit__(self, *exc):
+                    return self.raw.__exit__(*exc)
+
+                def __getattr__(self, name):
+                    return getattr(self.raw, name)
+
+            def open_spy(path, *args, **kwargs):
+                raw = real_open(path, *args, **kwargs)
+                binary = (args and args[0] == "rb") or kwargs.get("mode") == "rb"
+                if path == p and binary:
+                    return ReadSpy(raw)
+                return raw
+
+            with patch.object(Path, "open", open_spy):
+                self.assertIn("bounded read", extract_file(p).text)
+            self.assertTrue(read_sizes)
+            self.assertTrue(
+                all(isinstance(n, int) and 0 < n <= MAX_UPLOAD_BYTES + 1 for n in read_sizes),
+                f"unbounded read() call sizes observed: {read_sizes}",
+            )
 
     def test_empty_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -12368,6 +12438,29 @@ class TestPipeline(unittest.TestCase):
                 "SELECT COUNT(*) FROM chunks WHERE seq<16 AND embedding IS NOT NULL"
             ).fetchone()[0]
             self.assertEqual(committed, 16, "batch 1's vectors stay committed")
+
+    def test_embed_chunks_rejects_non_finite_or_non_numeric_vectors(self) -> None:
+        """The batch writer must treat non-finite/coerced vectors as a bad LLM response.
+
+        Storing them makes the affected chunk permanently invisible to cosine
+        search (the read guard clamps NaN scores to zero) while reindex markers
+        claim embedding succeeded — the write-side half of validation asymmetry.
+        """
+        from shoin.pipeline import _embed_chunks
+
+        class NonFiniteEmbedLLM:
+            embedding_model = "test-model"
+
+            def embed(self, texts: list[str]) -> list[list[float]]:
+                return [[float("nan"), 1.0] for _ in texts]
+
+        with make_store() as s:
+            nb_id = s.create_notebook("nonfinite-embed").id
+            src = s.add_source(nb_id, "txt", "doc", "t", "sha-nf")
+            chunk_ids = s.add_chunks(src.id, ["text chunk"])
+            n = _embed_chunks(s, NonFiniteEmbedLLM(), chunk_ids, ["text chunk"])
+            self.assertEqual(n, 0)
+            self.assertIsNone(s.get_chunk(chunk_ids[0]).embedding)
 
     def test_refresh_source_empty_text_raises_ingest_empty(self) -> None:
         """refresh_source() must raise IngestError('INGEST_EMPTY') when the re-fetched
@@ -22105,6 +22198,10 @@ class TestResidualGuards(unittest.TestCase):
                 # v0.2.655: unbindable value types inside a foreign
                 # document are malformed input, not a DB failure.
                 "sqlite3.InterfaceError",
+                # set_embedding(): float32 packing failures are classified
+                # as EMBEDDING_INVALID rather than escaping as raw TypeError/
+                # OverflowError from array.array.
+                "(OverflowError,TypeError,ValueError)",
                 # v0.2.655: _remap_report_source_ids passes a corrupt or
                 # non-dict citation_report through verbatim — the same
                 # corrupt-report convention restore already keeps.
@@ -22326,7 +22423,7 @@ class TestResidualGuards(unittest.TestCase):
              #     (v0.2.716)
              # +1: extract_file's non-regular-file guard — a FIFO/device
              #     passes st_size 0 then blocks read_bytes forever (v0.2.680)
-            "llm.py": ["LLMError"] * 17 + ["RE-RAISE"] * 2,
+            "llm.py": ["LLMError"] * 18 + ["RE-RAISE"] * 2,
             # +1 RE-RAISE: _post retry loop re-raises the same coded error
             "pipeline.py": [
                 "IngestError", "IngestError", "IngestError", "IngestError",
@@ -22347,6 +22444,9 @@ class TestResidualGuards(unittest.TestCase):
             "server.py": [
                 "IngestError", "IngestError", "IngestError",
                 "IngestError", "IngestError",
+                # +1: upload bodies shorter than Content-Length are a coded
+                #     fetch failure, never a truncated indexed document.
+                "IngestError",
                 "StoreError", "StoreError", "StoreError", "StoreError",
                 "StoreError", "StoreError", "StoreError", "StoreError",
                 "StoreError", "StoreError", "StoreError", "StoreError",
@@ -22365,7 +22465,10 @@ class TestResidualGuards(unittest.TestCase):
                 # +1: _reject_non_finite's parse_constant guard — the
                 #     non-standard NaN/Infinity literals are a 400 input
                 #     defect, never a persisted value (v0.2.735)
-                "StoreError", "StoreError", "StoreError",
+                # +1: _read_json's short-body guard — a valid-prefix JSON
+                #     mutation must not commit when the declared bytes never
+                #     arrived.
+                "StoreError", "StoreError", "StoreError", "StoreError",
                 "StoreError",
                 "StoreError", "StoreError", "StoreError",
                 # -2: the two per-handler scope-validation raises folded
@@ -22398,7 +22501,12 @@ class TestResidualGuards(unittest.TestCase):
                 # same programmer-error builtin class, funnels into the
                 # coded boundary at every caller.
                 "ValueError",
-            ] + ["StoreError"] * 106,  # +4: saved-question validation and scoped lookup/delete
+                # _decode_tree_embedding's empty/misaligned/non-finite blob
+                # guard — import_notebook's existing malformed-document
+                # boundary classifies it as NOTEBOOK_IMPORT_INVALID.
+                "ValueError",
+            ] + ["StoreError"] * 109,  # +3: set_embedding non-real/unpackable/non-finite guards
+                                      # +4: saved-question validation and scoped lookup/delete
                                       # +1: missing historical revision
                                       # +1: missing or non-answer message lookup
                                       # +2: import chunk seq/embedding_norm
@@ -25395,6 +25503,47 @@ class TestNbExportImport(unittest.TestCase):
             ).fetchone()
             self.assertEqual(float(row["embedding_norm"]), 1.0)
 
+    def test_import_rejects_non_finite_embedding_blob(self) -> None:
+        """The portable import boundary must apply the same vector contract as writes.
+
+        A foreign or hand-edited export can carry NaN/Inf float32 blobs. Until
+        validated they imported verbatim, after which cosine search silently
+        scored the chunks as zero — the document looked transferred while its
+        vector leg was dead.
+        """
+        with make_store() as s:
+            nb_id, _ = self._seed_with_report(s)
+            good = self._tree_doc(s, nb_id)
+            target = next(c for c in good["chunks"] if c["embedding"] is not None)
+            for bad_vec in (
+                [float("nan"), 1.0], [float("inf"), 1.0], [float("-inf"), 1.0],
+                [0.0, 0.0],
+            ):
+                with self.subTest(bad_vec=bad_vec):
+                    bad = json.loads(json.dumps(good))
+                    bad_target = next(
+                        c for c in bad["chunks"]
+                        if int(c["source_id"]) == int(target["source_id"])
+                        and int(c["seq"]) == int(target["seq"])
+                    )
+                    bad_target["embedding"] = {
+                        "$blob": base64.b64encode(pack_vector(bad_vec)).decode("ascii")
+                    }
+                    with self.assertRaises(StoreError) as cm:
+                        s.import_notebook(bad)
+                    self.assertEqual(cm.exception.code, "NOTEBOOK_IMPORT_INVALID")
+
+    def test_import_rejects_empty_embedding_blob(self) -> None:
+        """An empty vector blob bypasses the writer's empty-vector invariant."""
+        with make_store() as s:
+            nb_id, _ = self._seed_with_report(s)
+            doc = self._tree_doc(s, nb_id)
+            target = next(c for c in doc["chunks"] if c["embedding"] is not None)
+            target["embedding"] = {"$blob": ""}
+            with self.assertRaises(StoreError) as cm:
+                s.import_notebook(doc)
+            self.assertEqual(cm.exception.code, "NOTEBOOK_IMPORT_INVALID")
+
     def test_import_round_trip_under_fresh_ids(self) -> None:
         with make_store() as s:
             nb_id, src_ids = self._seed_with_report(s)
@@ -25700,6 +25849,67 @@ class TestNbExportImport(unittest.TestCase):
         # nothing was imported in either rejected run
         with Store(db) as s:
             self.assertEqual(len(s.list_notebooks()), 0)
+
+    def test_cli_import_reads_file_bounded_not_read_bytes(self) -> None:
+        """The stat pre-check is not the byte bound: reads must be capped too.
+
+        read_bytes() has no size argument, so a growing or falsely-statted file
+        is still pulled fully into memory before the post-read length check. The
+        import/eval readers must issue bounded read(limit + 1) calls instead.
+        """
+        import io
+        from contextlib import redirect_stdout
+
+        from shoin.cli import MAX_IMPORT_BYTES, main
+
+        db = self._tmpdb_cli()
+        with Store(db) as s:
+            nb_id = seed(s)
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(
+                main(["--db", db, "export", str(nb_id), "--format", "tree"]), 0
+            )
+        td = tempfile.mkdtemp()
+        f = Path(td) / "nb.json"
+        f.write_text(out.getvalue(), encoding="utf-8")
+
+        real_open = Path.open
+        read_sizes: list[int] = []
+
+        class ReadSpy:
+            def __init__(self, raw):
+                self.raw = raw
+
+            def read(self, size=-1):
+                read_sizes.append(size)
+                return self.raw.read(size)
+
+            def __enter__(self):
+                self.raw.__enter__()
+                return self
+
+            def __exit__(self, *exc):
+                return self.raw.__exit__(*exc)
+
+            def __getattr__(self, name):
+                return getattr(self.raw, name)
+
+        def open_spy(path, *args, **kwargs):
+            raw = real_open(path, *args, **kwargs)
+            binary = (args and args[0] == "rb") or kwargs.get("mode") == "rb"
+            if path == f and binary:
+                return ReadSpy(raw)
+            return raw
+
+        out2 = io.StringIO()
+        with patch.object(Path, "open", open_spy), redirect_stdout(out2):
+            self.assertEqual(main(["--db", db, "import", str(f)]), 0)
+        self.assertTrue(read_sizes, "the import file was not read through Path.open")
+        self.assertTrue(
+            all(isinstance(n, int) and 0 < n <= MAX_IMPORT_BYTES + 1 for n in read_sizes),
+            f"unbounded read() call sizes observed: {read_sizes}",
+        )
 
     def test_cli_eval_rejects_oversize_documents(self) -> None:
         """v0.2.690: the eval cases and --diff baseline files get the same
