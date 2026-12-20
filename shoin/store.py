@@ -38,6 +38,7 @@ from .config import (
     SOURCE_META_MAX,
     SOURCE_WEIGHT_MAX,
     data_dir,
+    is_http_url,
 )
 
 _T = TypeVar("_T")
@@ -698,9 +699,7 @@ def _neutralize_import_origins(doc: dict[str, Any]) -> dict[str, Any]:
     if isinstance(sources, list):
         for s in sources:
             origin = s.get("origin") if isinstance(s, dict) else None
-            if isinstance(origin, str) and not origin.startswith(
-                ("http://", "https://")
-            ):
+            if isinstance(origin, str) and not is_http_url(origin):
                 s["origin"] = _IMPORTED_ORIGIN_PREFIX + origin
     return doc
 

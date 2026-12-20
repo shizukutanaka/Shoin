@@ -53,6 +53,7 @@ from .config import (
     VERSION,
     db_path,
     endpoint_is_external,
+    is_http_url,
     llm_url,
     multi_query_enabled,
     theme_css_path,
@@ -1107,7 +1108,7 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _h_src_add(self, nb_id: int) -> None:
         target = self._require(self._read_json(), "target")
-        if not target.startswith(("http://", "https://")):
+        if not is_http_url(target):
             # File-path ingestion is CLI-only; the HTTP API must not act as a
             # confused deputy to read arbitrary server-side files.
             raise IngestError(

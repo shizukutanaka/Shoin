@@ -822,7 +822,7 @@ async function showSource(id, title, excerpt, section, citedIds, detail, pinnedR
         const versions = el("button","btn", t("src.versions"));
         versions.onclick = () => showSourceVersions(vt, source, sig);
         options.append(versions);
-        if (!/^https?:\/\//.test(source.origin)){
+        if (!/^https?:\/\//i.test(source.origin)){
           const replace = el("button","btn", t("src.replace"));
           replace.onclick = () => chooseSourceReplacement(source, sig);
           options.append(replace);

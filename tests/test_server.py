@@ -4640,6 +4640,29 @@ class UrlSourceIngestionTest(unittest.TestCase):
         self.assertEqual(body["source"]["title"], "Mock Page")
         self.assertGreater(body["n_chunks"], 0)
 
+    def test_url_source_ingestion_accepts_uppercase_scheme(self) -> None:
+        """POST /sources must accept HTTP:// — URL schemes are case-insensitive."""
+        from unittest.mock import patch
+
+        from shoin.ingest import Extracted
+
+        _, nb = self._json("POST", "/api/notebooks", {"name": "url-ingest-upper"})
+        nb_id = nb["id"]
+
+        fake_extracted = Extracted(
+            kind="url", title="Mock Page", origin="http://example.test",
+            sha256="abc123", text="This is mock page content for testing."
+        )
+        with patch("shoin.pipeline.extract_url", return_value=fake_extracted) as mock_eu:
+            status, body = self._json(
+                "POST",
+                f"/api/notebooks/{nb_id}/sources",
+                {"target": "HTTP://example.test"},
+            )
+        self.assertEqual(status, 201)
+        self.assertEqual(body["source"]["title"], "Mock Page")
+        mock_eu.assert_called_once_with("HTTP://example.test")
+
 
 class SSEConnectionErrorTest(unittest.TestCase):
     """Verify all SSE ConnectionError paths are handled gracefully (server.py 486-535)."""
