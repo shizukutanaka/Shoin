@@ -34,6 +34,7 @@ from .config import (
     embed_batch,
     embed_model,
     endpoint_is_external,
+    is_http_url,
     llm_model,
     llm_url,
     multi_query_enabled,
@@ -1963,7 +1964,7 @@ def _cmd_add(store: Store, llm: ChatBackend, args: argparse.Namespace) -> int:
             rc = 1
         items.extend((f, True) for f in files)
     has_dir = any(in_dir for _, in_dir in items)
-    has_local = any(not target.startswith(("http://", "https://")) for target, _ in items)
+    has_local = any(not is_http_url(target) for target, _ in items)
     known: dict[str, Source] = {}
     if has_local:
         known = {s.origin: s for s in store.sources_for_notebook(notebook_id)}

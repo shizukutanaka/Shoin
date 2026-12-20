@@ -4446,6 +4446,47 @@ class TestIngest(unittest.TestCase):
         self.assertEqual(cm.exception.code, "INGEST_FETCH_FAILED")
         self.assertNotIn("pw", str(cm.exception))
 
+    def test_fetch_url_final_url_uses_parser_representation(self) -> None:
+        """The persisted final URL must be the URL the parser actually fetched.
+
+        urlparse lowercases the scheme and strips ASCII newline, carriage-return,
+        and tab characters. Persisting the raw input instead stored an uppercase
+        scheme that refresh did not recognize as a URL, and could store a control
+        character inside the host even though the wire request went to the
+        stripped host.
+        """
+        import shoin.ingest as ing
+
+        def fake_getaddrinfo(host: str, *a: object, **k: object) -> list[object]:
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))]
+
+        class Resp:
+            status = 200
+
+            def getheader(self, name: str) -> str | None:
+                return "text/plain" if name == "Content-Type" else None
+
+            def read(self, n: int = -1) -> bytes:
+                return b"hello"
+
+        class FakeConn:
+            def request(self, *a: object, **k: object) -> None:
+                pass
+
+            def getresponse(self) -> Resp:
+                return Resp()
+
+            def close(self) -> None:
+                pass
+
+        with (
+            patch.object(ing.socket, "getaddrinfo", fake_getaddrinfo),
+            patch.object(ing, "_PinnedHTTPConnection", lambda *a, **k: FakeConn()),
+        ):
+            _body, _ctype, final = ing.fetch_url("HTTP://exa\nmple.com:080/x")
+        self.assertEqual(final, "http://example.com:080/x")
+        self.assertNotIn("\n", final)
+
     def test_extract_url_empty_error_strips_userinfo(self) -> None:
         """v0.2.677 (product-review #61): INGEST_EMPTY echoes the input
         URL — an error surfaced to the UI/stderr/log must not replay a
@@ -12056,6 +12097,70 @@ class TestPipeline(unittest.TestCase):
                 result = index_source(s, nb_id, "http://x.test")
         mock_eu.assert_called_once_with("http://x.test")
         self.assertEqual(result.source.title, "Mock Page")
+
+    def test_is_http_url_matches_scheme_case_without_unicode_fold(self) -> None:
+        """The dispatch predicate follows ASCII scheme case, not Unicode casefolding."""
+        from shoin.config import is_http_url
+
+        for value in ("http://x", "HTTP://x", "Https://x"):
+            self.assertTrue(is_http_url(value), value)
+        for value in ("httpſ://x", "ftp://x", "notes/http://x", ""):
+            self.assertFalse(is_http_url(value), value)
+
+    def test_index_source_uppercase_scheme_calls_extract_url(self) -> None:
+        """RFC 3986 schemes are case-insensitive: HTTP:// must still take the URL path.
+
+        urlparse normalizes the scheme to lowercase, but the ingest dispatcher
+        compared the raw string case-sensitively and routed the same valid URL
+        to extract_file instead.
+        """
+        from unittest.mock import patch
+
+        from shoin.ingest import Extracted
+        from shoin.pipeline import index_source
+
+        fake = Extracted(
+            kind="url",
+            title="Mock Page",
+            origin="http://x.test",
+            sha256="abc",
+            text="page content",
+        )
+        with (
+            patch("shoin.pipeline.extract_url", return_value=fake) as mock_eu,
+            patch("shoin.pipeline.extract_file", side_effect=AssertionError("file path taken")),
+            make_store() as s,
+        ):
+            nb_id = s.create_notebook("url-upper-test").id
+            result = index_source(s, nb_id, "HTTP://x.test")
+        mock_eu.assert_called_once_with("HTTP://x.test")
+        self.assertEqual(result.source.title, "Mock Page")
+
+    def test_uppercase_scheme_origin_remains_url_refreshable(self) -> None:
+        """A stored URL whose scheme is uppercase must still refresh as a URL.
+
+        The same parser sees scheme='http'; case-sensitive startswith checks
+        otherwise hide refresh and re-read the URL text as a local file path.
+        """
+        from unittest.mock import patch
+
+        from shoin.ingest import Extracted
+        from shoin.pipeline import refresh_source, source_is_refreshable
+
+        with make_store() as s:
+            nb_id = s.create_notebook("upper-refresh").id
+            src = s.add_source(
+                nb_id, "url", "page", "HTTP://example.test/x", "sha-old"
+            )
+            s.add_chunks(src.id, ["old"])
+            self.assertTrue(source_is_refreshable(src))
+            fetched = Extracted(
+                kind="url", title="page", origin="http://example.test/x",
+                sha256="sha-new", text="new",
+            )
+            with patch("shoin.pipeline.extract_url", return_value=fetched) as mock_eu:
+                refresh_source(s, src.id)
+        mock_eu.assert_called_once_with("HTTP://example.test/x")
 
     def test_refresh_source_replaces_chunks_keeps_id(self) -> None:
         """refresh_source must keep the source ID and replace chunks with fresh content.
@@ -22748,7 +22853,10 @@ class TestResidualGuards(unittest.TestCase):
             # config.py +1: log_json_enabled env compare (v0.2.652)
             # config.py +1: endpoint_is_external's hostname compare —
             # DNS names are ASCII-case-insensitive by spec (v0.2.674).
-            "config.py": 3, "ingest.py": 4, "search.py": 4,
+            # config.py +1: is_http_url's scheme compare — URI schemes are
+            # ASCII-case-insensitive by RFC 3986 §3.1, while casefold()
+            # would fold U+017F to ASCII s and misrecognize 'httpſ://'.
+            "config.py": 4, "ingest.py": 4, "search.py": 4,
             # llm.py +1: cleartext-credential warning's scheme compare —
             # URI schemes are ASCII-case-insensitive by RFC 3986 §3.1
             # (v0.2.676).
@@ -26277,6 +26385,9 @@ class TestNbMerge(unittest.TestCase):
                     {"id": 2, "kind": "url", "title": "b",
                      "origin": "https://example.com/x", "sha256": "x2",
                      "added_at": "t"},
+                    {"id": 3, "kind": "url", "title": "c",
+                     "origin": "HTTPS://example.com/y", "sha256": "x3",
+                     "added_at": "t"},
                 ],
                 "chunks": [], "notes": [],
                 "studio_outputs": [], "messages": [],
@@ -26288,6 +26399,8 @@ class TestNbMerge(unittest.TestCase):
             file_row = rows["imported:/etc/passwd"]
             self.assertFalse(source_is_refreshable(file_row))
             self.assertIn("https://example.com/x", rows)
+            self.assertIn("HTTPS://example.com/y", rows)
+            self.assertTrue(source_is_refreshable(rows["HTTPS://example.com/y"]))
             # The refresh sink itself also fails closed on the
             # prefixed path — coded ingest error, never a read.
             with self.assertRaises(IngestError) as cm:

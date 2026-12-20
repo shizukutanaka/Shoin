@@ -19,6 +19,7 @@ from .config import (
     chunk_overlap,
     chunk_tokens,
     embed_batch,
+    is_http_url,
 )
 from .ingest import Extracted, IngestError, extract_file, extract_url
 from .llm import LLMError
@@ -250,7 +251,7 @@ def index_source(
     # the row back on any failure after it was committed.
     source: Source | None = None
     try:
-        if target.startswith(("http://", "https://")):
+        if is_http_url(target):
             extracted = extract_url(target)
         else:
             extracted = extract_file(target)
@@ -383,7 +384,7 @@ def refresh_source(
     With reextract=True, replace stale chunks even if the origin bytes match.
     """
     src = store.get_source(source_id)
-    if src.origin.startswith(("http://", "https://")):
+    if is_http_url(src.origin):
         extracted = extract_url(src.origin)
     else:
         extracted = extract_file(src.origin)
@@ -502,7 +503,7 @@ def source_is_refreshable(src: Source) -> bool:
     """The GET-detail `refreshable` predicate, shared so the batch path and
     the Web UI's ↻ button can never disagree: URL origins always qualify;
     a file origin qualifies only while its recorded path still exists."""
-    return src.origin.startswith(("http://", "https://")) or Path(src.origin).is_file()
+    return is_http_url(src.origin) or Path(src.origin).is_file()
 
 
 def refresh_all_sources(

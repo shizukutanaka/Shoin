@@ -109,6 +109,15 @@ class TestUIContract(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 0, f"index.html JS does not parse:\n{proc.stderr}")
 
+    def test_url_origin_classifier_is_scheme_case_insensitive(self) -> None:
+        """The replacement-file button must not appear for HTTP:// URL sources.
+
+        RFC 3986 schemes are case-insensitive; a case-sensitive /^https?:/ test
+        disagrees with the backend refreshable predicate for the same origin.
+        """
+        script = _script()
+        self.assertRegex(script, r"/\^https\?:\\/\\//i\.test\(source\.origin\)")
+
     def test_every_i18n_key_exists_in_both_locales(self) -> None:
         """A key referenced by the HTML but missing from a locale renders blank."""
         html = _html()

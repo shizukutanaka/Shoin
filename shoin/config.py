@@ -208,6 +208,18 @@ def llm_url() -> str:
     return _get("SHOIN_LLM_URL", "http://localhost:11434/v1")
 
 
+def is_http_url(value: str) -> bool:
+    """True when value carries an http(s) scheme.
+
+    URL schemes are ASCII-case-insensitive (RFC 3986 §3.1). This is only
+    the dispatch/classification test; URL syntax and authority semantics
+    remain validate_public_url()'s parser-driven job. lower() is deliberate
+    here: casefold() would turn U+017F (long s) into ASCII s, falsely
+    recognizing 'httpſ://' as https.
+    """
+    return value.lower().startswith(("http://", "https://"))
+
+
 def endpoint_is_external(url: str) -> bool:
     """True when an endpoint URL is NOT this machine (v0.2.674).
 
