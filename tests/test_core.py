@@ -204,6 +204,18 @@ def raw_http_response(
     )
 
 
+def chunked_http_body(parts: tuple[bytes, ...] | list[bytes], trailer: bytes = b"") -> bytes:
+    """Build a syntactically complete chunked body for exact-wire probes."""
+    return (
+        b"".join(
+            format(len(part), "x").encode() + b"\r\n" + part + b"\r\n" for part in parts
+        )
+        + b"0\r\n"
+        + trailer
+        + b"\r\n"
+    )
+
+
 class _RacyConn:
     """sqlite3.Connection proxy that injects one concurrent write (or failure)
     the first time a statement containing `trigger` executes — a deterministic
@@ -4873,6 +4885,199 @@ class TestIngest(unittest.TestCase):
                 self.assertEqual(result.code, "INGEST_FETCH_FAILED")
                 self.assertEqual(len(requests), 1)
 
+    def test_extract_url_valid_chunked_positive_control(self) -> None:
+        """A well-formed chunked response keeps its decoded representation bytes.
+
+        Transfer-Encoding also overrides Content-Length, so even a conflicting
+        length field must not truncate or reinterpret the chunked message body.
+        """
+        import shoin.ingest as ing
+
+        plain = b"abcdefghij plaintext body long enough"
+        wire_body = chunked_http_body((plain[:5], plain[5:]))
+        for headers in (
+            ((b"Transfer-Encoding", b"chunked"),),
+            ((b"Transfer-Encoding", b"Chunked"), (b"Content-Length", b"4")),
+        ):
+            with self.subTest(headers=headers):
+                response = raw_http_response(
+                    ((b"Content-Type", b"text/plain"),) + headers,
+                    wire_body,
+                    declare_length=False,
+                )
+                outcome, requests, _validated, _port = fetch_with_raw_responses(
+                    lambda _port, response=response: (response,), ing.extract_url
+                )
+                kind, result = outcome
+                self.assertEqual(kind, "success")
+                self.assertEqual(result.text, plain.decode())
+                self.assertEqual(len(requests), 1)
+
+    def test_extract_url_chunked_extensions_and_trailer_positive_control(self) -> None:
+        """Valid chunk extensions and a complete trailer section remain accepted."""
+        import shoin.ingest as ing
+
+        plain = b"abcde"
+        wire_body = (
+            b"5;foo=bar\r\n" + plain + b"\r\n"
+            b"0\r\nX-Probe: yes\r\n\r\n"
+        )
+        response = raw_http_response(
+            ((b"Content-Type", b"text/plain"), (b"Transfer-Encoding", b"chunked")),
+            wire_body,
+            declare_length=False,
+        )
+        outcome, requests, _validated, _port = fetch_with_raw_responses(
+            lambda _port: (response,), ing.extract_url
+        )
+        kind, result = outcome
+        self.assertEqual(kind, "success")
+        self.assertEqual(result.text, plain.decode())
+        self.assertEqual(len(requests), 1)
+
+    def test_extract_url_chunked_list_surface_restores_wire_framing(self) -> None:
+        """Equivalent list surface forms of one chunked coding must frame as chunked.
+
+        HTTP field values exclude trailing optional whitespace, and empty list
+        elements do not add list elements. http.client only recognizes the exact
+        string "chunked"; without restoration those wire-equivalent forms fall
+        back to Content-Length or close-delimited bytes and index chunk syntax.
+        """
+        import shoin.ingest as ing
+
+        plain = b"abcdefghij plaintext body long enough"
+        wire_body = chunked_http_body((plain[:5], plain[5:]))
+        for value in (b"chunked ", b"chunked\t", b", chunked ,", b"chunked ,"):
+            with self.subTest(value=value):
+                response = raw_http_response(
+                    (
+                        (b"Content-Type", b"text/plain"),
+                        (b"Transfer-Encoding", value),
+                        (b"Content-Length", b"4"),
+                    ),
+                    wire_body,
+                    declare_length=False,
+                )
+                outcome, requests, _validated, _port = fetch_with_raw_responses(
+                    lambda _port, response=response: (response,), ing.extract_url
+                )
+                kind, result = outcome
+                self.assertEqual(kind, "success")
+                self.assertEqual(result.text, plain.decode())
+                self.assertEqual(len(requests), 1)
+
+    def test_extract_url_invalid_transfer_encoding_repetition_is_contained(self) -> None:
+        """Repeated or parameterized chunked codings have no valid framing."""
+        import shoin.ingest as ing
+
+        plain = b"abcdefghij plaintext body long enough"
+        wire_body = chunked_http_body((plain,))
+        shapes = (
+            (b"chunked", b"chunked"),
+            (b"chunked, chunked",),
+            (b"chunked;foo=bar",),
+            (b"chu nked",),
+            (b"",),
+        )
+        for values in shapes:
+            with self.subTest(values=values):
+                headers = ((b"Content-Type", b"text/plain"),) + tuple(
+                    (b"Transfer-Encoding", value) for value in values
+                )
+                response = raw_http_response(headers, wire_body, declare_length=False)
+                outcome, requests, _validated, _port = fetch_with_raw_responses(
+                    lambda _port, response=response: (response,), ing.extract_url
+                )
+                kind, result = outcome
+                self.assertEqual(kind, "error")
+                self.assertIsInstance(result, IngestError)
+                self.assertEqual(result.code, "INGEST_FETCH_FAILED")
+                self.assertEqual(len(requests), 1)
+
+    def test_extract_url_unsupported_transfer_coding_is_contained(self) -> None:
+        """Non-chunked transfer codings must not index still-encoded bytes.
+
+        Compression coding names are shared with Content-Encoding, but Shoin's
+        fetch path does not implement transfer-coding decoding. Whether the
+        response is close-delimited or finally chunked, storing the transport
+        form as the document would poison the index with encoded or chunk-syntax
+        bytes; the coded unsupported-format error is the containment shape.
+        """
+        import gzip as _gzip
+
+        import shoin.ingest as ing
+
+        plain = b"abcdefghij plaintext body long enough"
+        gz = _gzip.compress(plain)
+        shapes = (
+            ((b"gzip",), gz),
+            ((b"x-coding",), plain),
+            ((b"gzip, chunked",), chunked_http_body((gz[:10], gz[10:]))),
+            ((b"chunked", b"gzip"), chunked_http_body((plain,))),
+        )
+        for values, wire_body in shapes:
+            with self.subTest(values=values):
+                headers = ((b"Content-Type", b"text/plain"),) + tuple(
+                    (b"Transfer-Encoding", value) for value in values
+                )
+                response = raw_http_response(headers, wire_body, declare_length=False)
+                outcome, requests, _validated, _port = fetch_with_raw_responses(
+                    lambda _port, response=response: (response,), ing.extract_url
+                )
+                kind, result = outcome
+                self.assertEqual(kind, "error")
+                self.assertIsInstance(result, IngestError)
+                self.assertEqual(result.code, "INGEST_UNSUPPORTED_FORMAT")
+                self.assertEqual(len(requests), 1)
+
+    def test_extract_url_broken_chunked_terminator_is_contained(self) -> None:
+        """A chunked body may not end merely because the connection closed."""
+        import shoin.ingest as ing
+
+        plain = b"abcde"
+        complete = chunked_http_body((plain,))
+        shapes = (
+            complete[:-2],  # last-chunk line, then EOF without the final empty line
+            complete[:-4] + b"0\r\njunk",
+            b"5\r\nabcdeXX0\r\n\r\n",  # chunk-data is not followed by CRLF
+        )
+        for wire_body in shapes:
+            with self.subTest(wire_body=wire_body):
+                response = raw_http_response(
+                    ((b"Content-Type", b"text/plain"), (b"Transfer-Encoding", b"chunked")),
+                    wire_body,
+                    declare_length=False,
+                )
+                outcome, requests, _validated, _port = fetch_with_raw_responses(
+                    lambda _port, response=response: (response,), ing.extract_url
+                )
+                kind, result = outcome
+                self.assertEqual(kind, "error")
+                self.assertIsInstance(result, IngestError)
+                self.assertEqual(result.code, "INGEST_FETCH_FAILED")
+                self.assertEqual(len(requests), 1)
+
+    def test_extract_url_chunked_size_cap_is_unchanged(self) -> None:
+        """The ordinary 10MB source cap still applies to decoded chunked content."""
+        import shoin.ingest as ing
+
+        plain = b"abcdefghij plaintext body long enough"
+        wire_body = chunked_http_body((plain,))
+        response = raw_http_response(
+            ((b"Content-Type", b"text/plain"), (b"Transfer-Encoding", b"chunked")),
+            wire_body,
+            declare_length=False,
+        )
+        with patch.object(ing, "MAX_UPLOAD_BYTES", len(plain) - 1):
+            outcome, requests, _validated, _port = fetch_with_raw_responses(
+                lambda _port: (response,), ing.extract_url
+            )
+        kind, result = outcome
+        self.assertEqual(kind, "error")
+        self.assertIsInstance(result, IngestError)
+        self.assertEqual(result.code, "INGEST_FILE_TOO_LARGE")
+        self.assertEqual(len(requests), 1)
+
     def test_validate_public_url_idna_unicode_error_is_coded(self) -> None:
         """IDNA-invalid non-ASCII hosts must not escape getaddrinfo as UnicodeError.
 
@@ -6140,7 +6345,7 @@ class TestIngest(unittest.TestCase):
         class FakeResp:
             status = 200
             def getheader(self, name: str, default: str = "") -> str:
-                return "text/plain"
+                return "text/plain" if name == "Content-Type" else default
             def read(self, n: int = -1) -> bytes:
                 return b""  # empty body
 
@@ -23377,7 +23582,11 @@ class TestResidualGuards(unittest.TestCase):
             # +2: conflicting duplicate Content-Type/Content-Length response
             #     headers are coded fetch failures rather than comma-synthesized
             #     metadata or ambiguous message framing.
-            "ingest.py": ["IngestError"] * 54 + ["zlib.error", "RE-RAISE", "RE-RAISE"],
+            # +10: Transfer-Encoding validation and strict chunked-boundary
+            #     containment — unsupported/invalid coding lists and truncated
+            #     or malformed chunk frames are coded before transport bytes can
+            #     become the stored document.
+            "ingest.py": ["IngestError"] * 64 + ["zlib.error", "RE-RAISE", "RE-RAISE"],
             "archive.py": ["ArchiveError"] * 33,  # Includes the worksheet notes root guard.
             "ocr.py": ["OCRError"] * 10 + ["first_error(ref)"],
              # +2: pdf_to_text's page-count + extracted-text bounds —
