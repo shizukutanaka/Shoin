@@ -71,7 +71,7 @@ def seed(store: Store) -> int:
     return nb.id
 
 
-def fetch_with_raw_responses(response_factory, operation):
+def fetch_with_raw_responses(response_factory, operation, *, hold_open: float = 0.0):
     """Run one fetch operation against exact-byte responses from a loopback server.
 
     DNS resolution is test-controlled to a public pinned address and the
@@ -80,6 +80,8 @@ def fetch_with_raw_responses(response_factory, operation):
     still run. The requests travel over real sockets through http.client's
     real header parser and request serializer.
     """
+    import time
+
     import shoin.ingest as ing
 
     listener = socket.socket()
@@ -124,6 +126,8 @@ def fetch_with_raw_responses(response_factory, operation):
                         conn.sendall(response)
                     except BrokenPipeError:
                         pass
+                    if hold_open:
+                        time.sleep(hold_open)
 
     thread = threading.Thread(target=serve, daemon=True)
     thread.start()
@@ -4766,6 +4770,108 @@ class TestIngest(unittest.TestCase):
         self.assertEqual(kind, "success")
         self.assertEqual(result.text, plain.decode())
         self.assertEqual(len(requests), 1)
+
+    def test_extract_url_conflicting_duplicate_content_length_is_contained(self) -> None:
+        """Conflicting Content-Length lines must not choose the body boundary.
+
+        http.client reads the first line for framing. Before containment, a
+        shorter first value made the bounded read return only that prefix and
+        extraction succeeded with silent truncation; the malformed response has
+        no single wire boundary, so every conflicting ordering is now coded.
+        """
+        import shoin.ingest as ing
+
+        body = b"abcdefghij plaintext body long enough"
+        correct = str(len(body)).encode()
+        for lengths in ((b"10", correct), (correct, b"10"), (str(len(body) + 10).encode(), b"10")):
+            with self.subTest(lengths=lengths):
+                headers = ((b"Content-Type", b"text/plain"),) + tuple(
+                    (b"Content-Length", value) for value in lengths
+                )
+                response = raw_http_response(headers, body, declare_length=False)
+                outcome, requests, _validated, _port = fetch_with_raw_responses(
+                    lambda _port, response=response: (response,), ing.extract_url
+                )
+                kind, result = outcome
+                self.assertEqual(kind, "error")
+                self.assertIsInstance(result, IngestError)
+                self.assertEqual(result.code, "INGEST_FETCH_FAILED")
+                self.assertEqual(len(requests), 1)
+
+    def test_extract_url_identical_duplicate_content_length_still_reads_full_body(self) -> None:
+        """Redundant identical Content-Length lines keep the one unambiguous boundary."""
+        import shoin.ingest as ing
+
+        body = b"abcdefghij plaintext body long enough"
+        length = str(len(body)).encode()
+        for lengths in ((length, length), (length, b"0" + length)):
+            with self.subTest(lengths=lengths):
+                headers = ((b"Content-Type", b"text/plain"),) + tuple(
+                    (b"Content-Length", value) for value in lengths
+                )
+                response = raw_http_response(headers, body, declare_length=False)
+                outcome, requests, _validated, _port = fetch_with_raw_responses(
+                    lambda _port, response=response: (response,), ing.extract_url
+                )
+                kind, result = outcome
+                self.assertEqual(kind, "success")
+                self.assertEqual(result.text, body.decode())
+                self.assertEqual(len(requests), 1)
+
+    def test_extract_url_combined_content_length_repetition_restores_framing(self) -> None:
+        """An unambiguous comma-combined Content-Length must not become close-delimited.
+
+        The server deliberately keeps the connection open after sending the body.
+        Without restoring the repeated decimal length, http.client treats the
+        comma-combined line as no length at all and the bounded read waits for
+        connection close (or times out on a persistent connection) even though
+        the wire repetition denotes one exact body boundary.
+        """
+        import shoin.ingest as ing
+
+        body = b"abcdefghij plaintext body long enough"
+        length = str(len(body)).encode()
+        response = raw_http_response(
+            (
+                (b"Content-Type", b"text/plain"),
+                (b"Content-Length", length + b", " + length),
+            ),
+            body,
+            declare_length=False,
+        )
+        with patch.object(ing, "URL_TIMEOUT_SEC", 0.15):
+            outcome, requests, _validated, _port = fetch_with_raw_responses(
+                lambda _port: (response,), ing.extract_url, hold_open=0.5
+            )
+        kind, result = outcome
+        self.assertEqual(kind, "success")
+        self.assertEqual(result.text, body.decode())
+        self.assertEqual(len(requests), 1)
+
+    def test_extract_url_conflicting_combined_content_length_is_contained(self) -> None:
+        """A comma-combined conflicting Content-Length has no valid framing."""
+        import shoin.ingest as ing
+
+        body = b"abcdefghij plaintext body long enough"
+        correct = str(len(body)).encode()
+        for combined in (correct + b", 10", b"10, " + correct):
+            with self.subTest(combined=combined):
+                response = raw_http_response(
+                    (
+                        (b"Content-Type", b"text/plain"),
+                        (b"Content-Length", combined),
+                    ),
+                    body,
+                    declare_length=False,
+                )
+                outcome, requests, _validated, _port = fetch_with_raw_responses(
+                    lambda _port, response=response: (response,), ing.extract_url
+                )
+                kind, result = outcome
+                self.assertEqual(kind, "error")
+                self.assertIsInstance(result, IngestError)
+                self.assertEqual(result.code, "INGEST_FETCH_FAILED")
+                self.assertEqual(len(requests), 1)
 
     def test_validate_public_url_idna_unicode_error_is_coded(self) -> None:
         """IDNA-invalid non-ASCII hosts must not escape getaddrinfo as UnicodeError.
@@ -23268,9 +23374,10 @@ class TestResidualGuards(unittest.TestCase):
             #     coded raise moved into _redirect_location_text, whose duplicate,
             #     empty-after-OWS, ASCII-control, and authority-less guards are all
             #     coded IngestError containment rather than generic escapes.
-            # +1: conflicting duplicate Content-Type response headers are a
-            #     coded fetch failure rather than comma-synthesized metadata.
-            "ingest.py": ["IngestError"] * 53 + ["zlib.error", "RE-RAISE", "RE-RAISE"],
+            # +2: conflicting duplicate Content-Type/Content-Length response
+            #     headers are coded fetch failures rather than comma-synthesized
+            #     metadata or ambiguous message framing.
+            "ingest.py": ["IngestError"] * 54 + ["zlib.error", "RE-RAISE", "RE-RAISE"],
             "archive.py": ["ArchiveError"] * 33,  # Includes the worksheet notes root guard.
             "ocr.py": ["OCRError"] * 10 + ["first_error(ref)"],
              # +2: pdf_to_text's page-count + extracted-text bounds —

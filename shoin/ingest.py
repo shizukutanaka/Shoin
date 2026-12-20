@@ -973,6 +973,43 @@ def _location_values(resp: http.client.HTTPResponse) -> list[str]:
     return _response_header_values(resp, "Location")
 
 
+def _validate_content_length_headers(resp: http.client.HTTPResponse) -> None:
+    """Contain conflicting Content-Length repetitions before bounded reading.
+
+    http.client's framing layer reads only the first field line, and treats a
+    comma-combined line as an invalid integer rather than as the repeated decimal
+    values HTTP defines. A shorter first value therefore truncates silently, and
+    a combined line makes even an unambiguous length close-delimited. Validate
+    the repeated decimal value first; when it is unambiguous, restore the framing
+    length the combined wire form denotes. Transfer-Encoding takes precedence,
+    so those responses are outside this duplication check.
+    """
+    if 100 <= resp.status < 200 or resp.status in (204, 304):
+        return
+    if _response_header_values(resp, "Transfer-Encoding"):
+        return
+    values: list[str] = []
+    for line in _response_header_values(resp, "Content-Length"):
+        values.extend(piece.strip(" \t") for piece in line.split(","))
+    if len(values) <= 1:
+        return
+    valid = all(
+        value != "" and all("0" <= ch <= "9" for ch in value) for value in values
+    )
+    normalized = [value.lstrip("0") or "0" for value in values] if valid else []
+    first = normalized[0] if normalized else ""
+    if not normalized or any(value != first for value in normalized[1:]):
+        raise IngestError(
+            "INGEST_FETCH_FAILED",
+            "response has invalid or conflicting Content-Length headers",
+        )
+    cap_text = str(MAX_UPLOAD_BYTES + 1)
+    if len(first) > len(cap_text) or (len(first) == len(cap_text) and first > cap_text):
+        resp.length = MAX_UPLOAD_BYTES + 1
+    else:
+        resp.length = int(first)
+
+
 def _content_type_field_values(value: str) -> list[str]:
     """Split a comma-combined Content-Type only at commas outside quoted strings."""
     parts: list[str] = []
@@ -1159,6 +1196,7 @@ def fetch_url(url: str) -> tuple[bytes, str, str]:
                     "INGEST_FETCH_FAILED",
                     f"HTTP {resp.status} for {redact_url_credentials(current)}",
                 )
+            _validate_content_length_headers(resp)
             body = resp.read(MAX_UPLOAD_BYTES + 1)
             if not body:
                 raise IngestError(
