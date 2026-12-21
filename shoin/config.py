@@ -250,8 +250,14 @@ def _split_authority(url: str) -> tuple[str, str, str]:
     """(prefix, authority, tail): prefix is 'scheme://' ('' when absent),
     authority the host/userinfo span before the first '/', '?' or '#',
     tail everything after it. Purely lexical — never raises on malformed
-    input, which is the whole point for the error paths that use it."""
-    scheme, sep, rest = url.partition("://")
+    input, which is the whole point for the error paths that use it.
+    ASCII tab/CR/LF are removed before scanning because urllib.parse —
+    the parser that decides which authority is actually fetched — removes
+    those bytes before it recognizes the scheme or authority."""
+    scan = url
+    for unsafe in "\t\r\n":
+        scan = scan.replace(unsafe, "")
+    scheme, sep, rest = scan.partition("://")
     if not sep:
         return "", "", url
     end = len(rest)
