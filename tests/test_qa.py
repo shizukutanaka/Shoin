@@ -361,7 +361,7 @@ class TestAsk(unittest.TestCase):
         from shoin.pipeline import index_source
 
         doc = (
-            "# 生物ノート\n序文の記述。\n\n"
+            "# 基礎概念\n序文の記述。\n\n"
             "## 光合成\n植物が光からエネルギーを作る反応の詳細な説明がここに続く。\n"
         )
         with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False, encoding="utf-8") as f:
@@ -370,12 +370,13 @@ class TestAsk(unittest.TestCase):
         try:
             with Store(":memory:") as s:
                 nb = s.create_notebook("bio").id
-                index_source(s, nb, path)
+                index_source(s, nb, path, title="生物ノート")
                 ans = ask(s, FakeLLM(reply="光合成の説明[S1]。"), nb, "光合成とは？")
                 self.assertIn("source_contexts", ans.report)
                 self.assertIn("S1", ans.report["source_contexts"])
                 # Title prefix stripped -> starts with the heading, not the title.
                 self.assertFalse(ans.report["source_contexts"]["S1"].startswith("生物ノート >"))
+                self.assertEqual(ans.report["source_contexts"]["S1"], "基礎概念 > 光合成")
         finally:
             os.unlink(path)
 

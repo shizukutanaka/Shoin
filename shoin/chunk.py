@@ -521,14 +521,15 @@ def split_text_with_context(
     text: str,
     chunk_tokens: int = CHUNK_TOKENS,
     overlap_tokens: int = CHUNK_OVERLAP,
+    *,
+    respect_headings: bool = False,
 ) -> list[tuple[str, str]]:
     """Like split_text(), but pairs each chunk with its heading breadcrumb.
 
-    Returns (context, chunk_text) tuples. The chunk_text is byte-for-byte
-    identical to what split_text() returns for the same input; the context is
-    the breadcrumb of the heading section in which the chunk *begins* (the tail
-    carried over from a previous chunk for overlap keeps the new chunk's own
-    section, since that is where the fresh content lives).
+    Returns (context, chunk_text) tuples. By default, the text matches
+    split_text() and the breadcrumb comes from the first new content in the
+    chunk. With respect_headings, heading changes start a new chunk with no
+    carryover from the previous section.
     """
     # v0.2.746: a block that fits chunk_tokens IS the merge loop's piece —
     # carry its token count instead of estimating the same string twice (the
@@ -553,6 +554,10 @@ def split_text_with_context(
         # Running total rather than estimate_tokens(candidate): same rescans-
         # buf-per-piece stall as _hard_split above. ±1 boundary overestimate is
         # safe (errs toward emitting early).
+        if buf and respect_headings and ctx != buf_ctx:
+            chunks.append((buf_ctx, buf))
+            buf = ""
+            buf_tokens = 0
         if buf and buf_tokens + piece_tokens > chunk_tokens:
             chunks.append((buf_ctx, buf))
             buf = _tail(buf, overlap_tokens)
