@@ -297,10 +297,7 @@ def search_snippets(query: str, hits: list[Hit], *, limit: int = 120) -> list[st
         if len(text) <= limit:
             snippets.append(text)
             continue
-        match = terms.search(text) if terms else None
-        start = 0
-        if match:
-            start = max(0, match.start() - limit // 5)
+        start = _best_excerpt_start(text, terms, limit - 2)
         end = start + limit - bool(start)
         if end < len(text):
             end -= 1
@@ -968,9 +965,9 @@ def retrieve_for_question(
     return retrieve_prepared(store, notebook_id, queries, vecs, k=k, source_ids=source_ids)
 
 
-def _fallback_excerpt(text: str, terms: re.Pattern[str] | None, limit: int) -> str:
+def _best_excerpt_start(text: str, terms: re.Pattern[str] | None, limit: int) -> int:
     if terms is None or len(text) <= limit:
-        return text[:limit]
+        return 0
     matches = [
         (m.start(), m.end(), normalize_search(m[0]).casefold()) for m in terms.finditer(text)
     ]
@@ -994,7 +991,7 @@ def _fallback_excerpt(text: str, terms: re.Pattern[str] | None, limit: int) -> s
             left += 1
         if len(counts) > best_score:
             best_start, best_score = start, len(counts)
-    return text[best_start:best_start + limit]
+    return best_start
 
 
 def degraded_context(
@@ -1006,11 +1003,13 @@ def degraded_context(
     bodies = context.source_bodies.copy()
     chunk_ids = context.source_chunk_ids.copy()
     terms = _excerpt_terms(query)
+    limit = 120
     for h in context.hits:
         if h.source_id in seen:
             continue
         seen.add(h.source_id)
-        snippet = _fallback_excerpt(h.text, terms, 120)
+        start = _best_excerpt_start(h.text, terms, limit)
+        snippet = h.text[start:start + limit]
         number = context.snumber_by_source[h.source_id]
         lines.append(f"[S{number}] …{snippet}")
         index = number - 1
