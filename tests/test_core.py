@@ -24303,7 +24303,8 @@ class TestResidualGuards(unittest.TestCase):
 
         shoin_dir = Path(__file__).resolve().parent.parent / "shoin"
         baseline: dict[str, list[str]] = {
-            "audio.py": ["AudioError"] * 15,
+            # +14 wave 298: VOICEVOX response framing/chunk-boundary containment raises.
+            "audio.py": ["AudioError"] * 29,
             "citation.py": [
                 "ValueError", "ValueError", "ValueError",
                 "ValueError", "ValueError",
