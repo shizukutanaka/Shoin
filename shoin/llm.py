@@ -861,6 +861,12 @@ class LLMClient:
                         "stream body ended before its Content-Length",
                     )
         except urllib.error.HTTPError as exc:
+            # urllib raises HTTPError before the response can enter the ``with``
+            # above, but ``raise ... from exc`` keeps that response reachable
+            # through exception chaining for as long as the error survives.
+            # Close it before raising so a retained error/log cannot retain the
+            # socket too; the HTTP status-to-code mapping is unchanged.
+            exc.close()
             raise LLMError("SYSTEM_LLM_HTTP_ERROR", f"HTTP {exc.code} (stream)") from exc
         except _ResponseProtocolError as exc:
             raise LLMError(
