@@ -25,6 +25,7 @@ _STRINGS: dict[str, dict[str, str]] = {
     "studio_section": {"ja": "Studio出力", "en": "Studio Output"},
     "chat_section": {"ja": "チャット履歴", "en": "Chat History"},
     "source_label": {"ja": "引用元", "en": "sources"},
+    "source_excerpts": {"ja": "引用箇所", "en": "Cited passages"},
     "status_degraded": {"ja": "検索のみ", "en": "search only"},
     "status_truncated": {"ja": "⚠出力打切の可能性", "en": "⚠ possibly truncated"},
     "status_invalid": {"ja": "⚠検証失敗", "en": "⚠ invalid citations"},
@@ -186,6 +187,10 @@ def _md_plain(text: str) -> str:
     return re.sub(r"([\\`*_{}\[\]<>!~|&])", r"\\\1", text)
 
 
+def _md_quote(text: str) -> str:
+    return "\n".join("> " + _md_plain(line) for line in text.split("\n"))
+
+
 def _answer_markdown(blocks: list[tuple[str, str]]) -> bytes:
     lines = []
     for kind, text in blocks:
@@ -194,7 +199,7 @@ def _answer_markdown(blocks: list[tuple[str, str]]) -> bytes:
         elif kind == "reference":
             lines.append(f"### {text}")
         elif kind == "quote":
-            lines.append("\n".join("> " + _md_plain(line) for line in text.split("\n")))
+            lines.append(_md_quote(text))
         else:
             lines.append(text)
     return ("\n\n".join(lines) + "\n").encode("utf-8")
@@ -327,6 +332,21 @@ def export_markdown(store: Store, notebook_id: int) -> str:
         return _export_markdown(store, notebook_id)
 
 
+def _append_cited_excerpts(parts: list[str], report: dict[str, object]) -> None:
+    cited = report.get("cited")
+    if not isinstance(cited, list):
+        return
+    excerpts: list[str] = []
+    numbers = {n for n in cited if isinstance(n, int) and not isinstance(n, bool) and n > 0}
+    for number in sorted(numbers):
+        label = f"S{number}"
+        excerpt = _answer_field(report, "source_excerpts", label)
+        if excerpt and _answer_field(report, "source_map", label):
+            excerpts.extend((f"**{label}**", "", _md_quote(excerpt), ""))
+    if excerpts:
+        parts.extend(("", f"**{_t('source_excerpts')}**", "", *excerpts[:-1]))
+
+
 def _export_markdown(store: Store, notebook_id: int) -> str:
     nb = store.get_notebook(notebook_id)
     parts: list[str] = [f"# {_md_line(nb.name)}", ""]
@@ -365,6 +385,7 @@ def _export_markdown(store: Store, notebook_id: int) -> str:
             status = _status_line(report)
             if status:
                 parts.append(f"*{status}*")
+            _append_cited_excerpts(parts, report)
             parts.append("")
 
     messages = store.list_messages(notebook_id)
@@ -387,6 +408,7 @@ def _export_markdown(store: Store, notebook_id: int) -> str:
                 status = _status_line(report)
                 if status:
                     parts.append(f"*{status}*")
+                _append_cited_excerpts(parts, report)
                 parts.append("")
 
     if export_credit_enabled():
