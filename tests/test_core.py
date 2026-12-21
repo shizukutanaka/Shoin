@@ -4067,6 +4067,36 @@ class TestConnectionHeaderWireSemantics(unittest.TestCase):
             frozenset({"valid"}),
         )
 
+    def test_connection_field_is_malformed_only_for_non_token_items(self) -> None:
+        from shoin.httpwire import connection_field_is_malformed
+
+        malformed = (
+            "Content Length",
+            "Content\tLength",
+            '"Content-Length"',
+            "Content=Length",
+            "Content/Length",
+            "Content-Lenぐth",
+            "Content-\x00Length",
+            "X-Debug, Content Length",
+        )
+        for value in malformed:
+            with self.subTest(value=value):
+                self.assertTrue(connection_field_is_malformed((value,)))
+        valid_surface = (
+            "",
+            ",,,",
+            "Content-Length,",
+            ",Content-Length",
+            "Content-Length,,x",
+            "cOnTeNt-LeNgTh",
+            "\tContent-Length\t",
+            "folded,\r\n Content-Length",
+        )
+        for value in valid_surface:
+            with self.subTest(value=value):
+                self.assertFalse(connection_field_is_malformed((value,)))
+
 
 class TestIngest(unittest.TestCase):
     def test_webvtt_extracts_cues_without_metadata_or_markup(self) -> None:
@@ -5598,6 +5628,39 @@ class TestIngest(unittest.TestCase):
                 self.assertEqual(kind, "error")
                 self.assertIsInstance(result, IngestError)
                 self.assertEqual(result.code, "INGEST_FETCH_FAILED")
+                self.assertEqual(len(requests), 1)
+
+    def test_extract_url_malformed_connection_field_is_refused(self) -> None:
+        """A non-token Connection surface cannot bypass hop-by-hop containment."""
+        import shoin.ingest as ing
+
+        body = b"abcdefghij plaintext body long enough"
+        shapes = (
+            b"Content Length",
+            b"Content\tLength",
+            b'"Content-Length"',
+            b"Content=Length",
+            "Content-Lenぐth".encode(),
+            b"Content-\x00Length",
+            b"X-Debug, Content Length",
+        )
+        for connection_value in shapes:
+            with self.subTest(connection_value=connection_value):
+                response = raw_http_response(
+                    (
+                        (b"Content-Type", b"text/plain"),
+                        (b"Connection", connection_value),
+                    ),
+                    body,
+                )
+                outcome, requests, _validated, _port = fetch_with_raw_responses(
+                    lambda _port, response=response: (response,), ing.extract_url
+                )
+                kind, result = outcome
+                self.assertEqual(kind, "error")
+                self.assertIsInstance(result, IngestError)
+                self.assertEqual(result.code, "INGEST_FETCH_FAILED")
+                self.assertIn("malformed Connection field", str(result))
                 self.assertEqual(len(requests), 1)
 
     def test_extract_url_unrelated_hop_by_hop_field_positive_control(self) -> None:
@@ -14221,6 +14284,41 @@ class TestLLMClient(unittest.TestCase):
                 self.assertIn("hop-by-hop", str(result))
                 self.assertEqual(len(requests), 1)
 
+    def test_llm_malformed_connection_field_is_refused(self) -> None:
+        """A non-token Connection surface cannot bypass hop-by-hop containment."""
+        body = json.dumps(
+            {"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]},
+            separators=(",", ":"),
+        ).encode()
+        shapes = (
+            b"Content Length",
+            b"Content\tLength",
+            b'"Content-Length"',
+            b"Content/Length",
+            "Content-Lenぐth".encode(),
+            b"Content-\x01Length",
+            b"X-Debug, Content Length",
+        )
+        for connection_value in shapes:
+            with self.subTest(connection_value=connection_value):
+                response = raw_http_response(
+                    (
+                        (b"Connection", connection_value),
+                        (b"Content-Type", b"application/json"),
+                    ),
+                    body,
+                )
+                outcome, requests = llm_with_raw_response(
+                    response,
+                    lambda client: client.chat([{"role": "user", "content": "hi"}]),
+                )
+                kind, result = outcome
+                self.assertEqual(kind, "error")
+                self.assertIsInstance(result, LLMError)
+                self.assertEqual(result.code, "SYSTEM_LLM_BAD_RESPONSE")
+                self.assertIn("malformed Connection field", str(result))
+                self.assertEqual(len(requests), 1)
+
     def test_llm_connection_nominated_content_type_cannot_prove_availability(self) -> None:
         """The health probe must not use connection-local bytes as the API's media type."""
         response = raw_http_response(
@@ -14934,6 +15032,9 @@ class TestServerSSE(unittest.TestCase):
         handler = _Handler.__new__(_Handler)
         handler.path = "/api/health"
         handler._query = {}
+        import email.message
+
+        handler.headers = email.message.Message()
         handler._reject_cross_site = lambda method, parsed: False  # type: ignore[assignment]
 
         def _raise_generic(*a, **kw):

@@ -15,7 +15,7 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any, cast
 
-from .httpwire import connection_options
+from .httpwire import connection_field_is_malformed, connection_options
 from .store import Store
 
 _BRACKETS = re.compile(r"[\[［]([^\[［\]］\n]+)[\]］]")
@@ -200,17 +200,21 @@ _CONNECTION_END_TO_END_FIELDS = frozenset({"content-length"})
 
 
 def _validate_connection_header(resp: object) -> None:
-    """Refuse response framing data the wire marks as connection-local."""
-    nominated = connection_options(_response_header_values(resp, "Connection"))
+    """Refuse malformed or connection-local response framing metadata."""
+    values = _response_header_values(resp, "Connection")
+    malformed = connection_field_is_malformed(values)
+    nominated = connection_options(values)
     conflicts = [
         name
         for name in sorted(_CONNECTION_END_TO_END_FIELDS & nominated)
         if _response_header_values(resp, name)
     ]
-    if conflicts:
+    if malformed or conflicts:
         raise AudioError(
             "AUDIO_VOICEVOX_FAILED",
-            "VOICEVOX response marks end-to-end header as hop-by-hop: "
+            "VOICEVOX response has a malformed Connection field"
+            if malformed
+            else "VOICEVOX response marks end-to-end header as hop-by-hop: "
             + ", ".join(conflicts),
         )
 

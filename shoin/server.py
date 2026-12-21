@@ -61,7 +61,7 @@ from .config import (
     ui_lang,
 )
 from .export import ANSWER_MIME, FORMATS, export, export_answer
-from .httpwire import connection_options
+from .httpwire import connection_field_is_malformed, connection_options
 from .ingest import IngestError
 from .llm import LLMClient, LLMError
 from .pipeline import (
@@ -875,6 +875,14 @@ class _Handler(BaseHTTPRequestHandler):
             # unrelated Host header to invent the missing authority. This also
             # covers authorities carrying only userinfo or a port ("@", ":80").
             self.send_error(400, "Malformed request target")
+            return
+        if connection_field_is_malformed(self.headers.get_all("Connection") or []):
+            self.close_connection = True
+            self._safe_error(
+                400,
+                "VALIDATION_FIELD_FORMAT_INVALID",
+                "malformed Connection field",
+            )
             return
         if self._reject_cross_site(method, parsed):
             return

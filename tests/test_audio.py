@@ -400,6 +400,40 @@ class TestAudioCLI(unittest.TestCase):
         self.assertFalse(self.output.exists())
         self.assertEqual(len(requests), 2)
 
+    def test_voicevox_malformed_connection_field_is_refused(self) -> None:
+        """A non-token Connection surface cannot bypass hop-by-hop containment."""
+        self.save_briefing("テスト。")
+        wav = self.voicevox_wav()
+        query = json.dumps({"accent_phrases": [], "kana": "カナ"}).encode()
+        query_response = raw_audio_response(
+            ((b"Content-Length", str(len(query)).encode()),), query
+        )
+        shapes = (
+            b"Content Length",
+            b"Content\tLength",
+            b'"Content-Length"',
+            b"Content=Length",
+            "Content-Lenぐth".encode(),
+            b"X-Debug, Content Length",
+        )
+        for connection_value in shapes:
+            with self.subTest(connection_value=connection_value):
+                wav_response = raw_audio_response(
+                    (
+                        (b"Connection", connection_value),
+                        (b"Content-Length", str(len(wav)).encode()),
+                    ),
+                    wav,
+                )
+                rc, out, err, requests = self.invoke_raw_voicevox(
+                    [query_response, wav_response]
+                )
+                self.assertEqual((rc, out), (1, ""))
+                self.assertIn("AUDIO_VOICEVOX_FAILED", err)
+                self.assertIn("malformed Connection field", err)
+                self.assertFalse(self.output.exists())
+                self.assertEqual(len(requests), 2)
+
     def test_voicevox_eof_before_query_header_end_is_contained(self) -> None:
         """EOF inside the audio-query response head is not its empty-line end."""
         self.save_briefing("private text")
