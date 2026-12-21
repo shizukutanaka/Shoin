@@ -26,7 +26,7 @@ from html.parser import HTMLParser
 from io import BytesIO
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any
+from typing import Any, cast
 from xml.etree import ElementTree as ET
 
 from .archive import ArchiveError, _related, archive_to_text
@@ -874,8 +874,83 @@ def validate_public_url(url: str) -> tuple[urllib.parse.SplitResult, str]:
     return parsed, pinned
 
 
+class _BareCRRejectingReader:
+    """Readline proxy that rejects a bare CR in response protocol elements.
+
+    The stdlib physically reads status and header lines only up to LF, then
+    hands the accumulated bytes to email.parser — whose universal-newline
+    treatment regards a lone CR as another line break. A single physical line
+    can therefore be reinterpreted as several protocol fields, or the bytes of
+    a malformed header-block terminator can consume the body while searching
+    for LF. Neither layer can recover one unambiguous wire meaning once that
+    divergence exists. HTTP itself does not permit a bare CR in these protocol
+    elements, so fail closed before the email parser can reinterpret it. The
+    check is active only while HTTPResponse.begin() reads the status line and
+    header block; response body bytes are opaque content and may contain CR.
+    """
+
+    def __init__(self, stream: io.BufferedReader) -> None:
+        self._stream = stream
+        self.active = True
+
+    def readline(self, size: int = -1) -> bytes:
+        line = self._stream.readline(size)
+        if self.active:
+            for index, byte in enumerate(line):
+                if byte == 0x0D and (index + 1 == len(line) or line[index + 1] != 0x0A):
+                    raise IngestError(
+                        "INGEST_FETCH_FAILED",
+                        "response protocol element contains a bare CR",
+                    )
+        return line
+
+    def read(self, size: int | None = -1) -> bytes:
+        return self._stream.read(size)
+
+    def read1(self, size: int = -1) -> bytes:
+        return self._stream.read1(size)
+
+    def readinto(self, buffer: memoryview) -> int:
+        return self._stream.readinto(buffer)
+
+    def peek(self, size: int = 0) -> bytes:
+        return self._stream.peek(size)
+
+    def flush(self) -> None:
+        self._stream.flush()
+
+    def close(self) -> None:
+        self._stream.close()
+
+    def fileno(self) -> int:
+        return self._stream.fileno()
+
+
+class _BareCRRejectingHTTPResponse(http.client.HTTPResponse):
+    """HTTPResponse using the bare-CR guard while protocol elements are read."""
+
+    def __init__(
+        self,
+        sock: socket.socket,
+        debuglevel: int = 0,
+        method: str | None = None,
+        url: str | None = None,
+    ) -> None:
+        super().__init__(sock, debuglevel, method, url)
+        self._bare_cr_reader = _BareCRRejectingReader(self.fp)
+        self.fp = cast(io.BufferedReader, self._bare_cr_reader)
+
+    def begin(self) -> None:
+        try:
+            super().begin()
+        finally:
+            self._bare_cr_reader.active = False
+
+
 class _PinnedHTTPConnection(http.client.HTTPConnection):
     """HTTPConnection that connects to a pre-validated IP, not a fresh lookup."""
+
+    response_class = _BareCRRejectingHTTPResponse
 
     def __init__(self, host: str, port: int, pinned_ip: str, timeout: float) -> None:
         super().__init__(host, port, timeout=timeout)
@@ -887,6 +962,8 @@ class _PinnedHTTPConnection(http.client.HTTPConnection):
 
 class _PinnedHTTPSConnection(http.client.HTTPSConnection):
     """HTTPS variant: connect to the pinned IP but keep SNI/cert on the hostname."""
+
+    response_class = _BareCRRejectingHTTPResponse
 
     def __init__(
         self,
