@@ -4585,6 +4585,16 @@ class TestIngest(unittest.TestCase):
                 self.assertEqual(len(requests), 2)
                 self.assertIn(b"GET /target HTTP/1.1", requests[1])
 
+    def test_fetch_url_redirect_trailing_obs_fold_is_field_padding(self) -> None:
+        """A fold in trailing field padding does not become URI text."""
+        outcome, requests, _validated, port = fetch_with_raw_location(b"/target\r\n ")
+        kind, result = outcome
+        self.assertEqual(kind, "success")
+        _body, _ctype, final = result
+        self.assertEqual(final, f"http://example.com:{port}/target")
+        self.assertEqual(len(requests), 2)
+        self.assertIn(b"GET /target HTTP/1.1", requests[1])
+
     def test_fetch_url_redirect_embedded_ascii_whitespace_or_control_is_contained(self) -> None:
         """URI-invalid ASCII whitespace/controls must not be silently erased.
 
@@ -4595,6 +4605,7 @@ class TestIngest(unittest.TestCase):
         """
         for template in (
             b"/tar\tget",
+            b"/tar\r\n get",
             b"\x01/target",
             b"\x00/target",
         ):
@@ -4809,6 +4820,156 @@ class TestIngest(unittest.TestCase):
                 self.assertIsInstance(result, IngestError)
                 self.assertEqual(result.code, "INGEST_FETCH_FAILED")
                 self.assertEqual(len(requests), 1)
+
+    def test_extract_url_invalid_singleton_content_length_is_contained(self) -> None:
+        """A singleton Content-Length must still be the decimal framing field.
+
+        Python's header parser preserves an obs-fold as CRLF inside the value
+        instead of unfolding or rejecting it, and http.client converts every
+        invalid integer to `length is None`. A fold inside the digits therefore
+        fell outside the duplicate-value validation and the close-delimited
+        body was indexed as though framing had succeeded. The plain-space form
+        is included because RFC 9112 unfolding makes the two wire shapes the
+        same invalid singleton value.
+        """
+        import shoin.ingest as ing
+
+        body = b"abcdefghij plaintext body long enough"
+        length = str(len(body)).encode()
+        shapes = (
+            length[:1] + b"\r\n " + length[1:],
+            length[:1] + b"\r\n\t" + length[1:],
+            length[:1] + b" " + length[1:],
+            b"abc",
+        )
+        for value in shapes:
+            with self.subTest(value=value):
+                response = raw_http_response(
+                    (
+                        (b"Content-Type", b"text/plain"),
+                        (b"Content-Length", value),
+                    ),
+                    body,
+                    declare_length=False,
+                )
+                outcome, requests, _validated, _port = fetch_with_raw_responses(
+                    lambda _port, response=response: (response,), ing.extract_url
+                )
+                kind, result = outcome
+                self.assertEqual(kind, "error")
+                self.assertIsInstance(result, IngestError)
+                self.assertEqual(result.code, "INGEST_FETCH_FAILED")
+                self.assertIn("Content-Length", str(result))
+                self.assertEqual(len(requests), 1)
+
+    def test_extract_url_absent_content_length_close_delimited_positive_control(self) -> None:
+        """A response with no Content-Length remains legitimately close-delimited."""
+        import shoin.ingest as ing
+
+        body = b"abcdefghij plaintext body long enough"
+        response = raw_http_response(
+            ((b"Content-Type", b"text/plain"),), body, declare_length=False
+        )
+        outcome, requests, _validated, _port = fetch_with_raw_responses(
+            lambda _port: (response,), ing.extract_url
+        )
+        kind, result = outcome
+        self.assertEqual(kind, "success")
+        self.assertEqual(result.text, body.decode())
+        self.assertEqual(len(requests), 1)
+
+    def test_extract_url_valid_obs_folded_content_length_keeps_wire_meaning(self) -> None:
+        """Folding in optional whitespace does not change a valid length field."""
+        import shoin.ingest as ing
+
+        body = b"abcdefghij plaintext body long enough"
+        length = str(len(body)).encode()
+        shapes = (
+            length + b"\r\n ",
+            length + b"\r\n \r\n\t",
+            length + b"\r\n , " + length,
+            length + b",\r\n " + length,
+        )
+        for value in shapes:
+            with self.subTest(value=value):
+                response = raw_http_response(
+                    (
+                        (b"Content-Type", b"text/plain"),
+                        (b"Content-Length", value),
+                    ),
+                    body,
+                    declare_length=False,
+                )
+                outcome, requests, _validated, _port = fetch_with_raw_responses(
+                    lambda _port, response=response: (response,), ing.extract_url
+                )
+                kind, result = outcome
+                self.assertEqual(kind, "success")
+                self.assertEqual(result.text, body.decode())
+                self.assertEqual(len(requests), 1)
+
+    def test_extract_url_valid_obs_folded_transfer_encoding_keeps_wire_meaning(self) -> None:
+        """A folded chunked list surface is the same ordered transfer coding."""
+        import shoin.ingest as ing
+
+        body = b"abcdefghij plaintext body long enough"
+        wire_body = chunked_http_body((body[:5], body[5:]))
+        for value in (b"chunked\r\n ", b"chunked\r\n ,"):
+            with self.subTest(value=value):
+                response = raw_http_response(
+                    (
+                        (b"Content-Type", b"text/plain"),
+                        (b"Transfer-Encoding", value),
+                    ),
+                    wire_body,
+                    declare_length=False,
+                )
+                outcome, requests, _validated, _port = fetch_with_raw_responses(
+                    lambda _port, response=response: (response,), ing.extract_url
+                )
+                kind, result = outcome
+                self.assertEqual(kind, "success")
+                self.assertEqual(result.text, body.decode())
+                self.assertEqual(len(requests), 1)
+
+    def test_extract_url_obs_folded_content_type_charset_positive_control(self) -> None:
+        """Folding at parameter whitespace preserves the declared charset."""
+        import shoin.ingest as ing
+
+        text = "café au lait - texte suffisamment long."
+        body = text.encode("iso-8859-1")
+        response = raw_http_response(
+            ((b"Content-Type", b"text/plain;\r\n charset=iso-8859-1"),), body
+        )
+        outcome, requests, _validated, _port = fetch_with_raw_responses(
+            lambda _port: (response,), ing.extract_url
+        )
+        kind, result = outcome
+        self.assertEqual(kind, "success")
+        self.assertEqual(result.text, text)
+        self.assertEqual(len(requests), 1)
+
+    def test_extract_url_obs_folded_content_encoding_positive_control(self) -> None:
+        """Trailing folded whitespace leaves one gzip coding in force."""
+        import gzip as _gzip
+
+        import shoin.ingest as ing
+
+        plain = b"abcdefghij plaintext body long enough"
+        response = raw_http_response(
+            (
+                (b"Content-Type", b"text/plain"),
+                (b"Content-Encoding", b"gzip\r\n "),
+            ),
+            _gzip.compress(plain),
+        )
+        outcome, requests, _validated, _port = fetch_with_raw_responses(
+            lambda _port: (response,), ing.extract_url
+        )
+        kind, result = outcome
+        self.assertEqual(kind, "success")
+        self.assertEqual(result.text, plain.decode())
+        self.assertEqual(len(requests), 1)
 
     def test_extract_url_identical_duplicate_content_length_still_reads_full_body(self) -> None:
         """Redundant identical Content-Length lines keep the one unambiguous boundary."""
