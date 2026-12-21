@@ -220,7 +220,37 @@ def chunked_http_body(parts: tuple[bytes, ...] | list[bytes], trailer: bytes = b
     )
 
 
-def llm_with_raw_response(response: bytes | tuple[bytes, ...], operation):
+def read_raw_http_request(conn: socket.socket) -> bytes:
+    """Read one complete request head plus its declared Content-Length body."""
+    conn.settimeout(2)
+    data = b""
+    try:
+        while b"\r\n\r\n" not in data and len(data) < 65536:
+            piece = conn.recv(4096)
+            if not piece:
+                break
+            data += piece
+        head, separator, rest = data.partition(b"\r\n\r\n")
+        if separator:
+            want = 0
+            for line in head.split(b"\r\n")[1:]:
+                if line.lower().startswith(b"content-length:"):
+                    want = int(line.split(b":", 1)[1].strip())
+            while len(rest) < want:
+                piece = conn.recv(4096)
+                if not piece:
+                    break
+                rest += piece
+            data = head + separator + rest
+    except OSError:
+        pass
+    return data
+
+
+def llm_with_raw_response(
+    response: bytes | tuple[bytes, ...] | Callable[[int], bytes | tuple[bytes, ...]],
+    operation,
+):
     """Run one LLMClient operation against exact bytes from a loopback endpoint.
 
     Unlike the ingestion probes this needs no DNS/connect patching: the LLM
@@ -228,7 +258,8 @@ def llm_with_raw_response(response: bytes | tuple[bytes, ...], operation):
     product's normal case. The server consumes the request body before closing
     so unread request bytes cannot turn a clean response EOF into ECONNRESET.
     A tuple supplies one exact-byte response per connection, allowing redirect
-    probes to inspect the target request as well as the initial one.
+    probes to inspect the target request as well as the initial one. A callable
+    receives the ephemeral port first, for redirects that must name it.
     """
     listener = socket.socket()
     listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -238,6 +269,8 @@ def llm_with_raw_response(response: bytes | tuple[bytes, ...], operation):
     port = listener.getsockname()[1]
     requests: list[bytes] = []
 
+    if callable(response):
+        response = response(port)
     responses = (response,) if isinstance(response, bytes) else response
     stop = threading.Event()
 
@@ -252,28 +285,7 @@ def llm_with_raw_response(response: bytes | tuple[bytes, ...], operation):
                 except OSError:
                     return
                 with conn:
-                    conn.settimeout(2)
-                    data = b""
-                    try:
-                        while b"\r\n\r\n" not in data and len(data) < 65536:
-                            piece = conn.recv(4096)
-                            if not piece:
-                                break
-                            data += piece
-                        head, separator, rest = data.partition(b"\r\n\r\n")
-                        if separator:
-                            want = 0
-                            for line in head.split(b"\r\n")[1:]:
-                                if line.lower().startswith(b"content-length:"):
-                                    want = int(line.split(b":", 1)[1].strip())
-                            while len(rest) < want:
-                                piece = conn.recv(4096)
-                                if not piece:
-                                    break
-                                rest += piece
-                            data = head + separator + rest
-                    except OSError:
-                        pass
+                    data = read_raw_http_request(conn)
                     requests.append(data)
                     try:
                         conn.sendall(responses[accepted])
@@ -299,6 +311,125 @@ def llm_with_raw_response(response: bytes | tuple[bytes, ...], operation):
             listener.close()
             thread.join(1)
     return outcome, requests
+
+
+def llm_with_proxy_redirect(operation, *, target_uses_proxy: bool = False):
+    """Run one LLM operation through a dummy authenticated proxy, then redirect direct.
+
+    The first request names a non-bypassed example.test origin, so urllib sends
+    it to the loopback proxy with dummy Proxy-Authorization. The proxy answers
+    with a redirect. In the default mode the target is loopback and bypasses
+    the proxy, so target-side raw bytes show whether a hop-by-hop proxy
+    credential crossed into the origin server request. target_uses_proxy=True
+    keeps the target behind the same dummy proxy as the positive control. All
+    credentials are test dummy values.
+    """
+    proxy_listener = socket.socket()
+    target_listener = socket.socket()
+    for listener in (proxy_listener, target_listener):
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        listener.settimeout(0.05)
+    proxy_port = proxy_listener.getsockname()[1]
+    target_port = target_listener.getsockname()[1]
+    body = json.dumps(
+        {"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]},
+        separators=(",", ":"),
+    ).encode()
+    location = (
+        b"http://other.test/target"
+        if target_uses_proxy
+        else b"http://127.0.0.1:" + str(target_port).encode() + b"/target"
+    )
+    redirect = (
+        b"HTTP/1.1 303 See Other\r\nLocation: " + location
+        + b"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    )
+    final = (
+        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+        b"Content-Length: " + str(len(body)).encode()
+        + b"\r\nConnection: close\r\n\r\n" + body
+    )
+    proxy_requests: list[bytes] = []
+    target_requests: list[bytes] = []
+    stop = threading.Event()
+
+    def serve(
+        listener: socket.socket, responses: tuple[bytes, ...], requests: list[bytes]
+    ) -> None:
+        accepted = 0
+        if not responses:
+            listener.close()
+            return
+        with listener:
+            while accepted < len(responses) and not stop.is_set():
+                try:
+                    conn, _addr = listener.accept()
+                except TimeoutError:
+                    continue
+                except OSError:
+                    return
+                with conn:
+                    requests.append(read_raw_http_request(conn))
+                    try:
+                        conn.sendall(responses[accepted])
+                    except (BrokenPipeError, ConnectionResetError):
+                        pass
+                    accepted += 1
+
+    proxy_responses = (redirect,) if not target_uses_proxy else (redirect, final)
+    target_responses = () if target_uses_proxy else (final,)
+    threads = [
+        threading.Thread(
+            target=serve, args=(proxy_listener, proxy_responses, proxy_requests), daemon=True
+        ),
+        threading.Thread(
+            target=serve, args=(target_listener, target_responses, target_requests), daemon=True
+        ),
+    ]
+    for thread in threads:
+        thread.start()
+
+    import io
+
+    import shoin.llm as llm
+
+    proxy_passphrase = "-".join(("proxy", "test", "pass"))
+    proxies = {
+        "http": f"http://proxy-user:{proxy_passphrase}@127.0.0.1:{proxy_port}"
+    }
+    opener = llm.urllib.request.build_opener(
+        llm._LLMHTTPRedirectHandler(),
+        llm._LLMHTTPHandler(),
+        llm._LLMHTTPSHandler(),
+        llm.urllib.request.ProxyHandler(proxies),
+    )
+    def bypass_loopback(host: str) -> bool:
+        hostname = host.rsplit(":", 1)[0] if ":" in host else host
+        return hostname in {"127.0.0.1", "localhost"}
+
+    try:
+        with (
+            patch.object(llm.urllib.request, "proxy_bypass", bypass_loopback),
+            patch.object(llm, "_LLM_OPENER", opener),
+            patch("sys.stderr", io.StringIO()),
+        ):
+            client = llm.LLMClient(base_url="http://example.test/v1")
+            client.retries = 0
+            try:
+                outcome = ("success", operation(client))
+            except Exception as exc:  # inspect the exact product failure shape
+                outcome = ("error", exc)
+    finally:
+        stop.set()
+        for thread in threads:
+            thread.join(1)
+        for thread, listener in zip(threads, (proxy_listener, target_listener), strict=True):
+            if thread.is_alive():
+                listener.close()
+                thread.join(1)
+    return outcome, proxy_requests, target_requests
 
 
 def llm_with_raw_response_close_observation(response: bytes, operation):
@@ -13358,6 +13489,105 @@ class TestLLMClient(unittest.TestCase):
         self.assertEqual(len(requests), 2)
         self.assertTrue(requests[1].startswith(b"GET /target HTTP/1.1"), requests[1])
 
+    def test_llm_same_origin_redirect_preserves_authorization(self) -> None:
+        """The configured gateway credential remains attached inside the same origin."""
+        key = "redirect" + "-test-key"
+        with patch.dict(os.environ, {"SHOIN_LLM_API_KEY": key}):
+            outcome, requests = llm_with_raw_response(
+                self._redirect_then_success((b"/target",)),
+                lambda client: client.chat([{"role": "user", "content": "hi"}]),
+            )
+        self.assertEqual(outcome, ("success", "ok"))
+        self.assertEqual(len(requests), 2)
+        credential = f"Authorization: Bearer {key}".encode()
+        self.assertIn(credential, requests[0])
+        self.assertIn(
+            credential,
+            requests[1],
+            "same-origin redirect must not lose the credential the endpoint requires",
+        )
+
+    def test_llm_cross_host_redirect_does_not_forward_authorization(self) -> None:
+        """A credential configured for one endpoint must not leak to another host.
+
+        This is a raw-wire regression probe: the first loopback server redirects
+        127.0.0.1 to localhost (the same listener, but a different URL host),
+        and the target-side request bytes are inspected directly.
+        """
+        key = "redirect" + "-test-key"
+
+        def responses(port: int) -> tuple[bytes, bytes]:
+            location = f"http://localhost:{port}/target".encode()
+            redirect, final = self._redirect_then_success((location,))
+            return redirect, final
+
+        with patch.dict(os.environ, {"SHOIN_LLM_API_KEY": key}):
+            outcome, requests = llm_with_raw_response(
+                responses,
+                lambda client: client.chat([{"role": "user", "content": "hi"}]),
+            )
+        self.assertEqual(outcome, ("success", "ok"))
+        self.assertEqual(len(requests), 2)
+        credential = f"Authorization: Bearer {key}".encode()
+        self.assertIn(credential, requests[0])
+        target_head = requests[1].partition(b"\r\n\r\n")[0].lower()
+        self.assertNotIn(b"authorization:", target_head)
+        self.assertIn(b"host: localhost:", target_head)
+
+    def test_llm_redirect_does_not_forward_proxy_authorization_to_target(self) -> None:
+        """Proxy credentials are hop-by-hop and must not become origin-server headers."""
+        outcome, proxy_requests, target_requests = llm_with_proxy_redirect(
+            lambda client: client.chat([{"role": "user", "content": "hi"}])
+        )
+        self.assertEqual(outcome, ("success", "ok"))
+        self.assertEqual(len(proxy_requests), 1)
+        self.assertEqual(len(target_requests), 1)
+        proxy_head = proxy_requests[0].partition(b"\r\n\r\n")[0].lower()
+        target_head = target_requests[0].partition(b"\r\n\r\n")[0].lower()
+        self.assertIn(b"proxy-authorization:", proxy_head)
+        self.assertNotIn(b"proxy-authorization:", target_head)
+
+    def test_llm_redirect_readds_proxy_authorization_when_proxy_still_used(self) -> None:
+        """Dropping the copied hop header must not break an authenticated proxy path."""
+        outcome, proxy_requests, target_requests = llm_with_proxy_redirect(
+            lambda client: client.chat([{"role": "user", "content": "hi"}]),
+            target_uses_proxy=True,
+        )
+        self.assertEqual(outcome, ("success", "ok"))
+        self.assertEqual(len(proxy_requests), 2)
+        self.assertEqual(target_requests, [])
+        redirected_head = proxy_requests[1].partition(b"\r\n\r\n")[0].lower()
+        self.assertIn(b"proxy-authorization:", redirected_head)
+        self.assertTrue(
+            proxy_requests[1].startswith(b"GET http://other.test/target HTTP/1.1"),
+            proxy_requests[1],
+        )
+
+    def test_llm_redirect_origin_boundary_table(self) -> None:
+        """Origin comparison normalizes case/default ports but stays strict otherwise."""
+        from shoin.llm import _redirect_origin_changed
+
+        same_origin = (
+            ("http://example.com/v1", "http://example.com/target"),
+            ("http://Example.COM:80/v1", "http://example.com/target"),
+            ("https://example.com/v1", "https://example.com:443/target"),
+        )
+        for old, new in same_origin:
+            with self.subTest(old=old, new=new):
+                self.assertFalse(_redirect_origin_changed(old, new))
+
+        changed_origin = (
+            ("http://example.com/v1", "http://other.example/target"),
+            ("http://example.com/v1", "http://example.com:8080/target"),
+            ("http://example.com/v1", "https://example.com/target"),
+            ("https://example.com:444/v1", "http://example.com:444/target"),
+            ("http://example.com/v1", "http://example.com./target"),
+            ("http://example.com/v1", "http://example.com:not-a-port/target"),
+        )
+        for old, new in changed_origin:
+            with self.subTest(old=old, new=new):
+                self.assertTrue(_redirect_origin_changed(old, new))
+
     def test_llm_redirect_identical_locations_positive_control(self) -> None:
         """Redundant identical Location lines still denote the same one target."""
         outcome, requests = llm_with_raw_response(
@@ -24535,6 +24765,10 @@ class TestResidualGuards(unittest.TestCase):
                 "socket.gaierror", "zlib.error", "zlib.error", "zlib.error",
             ],
             "llm.py": [
+                # wave 306: malformed URL authority/port probes in redirect
+                # origin comparison degrade to "no safe origin" — urllib's
+                # ordinary syntax handling still rejects the request itself.
+                "ValueError",
                 "(IndexError,KeyError,TypeError)",
                 "(AttributeError,KeyError,OverflowError,TypeError,ValueError)",
                 "(OSError,ValueError,http.client.HTTPException)",
@@ -24720,7 +24954,11 @@ class TestResidualGuards(unittest.TestCase):
             # byte-faithful Latin-1 text rather than inventing another
             # decoding policy (wave 279).
             "config.py": 9, "evaluate.py": 1, "export.py": 1, "ingest.py": 3,
-            "llm.py": 2,
+            # llm.py +1: malformed redirect URL authority/port syntax means
+            # "no safely comparable origin" — the conservative credential
+            # verdict, while urllib's normal request validation remains the
+            # rejection path (wave 306).
+            "llm.py": 3,
             # log.py +1: emit()'s stderr-write guard — logging must never
             # break the operation it reports (v0.2.652).
             "log.py": 1,
