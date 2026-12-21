@@ -136,6 +136,8 @@ excerpts or sections separately. A paraphrase counts as a wording change.
 Retrieval-only or truncated answers do not replace the comparison baseline.
 Exporting and importing a notebook as a JSON tree also carries over its saved
 questions and their comparison baselines.
+Merging notebooks carries them over too. If both notebooks have the same
+question, the destination keeps its own baseline.
 
 ```sh
 shoin saved-questions add 1 "What is the travel allowance?"

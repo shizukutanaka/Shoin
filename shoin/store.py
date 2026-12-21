@@ -2207,8 +2207,8 @@ class Store:
     def merge_notebooks(self, target_id: int, source_id: int) -> Notebook:
         """Fold one notebook into another (v0.2.656).
 
-        The source notebook's sources, chunks, notes, studio outputs
-        and messages are re-inserted into the target under fresh ids —
+        The source notebook's sources, chunks, notes, studio outputs,
+        messages and non-duplicate saved questions are copied into the target —
         the same re-keying as duplicate/import (chunk source_ids and
         citation_report source_id_maps remapped, embeddings carried
         verbatim, FTS re-indexed on INSERT). The source notebook is
@@ -2239,6 +2239,7 @@ class Store:
             try:
                 doc = self._notebook_tree_dict(source_id)
                 doc["source_history"] = self._notebook_source_history(source_id)
+                doc["saved_questions"] = self._notebook_saved_questions(source_id)
                 payload = json.dumps(doc, ensure_ascii=False)
                 for c in doc["chunks"]:
                     _decode_tree_embedding(c)
@@ -2250,6 +2251,9 @@ class Store:
                     doc["studio_outputs"],
                     doc["messages"],
                     history=doc["source_history"],
+                )
+                self._insert_saved_question_rows(
+                    target_id, doc["saved_questions"], keep_existing=True,
                 )
                 # The archive is the same serialized tree — under the
                 # lock it is exactly what the delete removes.
@@ -3311,12 +3315,17 @@ class Store:
         return Chunk(r["id"], r["source_id"], r["seq"], r["text"], emb)
 
     def _insert_saved_question_rows(
-        self, notebook_id: int, rows: list[dict[str, Any]],
+        self, notebook_id: int, rows: list[dict[str, Any]], *, keep_existing: bool = False,
     ) -> None:
         """Insert saved questions inside the caller's notebook transaction."""
-        self.conn.executemany(
+        sql = (
             "INSERT INTO saved_questions(notebook_id, question, last_run_at,"
-            " last_text_hash, last_evidence_hash) VALUES(?,?,?,?,?)",
+            " last_text_hash, last_evidence_hash) VALUES(?,?,?,?,?)"
+        )
+        if keep_existing:
+            sql += " ON CONFLICT(notebook_id, question) DO NOTHING"
+        self.conn.executemany(
+            sql,
             (
                 (notebook_id, row["question"], row["last_run_at"],
                  row["last_text_hash"], row["last_evidence_hash"])

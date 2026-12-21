@@ -27,6 +27,59 @@ class LocalLLM:
 
 
 class SavedQuestionTest(unittest.TestCase):
+    def test_merge_preserves_saved_questions_in_destination_and_trash(self) -> None:
+        question = "出張規程の日当はいくらですか？"
+        shared = "出張規程の日当の金額を確認してください。"
+        old = "出張規程：日当は三千円です。"
+        new = "出張規程：日当は五千円です。"
+        llm = LocalLLM()
+        with Store(":memory:") as store:
+            target = store.create_notebook("総務台帳").id
+            incoming = store.create_notebook("出張規程").id
+            source = store.add_source(incoming, "txt", "出張規程", "規程.txt", "policy")
+            store.add_chunks(source.id, [old])
+            retained_id = store.add_saved_question(target, shared)
+            _, retained_run, _ = run_saved_question(store, llm, target, retained_id)
+            imported_id = store.add_saved_question(incoming, question)
+            _, imported_run, _ = run_saved_question(store, llm, incoming, imported_id)
+            shared_id = store.add_saved_question(incoming, shared)
+            _, shared_run, _ = run_saved_question(store, llm, incoming, shared_id)
+            self.assertIsNotNone(imported_run)
+            self.assertIsNotNone(retained_run)
+            self.assertIsNotNone(shared_run)
+
+            store.merge_notebooks(target, incoming)
+            questions = store.list_saved_questions(target)
+            self.assertEqual([row["question"] for row in questions], [shared, question])
+            retained, imported = questions
+            self.assertEqual(retained, {
+                "id": retained_id, "question": shared, "last_run_at": retained_run,
+            })
+            self.assertNotEqual(imported["id"], imported_id)
+            self.assertEqual(imported["last_run_at"], imported_run)
+            self.assertEqual(
+                run_saved_question(store, llm, target, retained_id)[2],
+                {"text": True, "evidence": True},
+            )
+            [merged] = store.sources_for_notebook(target)
+            [(cid, _, _)] = store.id_seq_text_chunks_for_source(merged.id)
+            store.update_chunk_text(cid, new)
+            answer, _, changed = run_saved_question(store, llm, target, imported["id"])
+            self.assertEqual(changed, {"text": False, "evidence": True})
+            self.assertEqual(answer.report["source_excerpts"]["S1"], new)
+
+            [archived] = store.trash_list()
+            store.trash_restore(archived["id"])
+            [restored, restored_shared] = store.list_saved_questions(incoming)
+            self.assertEqual(
+                [(row["question"], row["last_run_at"]) for row in (restored, restored_shared)],
+                [(question, imported_run), (shared, shared_run)],
+            )
+            self.assertEqual(
+                run_saved_question(store, llm, incoming, restored_shared["id"])[2],
+                {"text": False, "evidence": False},
+            )
+
     def test_tree_import_rejects_malformed_saved_questions(self) -> None:
         with Store(":memory:") as store:
             nb = store.create_notebook("総務").id
