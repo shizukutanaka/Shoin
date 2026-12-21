@@ -7,7 +7,7 @@ from pathlib import Path
 from shoin.cli import main
 from shoin.llm import LLMError
 from shoin.qa import run_saved_question
-from shoin.store import Store
+from shoin.store import Store, StoreError
 
 
 class LocalLLM:
@@ -27,6 +27,24 @@ class LocalLLM:
 
 
 class SavedQuestionTest(unittest.TestCase):
+    def test_tree_import_rejects_malformed_saved_questions(self) -> None:
+        with Store(":memory:") as store:
+            nb = store.create_notebook("総務").id
+            store.add_saved_question(nb, "日当はいくらですか？")
+            doc = store.export_notebook(nb)
+            [row] = doc["saved_questions"]
+            for malformed in (
+                None,
+                [row, row],
+                [{**row, "question": " "}],
+                [{**row, "question": 42}],
+                [{**row, "last_run_at": "2026-12-21T00:00:00+00:00"}],
+            ):
+                with self.subTest(malformed=malformed), self.assertRaises(StoreError) as exc:
+                    store.import_notebook({**doc, "saved_questions": malformed})
+                self.assertEqual(exc.exception.code, "NOTEBOOK_IMPORT_INVALID")
+            self.assertEqual([notebook.id for notebook in store.list_notebooks()], [nb])
+
     def test_comparison_distinguishes_answer_and_evidence(self) -> None:
         old = "出張規程：日当は三千円です。"
         new = "出張規程：日当は五千円です。"

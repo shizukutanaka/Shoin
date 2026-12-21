@@ -681,6 +681,25 @@ def _import_str(value: Any) -> None:
     value.encode("utf-8")
 
 
+def _import_saved_questions(rows: Any) -> list[dict[str, Any]]:
+    if not isinstance(rows, list):
+        raise ValueError("export saved questions must be an array")
+    seen: set[str] = set()
+    for row in rows:
+        question = row["question"]
+        _import_str(question)
+        if not question or question != question.strip() or len(question) > MAX_QUESTION_LEN:
+            raise ValueError("export has an invalid saved question")
+        if question in seen:
+            raise ValueError("export has a duplicate saved question")
+        seen.add(question)
+        baseline = [row[key] for key in ("last_run_at", "last_text_hash", "last_evidence_hash")]
+        if any(value is not None for value in baseline):
+            for value in baseline:
+                _import_str(value)
+    return rows
+
+
 def _import_revision_int(value: Any, minimum: int = 0) -> int:
     if not isinstance(value, int) or isinstance(value, bool) or not minimum <= value < 2**63:
         raise ValueError("export revision fields must be SQLite integers in range")
@@ -1263,13 +1282,16 @@ class Store:
     def _notebook_tree_payload(self, notebook_id: int) -> str:
         payload = self._notebook_tree_dict(notebook_id)
         payload["source_history"] = self._notebook_source_history(notebook_id)
-        payload["saved_questions"] = [
+        payload["saved_questions"] = self._notebook_saved_questions(notebook_id)
+        return json.dumps(payload, ensure_ascii=False)
+
+    def _notebook_saved_questions(self, notebook_id: int) -> list[dict[str, Any]]:
+        return [
             dict(row) for row in self.conn.execute(
                 "SELECT question, last_run_at, last_text_hash, last_evidence_hash"
                 " FROM saved_questions WHERE notebook_id=? ORDER BY id", (notebook_id,),
             )
         ]
-        return json.dumps(payload, ensure_ascii=False)
 
     def _notebook_source_history(self, notebook_id: int) -> list[dict[str, Any]]:
         return [
@@ -1484,15 +1506,7 @@ class Store:
             self._insert_tree_rows(
                 nb["id"], sources, chunks, notes, studio_outputs, messages, history=history,
             )
-            self.conn.executemany(
-                "INSERT INTO saved_questions(notebook_id, question, last_run_at,"
-                " last_text_hash, last_evidence_hash) VALUES(?,?,?,?,?)",
-                (
-                    (nb["id"], row["question"], row["last_run_at"],
-                     row["last_text_hash"], row["last_evidence_hash"])
-                    for row in saved_questions
-                ),
-            )
+            self._insert_saved_question_rows(nb["id"], saved_questions)
             self.conn.execute("DELETE FROM trash_items WHERE id=?", (trash_id,))
         return {"kind": "notebook", "id": nb["id"], "name": nb["name"]}
 
@@ -1635,6 +1649,9 @@ class Store:
             payload = self._notebook_tree_dict(notebook_id)
             if any(source["content_rev"] for source in payload["sources"]):
                 payload["source_history"] = self._notebook_source_history(notebook_id)
+            saved_questions = self._notebook_saved_questions(notebook_id)
+            if saved_questions:
+                payload["saved_questions"] = saved_questions
             return payload
 
     def import_notebook(self, payload: dict[str, Any]) -> Notebook:
@@ -1667,6 +1684,7 @@ class Store:
             notes = payload["notes"]
             studio_outputs = payload["studio_outputs"]
             messages = payload["messages"]
+            saved_questions = _import_saved_questions(payload.get("saved_questions", []))
             # settings is optional in the document (pre-v0.2.659 exports
             # lack it) — absent normalizes to '{}', anything non-object is
             # malformed like a non-object meta; _import_settings_text also
@@ -1813,6 +1831,7 @@ class Store:
                 self._insert_tree_rows(
                     new_id, sources, chunks, notes, studio_outputs, messages, history=history,
                 )
+                self._insert_saved_question_rows(new_id, saved_questions)
         except sqlite3.InterfaceError as exc:
             # Unbindable value types (dict where TEXT belongs) are a
             # malformed payload, not a DB failure — classify honestly.
@@ -3135,6 +3154,20 @@ class Store:
         blob: Any = r["embedding"]
         emb = unpack_vector(blob) if blob is not None else None
         return Chunk(r["id"], r["source_id"], r["seq"], r["text"], emb)
+
+    def _insert_saved_question_rows(
+        self, notebook_id: int, rows: list[dict[str, Any]],
+    ) -> None:
+        """Insert saved questions inside the caller's notebook transaction."""
+        self.conn.executemany(
+            "INSERT INTO saved_questions(notebook_id, question, last_run_at,"
+            " last_text_hash, last_evidence_hash) VALUES(?,?,?,?,?)",
+            (
+                (notebook_id, row["question"], row["last_run_at"],
+                 row["last_text_hash"], row["last_evidence_hash"])
+                for row in rows
+            ),
+        )
 
     def add_saved_question(self, notebook_id: int, question: str) -> int:
         question = question.strip()
