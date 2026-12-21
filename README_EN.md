@@ -184,6 +184,9 @@ or weak passphrases against offline guessing.
 Use the Web UI file picker or `shoin add 1 ./report.docx` to search and cite body text, headings, table cells, footnotes, endnotes, and text from headers and footers referenced by document sections offline. Ruby keeps the base text without pronunciation annotations. Images, legacy `.doc` files, and password-protected files are not supported.
 
 Tracked table-row deletions are excluded; inserted rows are included.
+For rows without nested tables, cells from the same row are indexed together,
+for example `Meeting point | Central plaza`. To update an existing index, run
+`shoin source refresh <source_id> --reextract`.
 
 The same offline import handles PPTX slide text and speaker notes, XLSX sheet names and cell values, and EPUB chapter text. XLSX formulas are never evaluated; only saved results are indexed. EPUB follows reading order and keeps ruby base text without pronunciation annotations. Images and DRM- or password-protected documents are not supported.
 

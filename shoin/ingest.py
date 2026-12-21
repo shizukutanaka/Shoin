@@ -1991,7 +1991,7 @@ def _docx_has_main_part(parts: dict[str, ET.Element]) -> bool:
     )
 
 
-def _docx_elements(root: ET.Element, stop: str, ns: str) -> Iterator[ET.Element]:
+def _docx_elements(root: ET.Element, stop: tuple[str, ...], ns: str) -> Iterator[ET.Element]:
     pending: list[Iterator[ET.Element]] = [iter((root,))]
     omitted = {ns + tag for tag in ("del", "moveFrom", "rt", "pPr")}
     while pending:
@@ -2002,7 +2002,7 @@ def _docx_elements(root: ET.Element, stop: str, ns: str) -> Iterator[ET.Element]
             continue
         elif element.tag not in omitted:
             yield element
-            if element.tag != stop and len(element):
+            if element.tag not in stop and len(element):
                 pending.append(iter(element))
 
 
@@ -2015,7 +2015,7 @@ def _docx_section_refs(doc: ET.Element, ns: str) -> Iterator[tuple[str, str]]:
                     yield kind, next((ident for ident in ids if ident), "")
 
     for body in doc.iterfind(ns + "body"):
-        for paragraph in _docx_elements(body, ns + "p", ns):
+        for paragraph in _docx_elements(body, (ns + "p",), ns):
             if paragraph.tag == ns + "p":
                 for section in paragraph.iterfind(f"{ns}pPr/{ns}sectPr"):
                     yield from references(section)
@@ -2058,13 +2058,14 @@ def _docx_heading_name(style: str) -> int:
 
 def _docx_paragraphs(
     root: ET.Element, ns: str, styles: dict[str, int], refs: dict[str, list[str]],
+    *, headings: bool = True,
 ) -> list[str]:
     blocks: list[str] = []
-    for paragraph in _docx_elements(root, ns + "p", ns):
+    for paragraph in _docx_elements(root, (ns + "p",), ns):
         if paragraph.tag != ns + "p":
             continue
         pieces = []
-        for node in _docx_elements(paragraph, "", ns):
+        for node in _docx_elements(paragraph, (), ns):
             if node.tag == ns + "t":
                 pieces.append(node.text or "")
             elif node.tag in (ns + "tab", ns + "br", ns + "cr"):
@@ -2075,7 +2076,7 @@ def _docx_paragraphs(
         text = "".join(pieces).strip()
         if not text:
             continue
-        props = paragraph.find(ns + "pPr")
+        props = paragraph.find(ns + "pPr") if headings else None
         if props is not None:
             heading = _docx_outline(props, ns)
             style = props.find(ns + "pStyle")
@@ -2085,6 +2086,28 @@ def _docx_paragraphs(
             if heading:
                 text = "#" * heading + " " + text
         blocks.append(text)
+    return blocks
+
+
+def _docx_blocks(
+    root: ET.Element, ns: str, styles: dict[str, int], refs: dict[str, list[str]],
+) -> list[str]:
+    paragraph, row, cell, table = (ns + tag for tag in ("p", "tr", "tc", "tbl"))
+    blocks: list[str] = []
+    for element in _docx_elements(root, (paragraph, row), ns):
+        if element.tag == paragraph:
+            blocks.extend(_docx_paragraphs(element, ns, styles, refs))
+        elif element.tag == row:
+            if next(element.iter(table), None) is not None:
+                blocks.extend(_docx_paragraphs(element, ns, styles, refs))
+                continue
+            cells = [
+                " ".join(" ".join(text.split()) for text in paragraphs)
+                for child in _docx_elements(element, (cell,), ns) if child.tag == cell
+                if (paragraphs := _docx_paragraphs(child, ns, styles, refs, headings=False))
+            ]
+            if cells:
+                blocks.append(" | ".join(cells))
     return blocks
 
 
@@ -2110,7 +2133,7 @@ def _docx_to_text(data: bytes) -> str:
             styles[style.get(ns + "styleId", "")] = level
 
     refs: dict[str, list[str]] = {"footnoteReference": [], "endnoteReference": []}
-    blocks = _docx_paragraphs(body, ns, styles, refs)
+    blocks = _docx_blocks(body, ns, styles, refs)
     for kind in ("footnote", "endnote"):
         ids = refs[kind + "Reference"]
         if not ids:
@@ -2124,12 +2147,12 @@ def _docx_to_text(data: bytes) -> str:
         for note_id in dict.fromkeys(ids):
             if note_id not in notes:
                 raise IngestError("INGEST_PARSE_FAILED", f"missing Word {kind}")
-            note_blocks.extend(_docx_paragraphs(notes[note_id], ns, styles, {}))
+            note_blocks.extend(_docx_blocks(notes[note_id], ns, styles, {}))
         if note_blocks:
             blocks.extend([f"## {kind.title()}s", *note_blocks])
     for kind, roots in margins.items():
         margin_blocks = [
-            block for root in roots for block in _docx_paragraphs(root, ns, styles, {})
+            block for root in roots for block in _docx_blocks(root, ns, styles, {})
         ]
         if margin_blocks:
             blocks.extend([f"## {kind.title()}s", *margin_blocks])
