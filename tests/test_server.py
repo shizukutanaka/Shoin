@@ -2045,7 +2045,7 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(len(detail["sources"]), 0)
 
     def test_upload_malformed_content_length(self) -> None:
-        """Non-numeric Content-Length must return 400, not crash the server."""
+        """Non-numeric upload Content-Length is a framing error, not an empty file."""
         _, nb = self._json("POST", "/api/notebooks", {"name": "badcl"})
         conn = http.client.HTTPConnection("127.0.0.1", self.port)
         conn.putrequest("POST", f"/api/notebooks/{nb['id']}/upload")
@@ -2055,7 +2055,8 @@ class ServerTest(unittest.TestCase):
         resp = conn.getresponse()
         body = json.loads(resp.read())
         self.assertEqual(resp.status, 400)
-        self.assertEqual(body["error"]["code"], "INGEST_EMPTY")
+        self.assertEqual(body["error"]["code"], "VALIDATION_FIELD_FORMAT_INVALID")
+        self.assertIn("Content-Length", body["error"]["message"])
         conn.close()
         # Server must still be responsive after the malformed request.
         status, _ = self._json("GET", "/api/health")
@@ -2113,7 +2114,7 @@ class ServerTest(unittest.TestCase):
         self.assertNotIn("short-json", [n["name"] for n in listing["notebooks"]])
 
     def test_json_body_malformed_content_length(self) -> None:
-        """Non-numeric Content-Length on a JSON endpoint falls back to empty body."""
+        """Non-numeric Content-Length on a JSON endpoint is a framing error."""
         conn = http.client.HTTPConnection("127.0.0.1", self.port)
         conn.putrequest("POST", "/api/notebooks")
         conn.putheader("Content-Length", "??")
@@ -2122,8 +2123,8 @@ class ServerTest(unittest.TestCase):
         resp = conn.getresponse()
         body = json.loads(resp.read())
         self.assertEqual(resp.status, 400)
-        # Empty body parsed as {} → missing "name" field
-        self.assertEqual(body["error"]["code"], "VALIDATION_REQUIRED_FIELD_MISSING")
+        self.assertEqual(body["error"]["code"], "VALIDATION_FIELD_FORMAT_INVALID")
+        self.assertIn("Content-Length", body["error"]["message"])
         conn.close()
         status, _ = self._json("GET", "/api/health")
         self.assertEqual(status, 200)
@@ -5203,6 +5204,242 @@ class InputValidationSecurityTest(unittest.TestCase):
         data = json.loads(raw)
         self.assertEqual(resp.status, 400)
         self.assertEqual(data["error"]["code"], "VALIDATION_FIELD_FORMAT_INVALID")
+
+    def _wire_exchange(
+        self, wire: bytes, *, half_close: bool = False
+    ) -> tuple[int, dict[str, object]]:
+        """Send exact request bytes and read the response through close.
+
+        http.client quite properly refuses or normalizes the malformed and
+        repeated framing fields exercised here, so these probes must stay at
+        the raw-socket layer: the behavior under test is precisely how the
+        server interprets bytes on the wire.
+        """
+        sock = socket.create_connection(("127.0.0.1", self.port), timeout=self._CONN_TIMEOUT)
+        try:
+            sock.sendall(wire)
+            if half_close:
+                sock.shutdown(socket.SHUT_WR)
+            raw = b""
+            while True:
+                piece = sock.recv(65536)
+                if not piece:
+                    break
+                raw += piece
+        finally:
+            sock.close()
+        head, separator, body = raw.partition(b"\r\n\r\n")
+        self.assertTrue(separator, f"no complete HTTP response: {raw[:200]!r}")
+        status = int(head.split(b" ", 2)[1])
+        return status, json.loads(body)
+
+    @staticmethod
+    def _wire_post(
+        path: str, headers: tuple[tuple[bytes, bytes], ...], body: bytes
+    ) -> bytes:
+        return (
+            b"POST "
+            + path.encode("ascii")
+            + b" HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+            + b"".join(name + b": " + value + b"\r\n" for name, value in headers)
+            + b"\r\n"
+            + body
+        )
+
+    def test_conflicting_content_length_is_rejected_before_mutation(self) -> None:
+        """Conflicting Content-Length repetitions have no one wire framing.
+
+        email.message's get() picks the first line. Before containment, a
+        first value equal to a valid JSON prefix committed the mutation while
+        the longer second value described different body bytes on the wire.
+        """
+        body = json.dumps({"name": "ambiguous-framing"}).encode()
+        wire = self._wire_post(
+            "/api/notebooks",
+            (
+                (b"Content-Type", b"application/json"),
+                (b"Content-Length", str(len(body)).encode()),
+                (b"Content-Length", str(len(body) + 8).encode()),
+            ),
+            body + b"X" * 8,
+        )
+        status, payload = self._wire_exchange(wire)
+        self.assertEqual(status, 400)
+        self.assertEqual(payload["error"]["code"], "VALIDATION_FIELD_FORMAT_INVALID")
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/api/notebooks") as resp:
+            listing = json.loads(resp.read())
+        self.assertNotIn("ambiguous-framing", [n["name"] for n in listing["notebooks"]])
+
+    def test_repeated_identical_content_length_positive_control(self) -> None:
+        """Repeated identical Content-Length field lines are redundant, not ambiguous."""
+        body = json.dumps({"name": "redundant-framing"}).encode()
+        wire = self._wire_post(
+            "/api/notebooks",
+            (
+                (b"Content-Type", b"application/json"),
+                (b"Content-Length", str(len(body)).encode()),
+                (b"Content-Length", str(len(body)).encode()),
+            ),
+            body,
+        )
+        status, payload = self._wire_exchange(wire)
+        self.assertEqual(status, 201)
+        self.assertEqual(payload["name"], "redundant-framing")
+
+    def test_comma_combined_content_length_is_not_newly_accepted(self) -> None:
+        """Comma-combined lengths were not a length before this containment.
+
+        RFC 9110 permits recipients to normalize a list of identical values,
+        but doing so here would expand the server's input acceptance policy.
+        The framing error is explicit instead of the old silent empty-body
+        reinterpretation.
+        """
+        body = json.dumps({"name": "comma-framing"}).encode()
+        wire = self._wire_post(
+            "/api/notebooks",
+            (
+                (b"Content-Type", b"application/json"),
+                (b"Content-Length", f"{len(body)}, {len(body)}".encode()),
+            ),
+            body,
+        )
+        status, payload = self._wire_exchange(wire)
+        self.assertEqual(status, 400)
+        self.assertEqual(payload["error"]["code"], "VALIDATION_FIELD_FORMAT_INVALID")
+        self.assertIn("Content-Length", payload["error"]["message"])
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/api/notebooks") as resp:
+            listing = json.loads(resp.read())
+        self.assertNotIn("comma-framing", [n["name"] for n in listing["notebooks"]])
+
+    def test_overlong_content_length_digit_run_is_a_length_not_empty(self) -> None:
+        """A syntactically valid huge length must not hit int()'s digit ceiling.
+
+        Python rejects decimal conversion inputs over its security digit limit.
+        Treating that conversion failure as zero used to turn this wire-valid
+        (though far over-limit) length into an empty JSON object; on duplicate,
+        empty object input is a committed mutation.
+        """
+        nb_body = json.dumps({"name": "huge-cl-base"}).encode()
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=self._CONN_TIMEOUT)
+        conn.request(
+            "POST", "/api/notebooks", body=nb_body,
+            headers={"Content-Type": "application/json"},
+        )
+        nb_id = json.loads(conn.getresponse().read())["id"]
+        conn.close()
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/api/notebooks") as resp:
+            before = json.loads(resp.read())["total"]
+
+        wire = self._wire_post(
+            f"/api/notebooks/{nb_id}/duplicate",
+            (
+                (b"Content-Type", b"application/json"),
+                (b"Content-Length", b"9" * 5000),
+            ),
+            b"",
+        )
+        status, payload = self._wire_exchange(wire, half_close=True)
+        self.assertEqual(status, 400)
+        self.assertEqual(payload["error"]["code"], "INGEST_FILE_TOO_LARGE")
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/api/notebooks") as resp:
+            after = json.loads(resp.read())["total"]
+        self.assertEqual(after, before)
+
+    def test_malformed_content_length_is_a_framing_error(self) -> None:
+        """A non-decimal Content-Length must not degrade to an empty JSON body."""
+        body = json.dumps({"name": "malformed-framing"}).encode()
+        for value in (b"abc", b"+" + str(len(body)).encode()):
+            with self.subTest(value=value):
+                wire = self._wire_post(
+                    "/api/notebooks",
+                    (
+                        (b"Content-Type", b"application/json"),
+                        (b"Content-Length", value),
+                    ),
+                    body,
+                )
+                status, payload = self._wire_exchange(wire)
+                self.assertEqual(status, 400)
+                self.assertEqual(payload["error"]["code"], "VALIDATION_FIELD_FORMAT_INVALID")
+                self.assertIn("Content-Length", payload["error"]["message"])
+
+    @staticmethod
+    def _chunked(parts: tuple[bytes, ...]) -> bytes:
+        return b"".join(
+            format(len(part), "x").encode() + b"\r\n" + part + b"\r\n" for part in parts
+        ) + b"0\r\n\r\n"
+
+    def test_transfer_encoding_json_request_is_explicitly_rejected(self) -> None:
+        """Chunked requests are unsupported rather than silently zero-length.
+
+        The server must not newly decode transfer codings (that would expand
+        acceptance behavior), but it also must not ignore the coding and then
+        treat the request as an empty JSON object. Before containment this
+        exact shape committed a notebook duplicate because {} is meaningful
+        input on that endpoint.
+        """
+        nb_body = json.dumps({"name": "chunked-json-base"}).encode()
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=self._CONN_TIMEOUT)
+        conn.request(
+            "POST", "/api/notebooks", body=nb_body,
+            headers={"Content-Type": "application/json"},
+        )
+        nb_id = json.loads(conn.getresponse().read())["id"]
+        conn.close()
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/api/notebooks") as resp:
+            before = json.loads(resp.read())["total"]
+
+        body = json.dumps({"name": "chunked-json-copy"}).encode()
+        wire_body = self._chunked((body,))
+        wire = self._wire_post(
+            f"/api/notebooks/{nb_id}/duplicate",
+            (
+                (b"Content-Type", b"application/json"),
+                (b"Transfer-Encoding", b"chunked"),
+            ),
+            wire_body,
+        )
+        status, payload = self._wire_exchange(wire)
+        self.assertEqual(status, 400)
+        self.assertEqual(payload["error"]["code"], "VALIDATION_FIELD_FORMAT_INVALID")
+        self.assertIn("Transfer-Encoding", payload["error"]["message"])
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/api/notebooks") as resp:
+            after = json.loads(resp.read())["total"]
+        self.assertEqual(after, before)
+
+    def test_transfer_encoding_upload_does_not_index_transport_bytes(self) -> None:
+        """TE+CL on upload must not treat chunk syntax as the document.
+
+        Before containment this exact wire shape returned 201 and indexed the
+        still-encoded chunk frame because Content-Length happened to cover it.
+        """
+        nb_body = json.dumps({"name": "chunked-upload-framing"}).encode()
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=self._CONN_TIMEOUT)
+        conn.request(
+            "POST", "/api/notebooks", body=nb_body,
+            headers={"Content-Type": "application/json"},
+        )
+        nb_id = json.loads(conn.getresponse().read())["id"]
+        conn.close()
+
+        plain = b"plain text that must never be stored as chunk syntax. " * 3
+        wire_body = self._chunked((plain,))
+        wire = self._wire_post(
+            f"/api/notebooks/{nb_id}/upload",
+            (
+                (b"X-Filename", b"chunked.txt"),
+                (b"Transfer-Encoding", b"chunked"),
+                (b"Content-Length", str(len(wire_body)).encode()),
+            ),
+            wire_body,
+        )
+        status, payload = self._wire_exchange(wire)
+        self.assertEqual(status, 400)
+        self.assertEqual(payload["error"]["code"], "VALIDATION_FIELD_FORMAT_INVALID")
+
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/api/notebooks/{nb_id}") as resp:
+            detail = json.loads(resp.read())
+        self.assertEqual(detail["counts"]["sources"], 0)
 
     def test_overlong_question_returns_400(self) -> None:
         """A question exceeding MAX_QUESTION_LEN must be rejected before FTS evaluation."""

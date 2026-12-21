@@ -23313,7 +23313,11 @@ class TestResidualGuards(unittest.TestCase):
                 # payload field carries a lone surrogate — without it the
                 # error-envelope path itself would emit zero HTTP response.
                 "UnicodeEncodeError",
-                "ValueError", "ValueError", "ValueError", "ValueError",
+                "ValueError", "ValueError",
+                # -2: request-framing validation no longer catches int()
+                #     ValueError separately in the JSON/upload readers; the
+                #     shared framing parser classifies those wires before
+                #     conversion instead of silently treating them as empty.
                 # v0.2.643: _h_theme_css degrades a missing/unreadable theme
                 # file to an empty stylesheet — the cosmetic hook must never
                 # 5xx a page load.
@@ -23614,7 +23618,7 @@ class TestResidualGuards(unittest.TestCase):
             "qa.py": ["RE-RAISE", "StoreError", "StoreError"],
             "server.py": [
                 "IngestError", "IngestError", "IngestError",
-                "IngestError", "IngestError",
+                "IngestError",
                 # +1: upload bodies shorter than Content-Length are a coded
                 #     fetch failure, never a truncated indexed document.
                 "IngestError",
@@ -23642,6 +23646,11 @@ class TestResidualGuards(unittest.TestCase):
                 "StoreError", "StoreError", "StoreError", "StoreError",
                 "StoreError",
                 "StoreError", "StoreError", "StoreError",
+                # +1 StoreError / -1 IngestError: request-framing
+                #     validation is centralized in _request_content_length;
+                #     malformed upload framing is no longer misclassified as
+                #     an empty ingestible file.
+                "StoreError",
                 # -2: the two per-handler scope-validation raises folded
                 #     into qa.check_source_scope inside the snapshot
                 #     (v0.2.727)
