@@ -445,6 +445,28 @@ class TestAsk(unittest.TestCase):
             self.assertIn(passage, answer.report["source_excerpts"]["S1"])
             self.assertEqual(answer.report["invalid"], [])
 
+    def test_degraded_answer_prefers_passage_covering_distinct_query_terms(self) -> None:
+        first = "停電時は周囲の安全を確認してください。"
+        passage = "停電時の連絡先は夜間受付の内線３１７です。"
+        document = first * 4 + "巡回は指定の経路で行ってください。" * 6 + passage
+        with Store(":memory:") as store:
+            nb = store.create_notebook("夜間設備引継ぎ").id
+            source = store.add_source(nb, "txt", "夜間停電対応手順", "手順.txt", "test")
+            [chunk_id] = store.add_chunks(source.id, [document])
+            llm = FakeLLM(chat_error=True)
+            answer = ask(store, llm, nb, "停電時 連絡先", persist=False)
+            self.assertTrue(answer.degraded)
+            self.assertEqual(answer.hits[0].text, document)
+            _, excerpt = answer.text.split("[S1] …", 1)
+            self.assertIn(passage, excerpt)
+            self.assertIn(excerpt, document)
+            self.assertLessEqual(len(excerpt), 120)
+            self.assertEqual(answer.report["source_excerpts"], {"S1": excerpt})
+            self.assertEqual(answer.report["source_chunk_ids"], {"S1": [chunk_id]})
+
+            control = ask(store, llm, nb, "停電時", persist=False)
+            self.assertTrue(control.report["source_excerpts"]["S1"].startswith(first))
+
     def test_equivalent_query_spellings_keep_original_passage_in_answer_evidence(self) -> None:
         prefix = "夜間当番は巡回前に、受付で鍵と記録簿を受け取ってください。" * 6
         cases = (("データロガー", "ﾃﾞｰﾀﾛｶﾞｰ"), ("ﾃﾞｰﾀﾛｶﾞｰ", "データロガー"), ("UPS", "ＵＰＳ"))
