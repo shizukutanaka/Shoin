@@ -477,6 +477,22 @@ def _epub_with_chapter(chapter: bytes) -> bytes:
 
 
 class TestArchiveFormats(unittest.TestCase):
+    def test_xlsx_offline_citation_keeps_same_row_cells_together(self) -> None:
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "備品.xlsx"
+            path.write_bytes(sample_xlsx())
+            db = str(Path(tmp) / "index.sqlite3")
+            with Store(db) as store:
+                nb = store.create_notebook("備品台帳").id
+            with redirect_stdout(StringIO()):
+                self.assertEqual(main(["--db", db, "add", str(nb), str(path)], _NoEmbed()), 0)
+            with Store(db) as store:
+                answer = ask(store, _NoEmbed(), nb, "予備電源")
+            self.assertTrue(answer.degraded)
+            excerpt = answer.report["source_excerpts"]["S1"]
+            self.assertIn("A1: 予備電源 | C1: 9", excerpt)
+            self.assertIn(excerpt, answer.text)
+
     def test_pptx_offline_citations_name_the_slide_in_presentation_order(self) -> None:
         with TemporaryDirectory() as tmp:
             path = Path(tmp) / "館内案内.pptx"
@@ -775,7 +791,7 @@ class TestArchiveFormats(unittest.TestCase):
             path.write_bytes(sample_cell_note_xlsx())
             self.assertEqual(
                 extract_file(path).text,
-                f"消防設備\n\nA4: 点検担当は設備管理課です。\n\nB4: 消火ポンプ\n\n{passage}",
+                f"消防設備\n\nA4: 点検担当は設備管理課です。 | B4: 消火ポンプ\n\n{passage}",
             )
             db = str(Path(tmp) / "index.sqlite3")
             with Store(db) as store:
@@ -810,8 +826,8 @@ class TestArchiveFormats(unittest.TestCase):
                 path.write_bytes(_dated_xlsx(date_1904))
                 text = extract_file(path).text
                 serial = 44731 if date_1904 else 46193
-                self.assertIn("A1: 次回消防点検日\n\nB1: 2026年6月20日", text)
-                self.assertIn(f"C1: {serial}\n\nD1: 2026年6月20日", text)
+                self.assertIn("A1: 次回消防点検日 | B1: 2026年6月20日", text)
+                self.assertIn(f"C1: {serial} | D1: 2026年6月20日", text)
                 self.assertIn("E1: 1904年3月1日" if date_1904 else "E1: 60", text)
                 self.assertIn("F1: 1904年1月1日" if date_1904 else "F1: 0", text)
                 self.assertIn("G1: 1e9999999", text)
@@ -877,7 +893,7 @@ class TestArchiveFormats(unittest.TestCase):
             ),
             (
                 "xlsx", sample_xlsx(),
-                "備品台帳\n\nA1: 予備電源\n\nC1: 9\n\n保管場所\n\nB1: 中央倉庫",
+                "備品台帳\n\nA1: 予備電源 | C1: 9\n\n保管場所\n\nB1: 中央倉庫",
             ),
             ("epub", sample_epub(), "開館時刻は午前九時です。\n\n蔵書は和紙で修復しました。"),
         ):
