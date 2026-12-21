@@ -947,6 +947,23 @@ def _location_text(location: str) -> str:
         return location
 
 
+_OBS_FOLD_RE = re.compile(r"\r\n[ \t]+")
+
+
+def _unfold_header_value(value: str) -> str:
+    """Replace obsolete line folding with the space it denotes on the wire.
+
+    Python's email-based header parser preserves a continuation as CRLF plus
+    its leading whitespace inside the value. RFC 9112 requires a recipient to
+    reject that message or replace each obs-fold with whitespace before
+    interpreting it; doing the latter here keeps the downstream singleton,
+    list, and framing checks operating on the value the wire form denotes.
+    CRLF cannot otherwise occur inside one parsed field value, so this rewrite
+    is unambiguous at this layer.
+    """
+    return _OBS_FOLD_RE.sub(" ", value)
+
+
 def _response_header_values(resp: http.client.HTTPResponse, name: str) -> list[str]:
     """Return repeated field lines separately when the real header map is present."""
     headers = getattr(resp, "headers", None)
@@ -954,12 +971,12 @@ def _response_header_values(resp: http.client.HTTPResponse, name: str) -> list[s
     if callable(get_all):
         values = get_all(name)
         if values is not None:
-            return [str(value) for value in values]
+            return [_unfold_header_value(str(value)) for value in values]
     value = resp.getheader(name)
     # Response test doubles commonly use an empty-string default for absence;
     # a real HTTPResponse is handled through get_all() above, so this fallback
     # cannot confuse that shim with a present empty field line.
-    return [] if value is None or value == "" else [value]
+    return [] if value is None or value == "" else [_unfold_header_value(value)]
 
 
 def _location_values(resp: http.client.HTTPResponse) -> list[str]:
@@ -975,15 +992,16 @@ def _location_values(resp: http.client.HTTPResponse) -> list[str]:
 
 
 def _validate_content_length_headers(resp: http.client.HTTPResponse) -> None:
-    """Contain conflicting Content-Length repetitions before bounded reading.
+    """Contain invalid or conflicting Content-Length values before bounded reading.
 
-    http.client's framing layer reads only the first field line, and treats a
+    http.client's framing layer reads only the first field line, treats a
     comma-combined line as an invalid integer rather than as the repeated decimal
-    values HTTP defines. A shorter first value therefore truncates silently, and
-    a combined line makes even an unambiguous length close-delimited. Validate
-    the repeated decimal value first; when it is unambiguous, restore the framing
-    length the combined wire form denotes. Transfer-Encoding takes precedence,
-    so those responses are outside this duplication check.
+    values HTTP defines, and treats every other invalid integer as no length at
+    all. A shorter first value therefore truncates silently, and an invalid or
+    combined line makes even an unambiguous length close-delimited. Validate the
+    decimal value first; when it is unambiguous, restore the framing length the
+    wire form denotes. Transfer-Encoding takes precedence, so those responses
+    are outside this check.
     """
     if 100 <= resp.status < 200 or resp.status in (204, 304):
         return
@@ -992,7 +1010,7 @@ def _validate_content_length_headers(resp: http.client.HTTPResponse) -> None:
     values: list[str] = []
     for line in _response_header_values(resp, "Content-Length"):
         values.extend(piece.strip(" \t") for piece in line.split(","))
-    if len(values) <= 1:
+    if not values:
         return
     valid = all(
         value != "" and all("0" <= ch <= "9" for ch in value) for value in values
@@ -1226,6 +1244,12 @@ def _inflate(body: bytes, wbits: int, *, multi_member: bool = False) -> bytes:
             return out
 
 
+def _content_encoding_text(resp: http.client.HTTPResponse) -> str | None:
+    """Read Content-Encoding as one list field with obs-fold semantics restored."""
+    values = _response_header_values(resp, "Content-Encoding")
+    return ", ".join(values) if values else None
+
+
 def _decode_content_encoding(header: str | None, body: bytes) -> bytes:
     """Decode a Content-Encoding response body; refuse what we cannot decode.
 
@@ -1320,7 +1344,7 @@ def fetch_url(url: str) -> tuple[bytes, str, str]:
                     f" {redact_url_credentials(current)}",
                 )
             _check_size(body)
-            body = _decode_content_encoding(resp.getheader("Content-Encoding"), body)
+            body = _decode_content_encoding(_content_encoding_text(resp), body)
             ctype = _content_type_text(resp)
             # v0.2.677 (product-review #61): the returned URL becomes the
             # source's stored origin — persisted in the DB and propagated
