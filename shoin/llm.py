@@ -79,15 +79,22 @@ class _BareCRRejectingReader:
     def __init__(self, stream: io.BufferedReader) -> None:
         self._stream = stream
         self.active = True
+        self._saw_wire_byte = False
 
     def readline(self, size: int = -1) -> bytes:
         line = self._stream.readline(size)
         if self.active:
+            if not line and not self._saw_wire_byte:
+                return line
+            if line:
+                self._saw_wire_byte = True
             for index, byte in enumerate(line):
                 if byte == 0x0D and (index + 1 == len(line) or line[index + 1] != 0x0A):
                     raise _ResponseProtocolError(
                         "response protocol element contains a bare CR"
                     )
+            if not line.endswith(b"\n"):
+                raise _ResponseProtocolError("truncated response header block")
         return line
 
     def read(self, size: int | None = -1) -> bytes:

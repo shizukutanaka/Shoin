@@ -378,6 +378,42 @@ class TestAudioCLI(unittest.TestCase):
                 self.assertEqual(len(requests), 2)
                 self.output.unlink()
 
+    def test_voicevox_eof_before_query_header_end_is_contained(self) -> None:
+        """EOF inside the audio-query response head is not its empty-line end."""
+        self.save_briefing("private text")
+        status = b"HTTP/1.1 200 OK\r\n"
+        shapes = (
+            ("mid-status", b"HTTP/1.1 200 O"),
+            ("status-only", status),
+            ("mid-header", status + b"Content-Type: application/js"),
+            ("after-header-line", status + b"Content-Type: application/json\r\n"),
+        )
+        for label, response in shapes:
+            with self.subTest(label=label):
+                rc, out, err, requests = self.invoke_raw_voicevox([response])
+                self.assertEqual((rc, out), (1, ""))
+                self.assertIn("AUDIO_VOICEVOX_FAILED", err)
+                self.assertIn("truncated response header", err)
+                self.assertNotIn("private text", err)
+                self.assertFalse(self.output.exists())
+                self.assertEqual(len(requests), 1)
+
+    def test_voicevox_eof_before_synthesis_header_end_is_contained(self) -> None:
+        """A truncated synthesis head cannot become empty audio input downstream."""
+        self.save_briefing("private text")
+        query = json.dumps({"accent_phrases": [], "kana": "カナ"}).encode()
+        query_response = raw_audio_response(
+            ((b"Content-Length", str(len(query)).encode()),), query
+        )
+        partial = b"HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\n"
+        rc, out, err, requests = self.invoke_raw_voicevox([query_response, partial])
+        self.assertEqual((rc, out), (1, ""))
+        self.assertIn("AUDIO_VOICEVOX_FAILED", err)
+        self.assertIn("truncated response header", err)
+        self.assertNotIn("private text", err)
+        self.assertFalse(self.output.exists())
+        self.assertEqual(len(requests), 2)
+
     def test_voicevox_raw_malformed_query_framing_is_coded(self) -> None:
         self.save_briefing("private text")
         query = json.dumps({"accent_phrases": [], "kana": "カナ"}).encode()
