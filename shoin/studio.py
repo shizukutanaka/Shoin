@@ -373,7 +373,7 @@ def _fallback_questions(sources: list[Source], hits: list[Hit], n: int) -> list[
     for h in hits:
         headings = topics.setdefault(h.source_id, {})
         source = by_id[h.source_id]
-        if source.kind not in ("md", "txt"):
+        if source.kind not in ("md", "txt", "docx"):
             continue
         section = (
             _section_from_context(h.context, source.title.strip())

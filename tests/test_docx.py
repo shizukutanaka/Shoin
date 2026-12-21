@@ -12,6 +12,7 @@ from shoin.pipeline import _NoEmbed, index_source
 from shoin.qa import ask
 from shoin.search import retrieve
 from shoin.store import Store
+from shoin.studio import suggest_questions
 
 NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 PACKAGE_NS = "http://schemas.openxmlformats.org/package/2006"
@@ -101,6 +102,42 @@ class CitationReplay(_NoEmbed):
 
 
 class TestDocx(unittest.TestCase):
+    def test_offline_questions_use_word_headings_and_return_evidence(self) -> None:
+        contact = "夜間の緊急連絡先は守衛室の内線３１７です。"
+        intro = "指定された経路を回り、点検結果を記録簿に記入してください。" * 8
+        with TemporaryDirectory() as tmp, Store(":memory:") as store:
+            path = Path(tmp) / "引継ぎ資料.docx"
+            path.write_bytes(make_docx(document=(
+                f'<w:document xmlns:w="{NS}"><w:body>'
+                '<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr>'
+                '<w:r><w:t>巡回手順</w:t></w:r></w:p>'
+                f'<w:p><w:r><w:t>{intro}</w:t></w:r></w:p>'
+                '<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr>'
+                '<w:r><w:t>夜間の緊急連絡先</w:t></w:r></w:p>'
+                f'<w:p><w:r><w:t>{contact}</w:t></w:r></w:p></w:body></w:document>'
+            )))
+            nb = store.create_notebook("施設管理").id
+            source = index_source(store, nb, str(path)).source
+            llm = _NoEmbed()
+            with patch.dict("os.environ", {"SHOIN_LANG": "ja"}):
+                questions = suggest_questions(store, llm, nb)
+                self.assertEqual(
+                    questions, ["「巡回手順」とは何ですか", "「夜間の緊急連絡先」とは何ですか"],
+                )
+                answer = ask(store, llm, nb, questions[1], persist=False)
+                self.assertTrue(answer.degraded)
+                self.assertEqual(answer.report["source_id_map"], {"S1": source.id})
+                self.assertIn(contact, answer.report["source_excerpts"]["S1"])
+
+                plain = Path(tmp) / "受付簿.docx"
+                plain.write_bytes(make_docx(document=(
+                    f'<w:document xmlns:w="{NS}"><w:body>'
+                    '<w:p><w:r><w:t>受付で記録を確認します。</w:t></w:r></w:p>'
+                    '</w:body></w:document>'
+                )))
+                index_source(store, nb, str(plain))
+                self.assertIn("「受付簿.docx」とは何ですか", suggest_questions(store, llm, nb))
+
     def test_word_compatibility_choices_do_not_cite_inactive_text_boxes(self) -> None:
         mc = "http://schemas.openxmlformats.org/markup-compatibility/2006"
         shapes = "http://schemas.microsoft.com/office/word/2010/wordprocessingShape"
