@@ -197,6 +197,37 @@ _REDIRECT_EMPTY_AUTHORITY_RE = re.compile(
 )
 
 
+def _url_origin(url: str) -> tuple[str, str, int | None] | None:
+    """Return the scheme/host/effective-port origin tuple for credential scoping.
+
+    Malformed authorities have no origin this client can safely authenticate;
+    the request itself still receives urllib's normal syntax handling.
+    """
+    try:
+        parts = urllib.parse.urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return None
+    # urlsplit already normalizes scheme and hostname case; keeping those
+    # parser-normalized values verbatim avoids a second, divergent fold here.
+    scheme = parts.scheme
+    host = parts.hostname
+    if not scheme or not host:
+        return None
+    if port is None and scheme in ("http", "https"):
+        port = 443 if scheme == "https" else 80
+    return scheme, host, port
+
+
+def _redirect_origin_changed(oldurl: str, newurl: str) -> bool:
+    """True when a redirect crosses the origin boundary credentials are scoped to."""
+    old = _url_origin(oldurl)
+    new = _url_origin(newurl)
+    if old is None or new is None:
+        return True
+    return old != new
+
+
 class _LLMHTTPRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Keep urllib's redirect policy, but refuse targets framing leaves ambiguous.
 
@@ -228,6 +259,36 @@ class _LLMHTTPRedirectHandler(urllib.request.HTTPRedirectHandler):
         ):
             return "", f"redirect {field} has no host authority"
         return value, ""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: IO[bytes],
+        code: int,
+        msg: str,
+        headers: http.client.HTTPMessage,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None:
+            cross_origin = _redirect_origin_changed(req.full_url, newurl)
+            # SHOIN_LLM_API_KEY is a credential for the configured endpoint's
+            # origin, not a bearer token for whichever host that endpoint
+            # redirects to. urllib copies every non-content request header
+            # across redirects; keep that behavior inside one origin but do
+            # not let it turn a redirect into credential disclosure.
+            # Proxy-Authorization is different again: it authenticates one
+            # proxy hop, never the origin server. ProxyHandler re-adds it when
+            # the redirect target still uses a proxy, so dropping the copied
+            # header here loses nothing and prevents a direct target from
+            # receiving the proxy credential when the bypass decision changes.
+            for name in tuple(new.headers):
+                normalized = name.casefold()
+                if normalized == "proxy-authorization" or (
+                    cross_origin and normalized == "authorization"
+                ):
+                    new.headers.pop(name, None)
+        return new
 
     def http_error_302(
         self,
