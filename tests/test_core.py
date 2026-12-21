@@ -5076,6 +5076,123 @@ class TestIngest(unittest.TestCase):
         self.assertEqual(result.text, body.decode())
         self.assertEqual(len(requests), 1)
 
+    def test_extract_url_bare_cr_injected_content_length_is_contained(self) -> None:
+        """A bare CR must not split one physical field into a framing field.
+
+        Before containment, email.parser treated the lone CR as a line break
+        even though http.client had read the bytes as one LF-terminated physical
+        line. The injected Content-Length then truncated a longer body and the
+        prefix was indexed as a successful fetch.
+        """
+        import shoin.ingest as ing
+
+        body = b"abcdefghij plaintext body long enough"
+        response = (
+            b"HTTP/1.1 200 OK\r\n"
+            b"X-Prologue: alpha\rContent-Length: 5\r\n"
+            b"Content-Type: text/plain\r\n"
+            b"Connection: close\r\n\r\n"
+            + body
+        )
+        outcome, requests, _validated, _port = fetch_with_raw_responses(
+            lambda _port: (response,), ing.extract_url
+        )
+        kind, result = outcome
+        self.assertEqual(kind, "error")
+        self.assertIsInstance(result, IngestError)
+        self.assertEqual(result.code, "INGEST_FETCH_FAILED")
+        self.assertIn("bare CR", str(result))
+        self.assertEqual(len(requests), 1)
+
+    def test_extract_url_bare_cr_boundary_reinterpretations_are_contained(self) -> None:
+        """Every bare-CR position in the status/header block is fail-closed."""
+        import shoin.ingest as ing
+
+        body = b"abcdefghij plaintext body long enough"
+        length = str(len(body)).encode()
+        normal_end = b"Content-Length: " + length + b"\r\nConnection: close\r\n\r\n"
+        shapes = {
+            # The first header is swallowed into the status line's reason phrase.
+            "status-line-boundary": (
+                b"HTTP/1.1 200 OK\rContent-Type: text/plain\r\n" + normal_end + body
+            ),
+            # Universal-newline reparsing stops at the malformed continuation and
+            # drops the valid Content-Type/Content-Length lines after it.
+            "ignored-field-interior": (
+                b"HTTP/1.1 200 OK\r\nX-Prologue: alpha\rbeta\r\n"
+                b"Content-Type: text/plain\r\n" + normal_end + body
+            ),
+            # One physical line is reinterpreted as two separate header fields.
+            "field-line-boundary": (
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r"
+                b"Content-Length: " + length + b"\r\nConnection: close\r\n\r\n" + body
+            ),
+            # The CR survives inside the unfolded value and reaches type dispatch.
+            "field-value-trailing-fold": (
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r \r\n"
+                + normal_end
+                + body
+            ),
+            # http.client keeps searching for LF and consumes the body as putative
+            # header bytes, after which the real body is lost at EOF.
+            "header-block-terminator": (
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: "
+                + length
+                + b"\r\nConnection: close\r\n\r"
+                + body
+            ),
+        }
+        for label, response in shapes.items():
+            with self.subTest(label=label):
+                outcome, requests, _validated, _port = fetch_with_raw_responses(
+                    lambda _port, response=response: (response,), ing.extract_url
+                )
+                kind, result = outcome
+                self.assertEqual(kind, "error")
+                self.assertIsInstance(result, IngestError)
+                self.assertEqual(result.code, "INGEST_FETCH_FAILED")
+                self.assertIn("bare CR", str(result))
+                self.assertEqual(len(requests), 1)
+
+    def test_fetch_url_bare_cr_redirect_location_is_contained(self) -> None:
+        """A bare CR must not turn a malformed Location into a clean redirect."""
+        import shoin.ingest as ing
+
+        redirect = (
+            b"HTTP/1.1 302 Found\r\n"
+            b"Location: /target\rContent-Length: 0\r\n"
+            b"Connection: close\r\n\r\n"
+        )
+        success = raw_http_response(
+            ((b"Content-Type", b"text/plain"),), b"ok", declare_length=True
+        )
+        outcome, requests, _validated, _port = fetch_with_raw_responses(
+            lambda _port: (redirect, success), ing.fetch_url
+        )
+        kind, result = outcome
+        self.assertEqual(kind, "error")
+        self.assertIsInstance(result, IngestError)
+        self.assertEqual(result.code, "INGEST_FETCH_FAILED")
+        self.assertIn("bare CR", str(result))
+        self.assertEqual(len(requests), 1)
+
+    def test_fetch_url_bare_cr_inside_body_positive_control(self) -> None:
+        """The protocol-element guard does not alter opaque body bytes."""
+        import shoin.ingest as ing
+
+        body = b"abc\rdef plaintext body long enough"
+        response = raw_http_response(
+            ((b"Content-Type", b"text/plain"),), body
+        )
+        outcome, requests, _validated, _port = fetch_with_raw_responses(
+            lambda _port: (response,), ing.fetch_url
+        )
+        kind, result = outcome
+        self.assertEqual(kind, "success")
+        fetched, _ctype, _final_url = result
+        self.assertEqual(fetched, body)
+        self.assertEqual(len(requests), 1)
+
     def test_extract_url_obs_folded_content_type_charset_positive_control(self) -> None:
         """Folding at parameter whitespace preserves the declared charset."""
         import shoin.ingest as ing
@@ -23895,7 +24012,9 @@ class TestResidualGuards(unittest.TestCase):
             #     containment — unsupported/invalid coding lists and truncated
             #     or malformed chunk frames are coded before transport bytes can
             #     become the stored document.
-            "ingest.py": ["IngestError"] * 64 + ["zlib.error", "RE-RAISE", "RE-RAISE"],
+            # +1: a bare CR inside response protocol elements is rejected before
+            #     email.parser can reinterpret the physical line structure.
+            "ingest.py": ["IngestError"] * 65 + ["zlib.error", "RE-RAISE", "RE-RAISE"],
             "archive.py": ["ArchiveError"] * 33,  # Includes the worksheet notes root guard.
             "ocr.py": ["OCRError"] * 10 + ["first_error(ref)"],
              # +2: pdf_to_text's page-count + extracted-text bounds —
