@@ -2080,6 +2080,56 @@ console.log("ok")
             )
         self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
 
+    def test_full_source_marks_mid_chunk_evidence_from_model_free_answer(self) -> None:
+        if not shutil.which("node"):
+            self.skipTest("node not available; JS behavior check skipped")
+        passage = "停電時の連絡先は夜間受付の内線３１７です。"
+        intro = "巡回前に受付で鍵と記録簿を受け取ってください。" * 8
+        with Store(":memory:") as store:
+            nb = store.create_notebook("夜間設備引継ぎ").id
+            source = store.add_source(nb, "txt", "夜間停電対応手順", "手順.txt", "test")
+            store.add_chunks(source.id, [intro + passage])
+            result = ask(store, _NoEmbed(), nb, "停電時の連絡先", persist=False)
+            [(chunk_id, _, text)] = store.id_seq_text_chunks_for_source(source.id)
+        self.assertTrue(result.degraded)
+        excerpt = result.report["source_excerpts"]["S1"]
+        ids = result.report["source_chunk_ids"]["S1"]
+        self.assertIn(passage, excerpt)
+        self.assertNotIn(text[:24], excerpt)
+        self.assertEqual(ids, [chunk_id])
+        script = _script()
+        render = "\n".join(
+            _js_block(script, f"function {name}")
+            for name in ("appendSourceChunks", "renderFullSource")
+        )
+        harness = """
+import assert from "node:assert/strict";
+const t = k => k;
+const scroll = [];
+const el = (tag, cls, text) => ({cls, text, children:[],
+  prepend(x){ this.children.unshift(x); },
+  scrollIntoView(){ scroll.push(this.text); }});
+const container = {children:[], replaceChildren(){ this.children = []; },
+  append(x){ this.children.push(x); }};
+const marked = () => container.children.filter(x => x.cls === "src-chunk cited-chunk");
+""" + render + f"""
+const [chunk, ids, excerpt] = {json.dumps([{"id": chunk_id, "text": text}, ids, excerpt])};
+""" + """
+console.log("保存された引用:", excerpt);
+renderFullSource(container, [chunk], ids, excerpt);
+console.log("全文の目印:", marked().length, "スクロール:", scroll.length);
+assert.equal(marked().length, 1);
+assert.equal(marked()[0].children[0].text, "viewer.cited_chunk");
+assert.deepEqual(scroll, [chunk.text]);
+
+const changed = {...chunk, text: chunk.text.replace("３１７", "４０１")};
+renderFullSource(container, [changed, {...chunk, id: chunk.id + 1}], ids, excerpt);
+assert.deepEqual(marked(), []);
+assert.deepEqual(scroll, [chunk.text]);
+"""
+        rc, out = _run_node(harness)
+        self.assertEqual(rc, 0, out)
+
     def test_full_source_marks_and_scrolls_to_the_unchanged_search_hit(self) -> None:
         if not shutil.which("node"):
             self.skipTest("node not available; JS behavior check skipped")
