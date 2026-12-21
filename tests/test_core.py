@@ -26000,6 +26000,7 @@ class TestResidualGuards(unittest.TestCase):
             "ingest.py": [
                 "(OSError,http.client.HTTPException)",
                 "ArchiveError",  # Map archive failures to filename-bearing ingest errors.
+                "csv.Error",  # Keep the original text when CSV record boundaries cannot be parsed.
                 "OCRError", "OCRError",  # Keep native text or report the filename.
                 # Corrupt ZIP/XML or invalid package links map to INGEST_PARSE_FAILED.
                 "(ArchiveError,EOFError,ET.ParseError,LookupError,NotImplementedError,"
@@ -26225,7 +26226,8 @@ class TestResidualGuards(unittest.TestCase):
             # ingest.py +1: non-UTF-8 Location bytes keep the stdlib's
             # byte-faithful Latin-1 text rather than inventing another
             # decoding policy (wave 279).
-            "config.py": 9, "evaluate.py": 1, "export.py": 1, "ingest.py": 3,
+            # ingest.py +1: a CSV parse failure preserves the original text.
+            "config.py": 9, "evaluate.py": 1, "export.py": 1, "ingest.py": 4,
             # llm.py +1: malformed redirect URL authority/port syntax means
             # "no safely comparable origin" — the conservative credential
             # verdict, while urllib's normal request validation remains the

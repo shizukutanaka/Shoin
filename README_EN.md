@@ -179,6 +179,13 @@ exports), generated WAV files, OS swap, and crash dumps are not protected.
 Neither are data in use against an attacker who can read process memory,
 or weak passphrases against offline guessing.
 
+### Import CSV files
+
+Shoin replaces line breaks inside quoted fields with spaces so that each
+comma-separated record is indexed as one line instead of breaking at cell line breaks.
+If the CSV cannot be parsed, it is imported as plain text. To update an
+existing index, run `shoin source refresh <source_id> --reextract`.
+
 ### Import Word documents
 
 Use the Web UI file picker or `shoin add 1 ./report.docx` to search and cite body text, headings, table cells, footnotes, endnotes, and text from headers and footers referenced by document sections offline. Ruby keeps the base text without pronunciation annotations. Images, legacy `.doc` files, and password-protected files are not supported.
