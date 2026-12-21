@@ -400,6 +400,40 @@ class TestAudioCLI(unittest.TestCase):
 
     def test_voicevox_eof_before_synthesis_header_end_is_contained(self) -> None:
         """A truncated synthesis head cannot become empty audio input downstream."""
+    def test_voicevox_informational_chain_reaches_final_response(self) -> None:
+        """Non-terminal 1xx blocks must not become the engine's final response."""
+        self.save_briefing("テスト。")
+        wav = self.voicevox_wav()
+        query = json.dumps({"accent_phrases": [], "kana": "カナ"}).encode()
+        query_response = raw_audio_response(
+            ((b"Content-Length", str(len(query)).encode()),), query
+        )
+        wav_response = raw_audio_response(
+            ((b"Content-Length", str(len(wav)).encode()),), wav
+        )
+        shapes = (
+            ("100", b"HTTP/1.1 100 Continue\r\nX-Interim: audio\r\n\r\n"),
+            ("103", b"HTTP/1.1 103 Early Hints\r\nLink: </style.css>\r\n\r\n"),
+            (
+                "100+103",
+                b"HTTP/1.1 100 Continue\r\n\r\n"
+                b"HTTP/1.1 103 Early Hints\r\nLink: </style.css>\r\n\r\n",
+            ),
+            ("199", b"HTTP/1.1 199 Unknown\r\nX-Interim: yes\r\n\r\n"),
+        )
+        for label, interim in shapes:
+            with self.subTest(label=label):
+                rc, out, err, requests = self.invoke_raw_voicevox(
+                    [interim + query_response, interim + wav_response]
+                )
+                self.assertEqual((rc, err), (0, ""))
+                self.assertIn(str(self.output), out)
+                self.assertEqual(self.output.read_bytes(), wav)
+                self.assertEqual(len(requests), 2)
+                self.output.unlink()
+
+    def test_voicevox_switching_protocols_remains_terminal(self) -> None:
+        """101 is not skipped as informational even if further HTTP bytes follow."""
         self.save_briefing("private text")
         query = json.dumps({"accent_phrases": [], "kana": "カナ"}).encode()
         query_response = raw_audio_response(
@@ -413,6 +447,17 @@ class TestAudioCLI(unittest.TestCase):
         self.assertNotIn("private text", err)
         self.assertFalse(self.output.exists())
         self.assertEqual(len(requests), 2)
+        switching = (
+            b"HTTP/1.1 101 Switching Protocols\r\n"
+            b"Connection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+        )
+        rc, out, err, requests = self.invoke_raw_voicevox([switching + query_response])
+        self.assertEqual((rc, out), (1, ""))
+        self.assertIn("AUDIO_VOICEVOX_FAILED", err)
+        self.assertIn("HTTP 101", err)
+        self.assertNotIn("private text", err)
+        self.assertFalse(self.output.exists())
+        self.assertEqual(len(requests), 1)
 
     def test_voicevox_raw_malformed_query_framing_is_coded(self) -> None:
         self.save_briefing("private text")
