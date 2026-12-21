@@ -200,13 +200,39 @@ class TestDocx(unittest.TestCase):
             self.assertIn(current, hit.text)
             self.assertNotIn("廃止", hit.text)
 
+    def test_offline_citation_preserves_word_table_row_values(self) -> None:
+        with TemporaryDirectory() as tmp, Store(":memory:") as store:
+            path = Path(tmp) / "設備連絡網.docx"
+            path.write_bytes(make_docx(document=(
+                f'<w:document xmlns:w="{NS}"><w:body>'
+                '<w:p><w:r><w:t>設備連絡網</w:t></w:r></w:p><w:tbl>'
+                '<w:tr><w:tc><w:p><w:r><w:t>夜間の設備故障</w:t></w:r></w:p></w:tc>'
+                '<w:tc><w:p/></w:tc>'
+                '<w:tc><w:p><w:r><w:t>守衛室</w:t></w:r></w:p>'
+                '<w:p><w:r><w:t>内線３１７</w:t></w:r></w:p></w:tc></w:tr>'
+                '<w:tr><w:tc><w:p><w:r><w:t>日中の設備故障</w:t></w:r></w:p></w:tc>'
+                '<w:tc><w:p><w:r><w:t>管理課の内線２０１</w:t></w:r></w:p></w:tc></w:tr>'
+                '</w:tbl><w:p><w:r><w:t>連絡後に記録してください。</w:t></w:r></w:p>'
+                '</w:body></w:document>'
+            )))
+            row = "夜間の設備故障 | 守衛室 内線３１７"
+            nb = store.create_notebook("施設管理")
+            index_source(store, nb.id, str(path))
+            answer = ask(store, _NoEmbed(), nb.id, "夜間の設備故障", k=1, persist=False)
+            self.assertTrue(answer.degraded)
+            self.assertIn(row, answer.report["source_excerpts"]["S1"])
+            self.assertEqual(extract_file(path).text.split("\n\n"), [
+                "設備連絡網", row, "日中の設備故障 | 管理課の内線２０１",
+                "連絡後に記録してください。",
+            ])
+
     def test_cli_import_search_and_cite_japanese_docx(self) -> None:
         with TemporaryDirectory() as tmp:
             path = Path(tmp) / "防災.docx"
             path.write_bytes(sample_docx())
             ex = extract_file(path)
             self.assertEqual(ex.text.split("\n\n"), [
-                "# 防災計画", "避難経路は北階段です。", "集合場所", "中央広場です。",
+                "# 防災計画", "避難経路は北階段です。", "集合場所 | 中央広場です。",
                 "連絡先は管理課です。", "## Footnotes", "非常口は西側です。",
                 "## Endnotes", "予備出口は東側です。",
             ])
