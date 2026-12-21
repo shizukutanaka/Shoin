@@ -947,19 +947,21 @@ def _location_text(location: str) -> str:
         return location
 
 
-_OBS_FOLD_RE = re.compile(r"\r\n[ \t]+")
+_OBS_FOLD_RE = re.compile(r"\r?\n[ \t]+")
 
 
 def _unfold_header_value(value: str) -> str:
     """Replace obsolete line folding with the space it denotes on the wire.
 
-    Python's email-based header parser preserves a continuation as CRLF plus
-    its leading whitespace inside the value. RFC 9112 requires a recipient to
-    reject that message or replace each obs-fold with whitespace before
+    Python's email-based header parser preserves a continuation as its line
+    ending plus leading whitespace inside the value. RFC 9112 requires a
+    recipient to reject obs-fold or replace it with whitespace before
     interpreting it; doing the latter here keeps the downstream singleton,
     list, and framing checks operating on the value the wire form denotes.
-    CRLF cannot otherwise occur inside one parsed field value, so this rewrite
-    is unambiguous at this layer.
+    http.client also accepts a bare LF as a line terminator (the RFC's
+    recipient-side leniency), so the same continuation can arrive as LF plus
+    whitespace. Neither CRLF nor LF can otherwise occur inside one parsed
+    field value, so this rewrite is unambiguous at this layer.
     """
     return _OBS_FOLD_RE.sub(" ", value)
 
