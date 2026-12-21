@@ -26734,10 +26734,8 @@ class TestResidualGuards(unittest.TestCase):
             # ASCII-case-insensitive by RFC 3986 §3.1, while casefold()
             # would fold U+017F to ASCII s and misrecognize 'httpſ://'.
             # ingest.py -2: Content-Type type/charset extraction is structured
-            # media-type parsing rather than lowercase substring scanning;
-            # +1: the legacy local-HTML meta charset probe remains an ASCII-token
-            # compare so wave 327 does not narrow local-file compatibility.
-            "config.py": 4, "ingest.py": 3, "search.py": 4,
+            # media-type parsing rather than lowercase substring scanning.
+            "config.py": 4, "ingest.py": 2, "search.py": 4,
             # llm.py +1: cleartext-credential warning's scheme compare —
             # URI schemes are ASCII-case-insensitive by RFC 3986 §3.1
             # (v0.2.676).
@@ -27249,7 +27247,9 @@ class TestResidualGuards(unittest.TestCase):
             # and never reaches `rest[:end]`) (v0.2.675)
             "config.py": 1,
             "archive.py": 6,  # Element.find() returns None, checked at each site.
-            "ingest.py": 11,  # includes 7 Element.find() sites checked against None
+            # includes 7 Element.find() sites checked against None, plus the
+            # meta-quote probe whose <0 miss returns before slicing.
+            "ingest.py": 12,
             "search.py": 1,
         }
         found: dict[str, int] = {}
