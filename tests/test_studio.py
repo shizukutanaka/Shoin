@@ -466,6 +466,31 @@ class StudioTest(unittest.TestCase):
         qs = suggest_questions(self.store, FakeLLM(chat_error=True), nb.id)
         self.assertEqual(qs, ["「鍵となる資料」とは何ですか"])
 
+    def test_suggest_questions_offline_names_distinct_sections_and_retrieves_evidence(self) -> None:
+        from shoin.qa import ask
+
+        nb = self.store.create_notebook("施設管理").id
+        contact = "夜間の緊急連絡先は守衛室の内線３１７です。"
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "引継ぎ資料.md"
+            path.write_text(
+                "# 巡回手順\n"
+                + "指定された経路を回り、点検結果を記録簿に記入してください。" * 8
+                + "\n\n# 夜間の緊急連絡先\n" + contact,
+                encoding="utf-8",
+            )
+            src = index_source(self.store, nb, str(path)).source
+        llm = FakeLLM(chat_error=True)
+        with patch.dict("os.environ", {"SHOIN_LANG": "ja"}):
+            questions = suggest_questions(self.store, llm, nb)
+            self.assertEqual(
+                questions, ["「巡回手順」とは何ですか", "「夜間の緊急連絡先」とは何ですか"],
+            )
+            answer = ask(self.store, llm, nb, questions[1], persist=False)
+        self.assertTrue(answer.degraded)
+        self.assertEqual(answer.report["source_id_map"], {"S1": src.id})
+        self.assertIn(contact, answer.report["source_excerpts"]["S1"])
+
     def test_suggest_questions_fallback_empty_when_no_clean_titles(self) -> None:
         nb = self.store.create_notebook("n")
         src = self.store.add_source(nb.id, "txt", "https://example.com", "/u", "h1")
