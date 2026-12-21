@@ -1207,7 +1207,7 @@ class TestLLMClient(unittest.TestCase):
         client = LLMClient()
         # Simulate urllib wrapping a socket.timeout in a URLError (standard behaviour)
         timeout_exc = URLError(TimeoutError("timed out"))
-        with patch("urllib.request.urlopen", side_effect=timeout_exc):
+        with patch("shoin.llm._urlopen", side_effect=timeout_exc):
             with self.assertRaises(LLMError) as ctx:
                 client.chat([{"role": "user", "content": "hello"}])
         self.assertEqual(ctx.exception.code, "SYSTEM_LLM_TIMEOUT")
@@ -1221,7 +1221,7 @@ class TestLLMClient(unittest.TestCase):
 
         client = LLMClient()
         refused_exc = URLError(ConnectionRefusedError(111, "Connection refused"))
-        with patch("urllib.request.urlopen", side_effect=refused_exc):
+        with patch("shoin.llm._urlopen", side_effect=refused_exc):
             with self.assertRaises(LLMError) as ctx:
                 client.chat([{"role": "user", "content": "hello"}])
         self.assertEqual(ctx.exception.code, "SYSTEM_SERVICE_UNAVAILABLE")
@@ -1266,7 +1266,7 @@ class TestLLMClient(unittest.TestCase):
         mock_resp.__enter__ = lambda s: s
         mock_resp.__exit__ = lambda s, *a: None
 
-        with patch("urllib.request.urlopen", return_value=mock_resp):
+        with patch("shoin.llm._urlopen", return_value=mock_resp):
             with self.assertRaises(LLMError) as ctx:
                 client.chat([{"role": "user", "content": "hello"}])
         self.assertEqual(ctx.exception.code, "SYSTEM_LLM_BAD_RESPONSE")
@@ -1284,7 +1284,7 @@ class TestLLMClient(unittest.TestCase):
         mock_resp.__enter__ = lambda s: s
         mock_resp.__exit__ = lambda s, *a: None
 
-        with patch("urllib.request.urlopen", return_value=mock_resp):
+        with patch("shoin.llm._urlopen", return_value=mock_resp):
             with self.assertRaises(LLMError) as ctx:
                 list(client.chat_stream([{"role": "user", "content": "hello"}]))
         self.assertEqual(ctx.exception.code, "SYSTEM_LLM_BAD_RESPONSE")
@@ -1303,7 +1303,7 @@ class TestLLMClient(unittest.TestCase):
             "http://url", 429, "Too Many Requests", {},
             io.BytesIO(b"rate limited"),
         )
-        with patch("urllib.request.urlopen", side_effect=http_err):
+        with patch("shoin.llm._urlopen", side_effect=http_err):
             with self.assertRaises(LLMError) as cm:
                 client.chat([{"role": "user", "content": "hi"}])
         self.assertEqual(cm.exception.code, "SYSTEM_LLM_HTTP_ERROR")
@@ -1328,7 +1328,7 @@ class TestLLMClient(unittest.TestCase):
         mock_resp.getheader = lambda name, default="": (
             "application/json" if name == "Content-Type" else default
         )
-        with patch("urllib.request.urlopen", return_value=mock_resp):
+        with patch("shoin.llm._urlopen", return_value=mock_resp):
             self.assertTrue(client.available())
 
     def test_available_returns_false_not_raises_for_malformed_ipv6_url(self) -> None:
@@ -1379,7 +1379,7 @@ class TestLLMClient(unittest.TestCase):
         mock_resp = io.BytesIO(payload)
         mock_resp.__enter__ = lambda s: s
         mock_resp.__exit__ = lambda s, *a: None
-        with patch("urllib.request.urlopen", return_value=mock_resp):
+        with patch("shoin.llm._urlopen", return_value=mock_resp):
             tokens = list(client.chat_stream([{"role": "user", "content": "q"}]))
         self.assertEqual(tokens, ["hi"])
 
@@ -1399,7 +1399,7 @@ class TestLLMClient(unittest.TestCase):
         mock_resp = io.BytesIO(payload)
         mock_resp.__enter__ = lambda s: s
         mock_resp.__exit__ = lambda s, *a: None
-        with patch("urllib.request.urlopen", return_value=mock_resp):
+        with patch("shoin.llm._urlopen", return_value=mock_resp):
             tokens = list(client.chat_stream([{"role": "user", "content": "q"}]))
         self.assertEqual(tokens, ["ok"])
 
@@ -1428,7 +1428,7 @@ class TestLLMClient(unittest.TestCase):
         mock_resp = io.BytesIO(payload)
         mock_resp.__enter__ = lambda s: s
         mock_resp.__exit__ = lambda s, *a: None
-        with patch("urllib.request.urlopen", return_value=mock_resp):
+        with patch("shoin.llm._urlopen", return_value=mock_resp):
             tokens = list(client.chat_stream([{"role": "user", "content": "q"}]))
         self.assertEqual(tokens, ["bare", "ok"])
 
@@ -1442,7 +1442,7 @@ class TestLLMClient(unittest.TestCase):
 
         client = LLMClient()
         http_err = HTTPError("url", 503, "Service Unavailable", {}, io.BytesIO(b""))
-        with patch("urllib.request.urlopen", side_effect=http_err):
+        with patch("shoin.llm._urlopen", side_effect=http_err):
             with self.assertRaises(LLMError) as cm:
                 list(client.chat_stream([{"role": "user", "content": "hi"}]))
         self.assertEqual(cm.exception.code, "SYSTEM_LLM_HTTP_ERROR")
@@ -1456,7 +1456,7 @@ class TestLLMClient(unittest.TestCase):
 
         client = LLMClient()
         timeout_exc = URLError(TimeoutError("timed out"))
-        with patch("urllib.request.urlopen", side_effect=timeout_exc):
+        with patch("shoin.llm._urlopen", side_effect=timeout_exc):
             with self.assertRaises(LLMError) as cm:
                 list(client.chat_stream([{"role": "user", "content": "hi"}]))
         self.assertEqual(cm.exception.code, "SYSTEM_LLM_TIMEOUT")
@@ -1819,7 +1819,7 @@ class TestI18n(unittest.TestCase):
         oversized.__enter__ = lambda s: s
         oversized.__exit__ = lambda s, *a: None
 
-        with patch("urllib.request.urlopen", return_value=oversized):
+        with patch("shoin.llm._urlopen", return_value=oversized):
             with self.assertRaises(LLMError) as cm:
                 client.chat([{"role": "user", "content": "hi"}])
         self.assertEqual(cm.exception.code, "SYSTEM_LLM_BAD_RESPONSE")

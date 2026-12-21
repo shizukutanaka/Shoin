@@ -220,6 +220,76 @@ def chunked_http_body(parts: tuple[bytes, ...] | list[bytes], trailer: bytes = b
     )
 
 
+def llm_with_raw_response(response: bytes, operation):
+    """Run one LLMClient operation against exact bytes from a loopback endpoint.
+
+    Unlike the ingestion probes this needs no DNS/connect patching: the LLM
+    endpoint is explicitly user-configured and loopback endpoints are the
+    product's normal case. The server consumes the request body before closing
+    so unread request bytes cannot turn a clean response EOF into ECONNRESET.
+    """
+    listener = socket.socket()
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    listener.settimeout(1)
+    port = listener.getsockname()[1]
+    requests: list[bytes] = []
+
+    def serve() -> None:
+        with listener:
+            try:
+                conn, _addr = listener.accept()
+            except OSError:
+                return
+            with conn:
+                conn.settimeout(2)
+                data = b""
+                try:
+                    while b"\r\n\r\n" not in data and len(data) < 65536:
+                        piece = conn.recv(4096)
+                        if not piece:
+                            break
+                        data += piece
+                    head, separator, rest = data.partition(b"\r\n\r\n")
+                    if separator:
+                        want = 0
+                        for line in head.split(b"\r\n")[1:]:
+                            if line.lower().startswith(b"content-length:"):
+                                want = int(line.split(b":", 1)[1].strip())
+                        while len(rest) < want:
+                            piece = conn.recv(4096)
+                            if not piece:
+                                break
+                            rest += piece
+                        data = head + separator + rest
+                except OSError:
+                    pass
+                requests.append(data)
+                try:
+                    conn.sendall(response)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    from shoin.llm import LLMClient
+
+    client = LLMClient(base_url=f"http://127.0.0.1:{port}/v1")
+    client.retries = 0
+    try:
+        try:
+            outcome = ("success", operation(client))
+        except Exception as exc:  # inspect the exact product failure shape
+            outcome = ("error", exc)
+    finally:
+        thread.join(1)
+        if thread.is_alive():
+            listener.close()
+            thread.join(1)
+    return outcome, requests
+
+
 class _RacyConn:
     """sqlite3.Connection proxy that injects one concurrent write (or failure)
     the first time a statement containing `trigger` executes — a deterministic
@@ -11917,7 +11987,7 @@ class TestLLMClient(unittest.TestCase):
         self.assertNotIn("s3cretPW", err.getvalue())
         # transport failure message — same contract on the request path.
         boom = urllib.error.URLError(OSError("conn refused"))
-        with patch("urllib.request.urlopen", side_effect=boom):
+        with patch("shoin.llm._urlopen", side_effect=boom):
             with self.assertRaises(LLMError) as cm:
                 client.chat([{"role": "user", "content": "hi"}])
         self.assertEqual(cm.exception.code, "SYSTEM_SERVICE_UNAVAILABLE")
@@ -12002,7 +12072,7 @@ class TestLLMClient(unittest.TestCase):
             sent.append(req.data)
             return mock_resp
 
-        with patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+        with patch("shoin.llm._urlopen", side_effect=_fake_urlopen):
             LLMClient(base_url="http://localhost:11434/v1").chat(
                 [{"role": "user", "content": "hi"}]
             )
@@ -12029,7 +12099,7 @@ class TestLLMClient(unittest.TestCase):
             sent.append(req.data)
             return mock_resp
 
-        with patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+        with patch("shoin.llm._urlopen", side_effect=_fake_urlopen):
             list(
                 LLMClient(base_url="http://localhost:11434/v1").chat_stream(
                     [{"role": "user", "content": "hi"}]
@@ -12055,7 +12125,7 @@ class TestLLMClient(unittest.TestCase):
                 choice["finish_reason"] = finish
             mock_resp.read.return_value = _json.dumps({"choices": [choice]}).encode()
             client = LLMClient(base_url="http://localhost:11434/v1")
-            with patch("urllib.request.urlopen", return_value=mock_resp):
+            with patch("shoin.llm._urlopen", return_value=mock_resp):
                 client.chat([{"role": "user", "content": "hi"}])
             return client
 
@@ -12083,7 +12153,7 @@ class TestLLMClient(unittest.TestCase):
             resp.read.return_value = _json.dumps(
                 {"choices": [{"message": {"content": content}}]}
             ).encode()
-            with patch("urllib.request.urlopen", return_value=resp):
+            with patch("shoin.llm._urlopen", return_value=resp):
                 return LLMClient(base_url="http://localhost:11434/v1").chat(
                     [{"role": "user", "content": "hi"}]
                 )
@@ -12100,7 +12170,7 @@ class TestLLMClient(unittest.TestCase):
             b'data: {"choices":[{"delta":{"content":"\\ud800"}}]}',
             b"data: [DONE]",
         ])
-        with patch("urllib.request.urlopen", return_value=resp):
+        with patch("shoin.llm._urlopen", return_value=resp):
             got = list(
                 LLMClient(base_url="http://localhost:11434/v1").chat_stream(
                     [{"role": "user", "content": "hi"}]
@@ -12125,7 +12195,7 @@ class TestLLMClient(unittest.TestCase):
             b"data: [DONE]",
         ])
         client = LLMClient(base_url="http://localhost:11434/v1")
-        with patch("urllib.request.urlopen", return_value=mock_resp):
+        with patch("shoin.llm._urlopen", return_value=mock_resp):
             self.assertEqual(
                 list(client.chat_stream([{"role": "user", "content": "hi"}])), ["x"]
             )
@@ -12150,7 +12220,7 @@ class TestLLMClient(unittest.TestCase):
             b"data: [DONE]",
         ])
         client = LLMClient(base_url="http://localhost:11434/v1")
-        with patch("urllib.request.urlopen", return_value=mock_resp):
+        with patch("shoin.llm._urlopen", return_value=mock_resp):
             self.assertEqual(
                 list(client.chat_stream([{"role": "user", "content": "hi"}])), ["x"]
             )
@@ -12177,7 +12247,7 @@ class TestLLMClient(unittest.TestCase):
             ]}}]}
         ).encode()
 
-        with patch("urllib.request.urlopen", return_value=mock_resp):
+        with patch("shoin.llm._urlopen", return_value=mock_resp):
             out = LLMClient(base_url="http://localhost:11434/v1").chat(
                 [{"role": "user", "content": "hi"}]
             )
@@ -12199,7 +12269,7 @@ class TestLLMClient(unittest.TestCase):
             {"choices": [{"message": {"content": {"text": "x"}}}]}
         ).encode()
 
-        with patch("urllib.request.urlopen", return_value=mock_resp):
+        with patch("shoin.llm._urlopen", return_value=mock_resp):
             with self.assertRaises(LLMError) as cm:
                 LLMClient(base_url="http://localhost:11434/v1").chat(
                     [{"role": "user", "content": "hi"}]
@@ -12223,7 +12293,7 @@ class TestLLMClient(unittest.TestCase):
             b'data: {"choices":[{"delta":{"content":"!"}}]}',
             b"data: [DONE]",
         ])
-        with patch("urllib.request.urlopen", return_value=mock_resp):
+        with patch("shoin.llm._urlopen", return_value=mock_resp):
             out = list(
                 LLMClient(base_url="http://localhost:11434/v1").chat_stream(
                     [{"role": "user", "content": "hi"}]
@@ -12258,7 +12328,7 @@ class TestLLMClient(unittest.TestCase):
         mock_resp.__exit__ = MagicMock(return_value=False)
         mock_resp.read.side_effect = exc
 
-        with patch("urllib.request.urlopen", return_value=mock_resp):
+        with patch("shoin.llm._urlopen", return_value=mock_resp):
             client = LLMClient(base_url="http://localhost:11434/v1")
             with self.assertRaises(LLMError) as cm:
                 client.chat([{"role": "user", "content": "hi"}])
@@ -12289,7 +12359,7 @@ class TestLLMClient(unittest.TestCase):
                 yield b"data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n"
                 raise exc
 
-        with patch("urllib.request.urlopen", return_value=_TruncatedResp()):
+        with patch("shoin.llm._urlopen", return_value=_TruncatedResp()):
             client = LLMClient(base_url="http://localhost:11434/v1")
             gen = client.chat_stream([{"role": "user", "content": "hi"}])
             tokens = []
@@ -12327,7 +12397,7 @@ class TestLLMClient(unittest.TestCase):
                 for _ in range(n_lines):
                     yield line
 
-        with patch("urllib.request.urlopen", return_value=_HugeStreamResp()):
+        with patch("shoin.llm._urlopen", return_value=_HugeStreamResp()):
             client = LLMClient(base_url="http://localhost:11434/v1")
             gen = client.chat_stream([{"role": "user", "content": "hi"}])
             collected = 0
@@ -12368,7 +12438,7 @@ class TestLLMClient(unittest.TestCase):
         import urllib.error
         err = urllib.error.HTTPError("http://x", 500, "Internal Server Error", {}, fake_body)
 
-        with patch("urllib.request.urlopen", side_effect=err):
+        with patch("shoin.llm._urlopen", side_effect=err):
             client = LLMClient(base_url="http://localhost:11434/v1")
             with self.assertRaises(LLMError) as cm:
                 client.chat([{"role": "user", "content": "hi"}])
@@ -12398,7 +12468,7 @@ class TestLLMClient(unittest.TestCase):
         err = urllib.error.HTTPError(url, 500, "err", {}, body)
         with (
             patch.dict(os.environ, {"SHOIN_LLM_API_KEY": key}),
-            patch("urllib.request.urlopen", side_effect=err),
+            patch("shoin.llm._urlopen", side_effect=err),
         ):
             client = LLMClient(base_url=url)
             with self.assertRaises(LLMError) as cm:
@@ -12431,7 +12501,7 @@ class TestLLMClient(unittest.TestCase):
         )
         with (
             patch.dict(os.environ, {"SHOIN_LLM_API_KEY": key}),
-            patch("urllib.request.urlopen", return_value=mock_resp),
+            patch("shoin.llm._urlopen", return_value=mock_resp),
         ):
             client = LLMClient(base_url=url)
             with self.assertRaises(LLMError) as cm:
@@ -12468,7 +12538,7 @@ class TestLLMClient(unittest.TestCase):
             return resp
 
         with (
-            patch("urllib.request.urlopen", side_effect=_flaky),
+            patch("shoin.llm._urlopen", side_effect=_flaky),
             patch("time.sleep") as sleep,
         ):
             out = LLMClient(base_url="http://localhost:11434/v1").chat(
@@ -12495,7 +12565,7 @@ class TestLLMClient(unittest.TestCase):
 
         client = LLMClient(base_url="http://localhost:11434/v1")
         with (
-            patch("urllib.request.urlopen", side_effect=_down),
+            patch("shoin.llm._urlopen", side_effect=_down),
             patch("time.sleep"),
         ):
             with self.assertRaises(LLMError) as cm:
@@ -12525,7 +12595,7 @@ class TestLLMClient(unittest.TestCase):
         client = LLMClient(base_url="http://localhost:11434/v1")
         messages = [{"role": "user", "content": "hi"}]
         with (
-            patch("urllib.request.urlopen", side_effect=_controlled_urlopen),
+            patch("shoin.llm._urlopen", side_effect=_controlled_urlopen),
             patch("time.sleep") as sleep,
         ):
             with self.assertRaises(LLMError) as first:
@@ -12574,7 +12644,7 @@ class TestLLMClient(unittest.TestCase):
                 req.full_url, 500, "err", {}, io.BytesIO(b"x"))
 
         with (
-            patch("urllib.request.urlopen", side_effect=_http500),
+            patch("shoin.llm._urlopen", side_effect=_http500),
             patch("time.sleep") as sleep,
         ):
             with self.assertRaises(LLMError) as cm:
@@ -12614,7 +12684,7 @@ class TestLLMClient(unittest.TestCase):
 
         with (
             patch.dict(os.environ, {"SHOIN_LLM_RETRIES": "0"}),
-            patch("urllib.request.urlopen", side_effect=_down),
+            patch("shoin.llm._urlopen", side_effect=_down),
             patch("time.sleep") as sleep,
         ):
             from shoin.llm import LLMError
@@ -12655,7 +12725,7 @@ class TestLLMClient(unittest.TestCase):
         with patch.dict(os.environ, {"SHOIN_LLM_API_KEY": ""}):
             client = LLMClient(base_url="http://localhost:11434/v1")
         self.assertNotIn("Authorization", client._headers)
-        with patch("urllib.request.urlopen", side_effect=_capture):
+        with patch("shoin.llm._urlopen", side_effect=_capture):
             client.chat([{"role": "user", "content": "hi"}])
         self.assertIsNone(captured[-1].get_header("Authorization"))
 
@@ -12663,7 +12733,7 @@ class TestLLMClient(unittest.TestCase):
         key = "shoin" + "-test-key"  # not a literal: keeps the secret scan clean
         with patch.dict(os.environ, {"SHOIN_LLM_API_KEY": key}):
             client = LLMClient(base_url="http://localhost:11434/v1")
-        with patch("urllib.request.urlopen", side_effect=_capture):
+        with patch("shoin.llm._urlopen", side_effect=_capture):
             client.chat([{"role": "user", "content": "hi"}])
         self.assertEqual(
             captured[-1].get_header("Authorization"), f"Bearer {key}"
@@ -12679,7 +12749,7 @@ class TestLLMClient(unittest.TestCase):
             resp.getheader.return_value = "application/json"
             return resp
 
-        with patch("urllib.request.urlopen", side_effect=_capture_ct):
+        with patch("shoin.llm._urlopen", side_effect=_capture_ct):
             self.assertTrue(client.available())
         self.assertEqual(
             captured[-1].get_header("Authorization"), f"Bearer {key}"
@@ -12707,7 +12777,7 @@ class TestLLMClient(unittest.TestCase):
             def __exit__(self, *a: object) -> bool:
                 return False
 
-        with patch("urllib.request.urlopen", return_value=_DeepResp(deep)):
+        with patch("shoin.llm._urlopen", return_value=_DeepResp(deep)):
             client = LLMClient(base_url="http://localhost:11434/v1")
             with self.assertRaises(LLMError) as cm:
                 client.chat([{"role": "user", "content": "hi"}])
@@ -12739,7 +12809,7 @@ class TestLLMClient(unittest.TestCase):
                 yield b'data: {"choices":[{"delta":{"content":"ok"}}]}\n'
                 yield b"data: [DONE]\n"
 
-        with patch("urllib.request.urlopen", return_value=_DeepStreamResp()):
+        with patch("shoin.llm._urlopen", return_value=_DeepStreamResp()):
             client = LLMClient(base_url="http://localhost:11434/v1")
             out = list(client.chat_stream([{"role": "user", "content": "hi"}]))
         self.assertEqual(out, ["ok"])
@@ -12780,7 +12850,7 @@ class TestLLMClient(unittest.TestCase):
         from shoin.llm import LLMClient
 
         with patch(
-            "urllib.request.urlopen",
+            "shoin.llm._urlopen",
             side_effect=http.client.BadStatusLine("HTTP/1.1"),
         ):
             client = LLMClient(base_url="http://localhost:11434/v1")
@@ -12805,7 +12875,7 @@ class TestLLMClient(unittest.TestCase):
         mock_resp.__exit__ = MagicMock(return_value=False)
         mock_resp.getheader.return_value = "text/html; charset=utf-8"
 
-        with patch("urllib.request.urlopen", return_value=mock_resp):
+        with patch("shoin.llm._urlopen", return_value=mock_resp):
             client = LLMClient(base_url="http://localhost:11434/v1")
             self.assertFalse(client.available())
 
@@ -12820,7 +12890,7 @@ class TestLLMClient(unittest.TestCase):
         mock_resp.__exit__ = MagicMock(return_value=False)
         mock_resp.getheader.return_value = "application/json"
 
-        with patch("urllib.request.urlopen", return_value=mock_resp):
+        with patch("shoin.llm._urlopen", return_value=mock_resp):
             client = LLMClient(base_url="http://localhost:11434/v1")
             self.assertTrue(client.available())
 
@@ -12843,7 +12913,7 @@ class TestLLMClient(unittest.TestCase):
         # Simulate an object whose getheader() raises AttributeError
         mock_resp.getheader.side_effect = AttributeError("no getheader")
 
-        with patch("urllib.request.urlopen", return_value=mock_resp):
+        with patch("shoin.llm._urlopen", return_value=mock_resp):
             client = LLMClient(base_url="http://localhost:11434/v1")
             # Must return False, not raise AttributeError
             self.assertFalse(client.available())
@@ -12870,7 +12940,7 @@ class TestLLMClient(unittest.TestCase):
         mock_resp.__exit__ = MagicMock(return_value=False)
         mock_resp.read.return_value = valid_payload
 
-        with patch("urllib.request.urlopen", return_value=mock_resp):
+        with patch("shoin.llm._urlopen", return_value=mock_resp):
             client = LLMClient(base_url="http://localhost:11434/v1")
             client._post("/chat/completions", {}, 10)
 
@@ -12881,6 +12951,255 @@ class TestLLMClient(unittest.TestCase):
             "_post() must read _MAX_RESPONSE + 1 bytes to avoid "
             "off-by-one on exact-limit responses",
         )
+
+
+    def test_chat_bare_cr_injected_content_length_is_contained(self) -> None:
+        """A bare CR in a response header must not become a framing field.
+
+        Before containment, http.client read the whole LF-terminated line while
+        email.parser reinterpreted the embedded CR as another line break. The
+        injected Content-Length then made the valid JSON prefix a successful
+        chat response even though the wire had no unambiguous body boundary."""
+        body = json.dumps(
+            {"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]},
+            separators=(",", ":"),
+        ).encode()
+        response = (
+            b"HTTP/1.1 200 OK\r\n"
+            b"X-Prologue: alpha\rContent-Length: " + str(len(body)).encode() + b"\r\n"
+            b"Connection: close\r\n\r\n"
+            + body + b'{"trailing":true}'
+        )
+        outcome, requests = llm_with_raw_response(
+            response,
+            lambda client: client.chat([{"role": "user", "content": "hi"}]),
+        )
+        kind, result = outcome
+        self.assertEqual(kind, "error")
+        self.assertIsInstance(result, LLMError)
+        self.assertEqual(result.code, "SYSTEM_LLM_BAD_RESPONSE")
+        self.assertIn("bare CR", str(result))
+        self.assertEqual(len(requests), 1)
+
+    def test_chat_conflicting_content_lengths_are_contained(self) -> None:
+        """Conflicting or invalid repeated Content-Length fields are malformed."""
+        body = json.dumps(
+            {"choices": [{"message": {"content": "ok"}}]}, separators=(",", ":")
+        ).encode()
+        length = str(len(body)).encode()
+        shapes = (
+            ((b"Content-Length", length), (b"Content-Length", str(len(body) + 1).encode())),
+            ((b"Content-Length", str(len(body) + 1).encode()), (b"Content-Length", length)),
+            ((b"Content-Length", length + b", " + str(len(body) + 1).encode()),),
+            ((b"Content-Length", b"invalid"), (b"Content-Length", length)),
+        )
+        for headers in shapes:
+            with self.subTest(headers=headers):
+                response = raw_http_response(headers, body, declare_length=False)
+                outcome, _requests = llm_with_raw_response(
+                    response,
+                    lambda client: client.chat([{"role": "user", "content": "hi"}]),
+                )
+                kind, result = outcome
+                self.assertEqual(kind, "error")
+                self.assertIsInstance(result, LLMError)
+                self.assertEqual(result.code, "SYSTEM_LLM_BAD_RESPONSE")
+                self.assertIn("Content-Length", str(result))
+
+    def test_chat_unambiguous_repeated_content_length_positive_control(self) -> None:
+        """Redundant equal Content-Length values remain valid input."""
+        body = json.dumps(
+            {"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]},
+            separators=(",", ":"),
+        ).encode()
+        length = str(len(body)).encode()
+        for headers in (
+            ((b"Content-Length", length), (b"Content-Length", length)),
+            ((b"Content-Length", length + b", " + length),),
+        ):
+            with self.subTest(headers=headers):
+                response = raw_http_response(headers, body, declare_length=False)
+                outcome, _requests = llm_with_raw_response(
+                    response,
+                    lambda client: client.chat([{"role": "user", "content": "hi"}]),
+                )
+                self.assertEqual(outcome, ("success", "ok"))
+
+    def test_chat_content_length_short_read_is_contained(self) -> None:
+        """A valid JSON prefix must not succeed when Content-Length promises more."""
+        body = json.dumps(
+            {"choices": [{"message": {"content": "ok"}}]}, separators=(",", ":")
+        ).encode()
+        response = raw_http_response(
+            ((b"Content-Length", str(len(body) + 10).encode()),),
+            body,
+            declare_length=False,
+        )
+        outcome, _requests = llm_with_raw_response(
+            response,
+            lambda client: client.chat([{"role": "user", "content": "hi"}]),
+        )
+        kind, result = outcome
+        self.assertEqual(kind, "error")
+        self.assertIsInstance(result, LLMError)
+        self.assertEqual(result.code, "SYSTEM_LLM_BAD_RESPONSE")
+        self.assertIn("Content-Length", str(result))
+
+    def test_chat_stream_transfer_encoding_surface_forms_keep_chunk_boundaries(self) -> None:
+        """Wire-equivalent chunked spellings must not split SSE JSON frames."""
+        events = (
+            b'data: {"choices":[{"delta":{"content":"he"}}]}\n'
+            b'data: {"choices":[{"delta":{"content":"llo"},"finish_reason":"stop"}]}\n'
+            b"data: [DONE]\n"
+        )
+        cut = len(events) // 3
+        wire_body = chunked_http_body((events[:cut], events[cut:]))
+        for coding in (b"chunked", b"Chunked", b"chunked ", b"chunked,"):
+            with self.subTest(coding=coding):
+                response = raw_http_response(
+                    ((b"Transfer-Encoding", coding),), wire_body, declare_length=False
+                )
+                outcome, _requests = llm_with_raw_response(
+                    response,
+                    lambda client: list(
+                        client.chat_stream([{"role": "user", "content": "hi"}])
+                    ),
+                )
+                self.assertEqual(outcome, ("success", ["he", "llo"]))
+
+    def test_chat_stream_cr_only_sse_lines_keep_wire_meaning(self) -> None:
+        """SSE permits CR-only line endings; they must not collapse into one line."""
+        events = (
+            b'data: {"choices":[{"delta":{"content":"he"}}]}\r'
+            b'data: {"choices":[{"delta":{"content":"llo"},"finish_reason":"stop"}]}\r'
+            b"data: [DONE]\r"
+        )
+        response = raw_http_response((), events)
+        outcome, _requests = llm_with_raw_response(
+            response,
+            lambda client: list(client.chat_stream([{"role": "user", "content": "hi"}])),
+        )
+        self.assertEqual(outcome, ("success", ["he", "llo"]))
+
+    def test_chat_stream_crlf_sse_lines_positive_control(self) -> None:
+        """CRLF is the canonical HTTP/SSE line ending and stays complete."""
+        events = (
+            b'data: {"choices":[{"delta":{"content":"he"}}]}\r\n'
+            b'data: {"choices":[{"delta":{"content":"llo"},"finish_reason":"stop"}]}\r\n'
+            b"data: [DONE]\r\n"
+        )
+        response = raw_http_response((), events)
+        outcome, _requests = llm_with_raw_response(
+            response,
+            lambda client: list(client.chat_stream([{"role": "user", "content": "hi"}])),
+        )
+        self.assertEqual(outcome, ("success", ["he", "llo"]))
+
+    def test_chat_stream_content_length_short_read_is_contained(self) -> None:
+        """A stream ending early under an unambiguous Content-Length is malformed."""
+        events = (
+            b'data: {"choices":[{"delta":{"content":"he"}}]}\n'
+            b'data: {"choices":[{"delta":{"content":"llo"},"finish_reason":"stop"}]}\n'
+        )
+        response = raw_http_response(
+            ((b"Content-Length", str(len(events) + 10).encode()),),
+            events,
+            declare_length=False,
+        )
+        tokens: list[str] = []
+
+        def operation(client):
+            for token in client.chat_stream([{"role": "user", "content": "hi"}]):
+                tokens.append(token)
+            return tokens
+
+        outcome, _requests = llm_with_raw_response(response, operation)
+        kind, result = outcome
+        self.assertEqual(kind, "error")
+        self.assertIsInstance(result, LLMError)
+        self.assertEqual(result.code, "SYSTEM_LLM_BAD_RESPONSE")
+        self.assertIn("Content-Length", str(result))
+        self.assertEqual(tokens, ["he", "llo"])
+
+    def test_chat_stream_noncanonical_transfer_codings_are_contained(self) -> None:
+        """Transfer codings the client cannot decode must not be read as body text."""
+        for coding, expected in (
+            (b"chunked;x=1", "parameterized chunked"),
+            (b"gzip, chunked", "unsupported Transfer-Encoding"),
+            (b",,", "empty Transfer-Encoding"),
+            (b"bad token", "invalid Transfer-Encoding"),
+        ):
+            with self.subTest(coding=coding):
+                response = raw_http_response(
+                    ((b"Transfer-Encoding", coding),), b"0\r\n\r\n", declare_length=False
+                )
+                outcome, _requests = llm_with_raw_response(
+                    response,
+                    lambda client: list(
+                        client.chat_stream([{"role": "user", "content": "hi"}])
+                    ),
+                )
+                kind, result = outcome
+                self.assertEqual(kind, "error")
+                self.assertIsInstance(result, LLMError)
+                self.assertEqual(result.code, "SYSTEM_LLM_BAD_RESPONSE")
+                self.assertIn(expected, str(result))
+
+    def test_chat_stream_missing_terminal_chunk_is_not_clean_eof(self) -> None:
+        """The chunked readline peek path must not swallow transport truncation."""
+        first = b'data: {"choices":[{"delta":{"content":"he"}}]}\n'
+        second = b'data: {"choices":[{"delta":{"content":"llo"},"finish_reason":"stop"}]}\n'
+        wire_body = b"".join(
+            format(len(part), "x").encode() + b"\r\n" + part + b"\r\n"
+            for part in (first, second)
+        )
+        response = raw_http_response(
+            ((b"Transfer-Encoding", b"chunked"),), wire_body, declare_length=False
+        )
+        tokens: list[str] = []
+
+        def operation(client):
+            for token in client.chat_stream([{"role": "user", "content": "hi"}]):
+                tokens.append(token)
+            return tokens
+
+        outcome, _requests = llm_with_raw_response(response, operation)
+        kind, result = outcome
+        self.assertEqual(kind, "error")
+        self.assertIsInstance(result, LLMError)
+        self.assertEqual(result.code, "SYSTEM_SERVICE_UNAVAILABLE")
+        self.assertEqual(tokens, ["he", "llo"])
+
+    def test_chat_stream_repeated_chunked_transfer_coding_is_contained(self) -> None:
+        """Applying chunked twice has no single recipient-side interpretation."""
+        events = b'data: {"choices":[{"delta":{"content":"x"}}]}\n'
+        response = raw_http_response(
+            (
+                (b"Transfer-Encoding", b"chunked"),
+                (b"Transfer-Encoding", b"chunked"),
+            ),
+            chunked_http_body((events,)),
+            declare_length=False,
+        )
+        outcome, _requests = llm_with_raw_response(
+            response,
+            lambda client: list(client.chat_stream([{"role": "user", "content": "hi"}])),
+        )
+        kind, result = outcome
+        self.assertEqual(kind, "error")
+        self.assertIsInstance(result, LLMError)
+        self.assertEqual(result.code, "SYSTEM_LLM_BAD_RESPONSE")
+        self.assertIn("chunked transfer coding", str(result))
+
+    def test_available_bare_cr_response_is_false(self) -> None:
+        """The health probe treats a malformed response protocol element as down."""
+        response = (
+            b"HTTP/1.1 200 OK\r\n"
+            b"Content-Type: application/json\rX-Injected: yes\r\n"
+            b"Content-Length: 2\r\nConnection: close\r\n\r\n{}"
+        )
+        outcome, _requests = llm_with_raw_response(response, lambda client: client.available())
+        self.assertEqual(outcome, ("success", False))
 
 
 class TestServerSSE(unittest.TestCase):
@@ -22018,11 +22337,25 @@ class TestResidualGuards(unittest.TestCase):
                 )
                 kwargs = {kw.arg for kw in node.keywords if kw.arg}
                 n_args = len(node.args)
-                if name == "urlopen":
+                if name in {"urlopen", "_urlopen"}:
                     n_sites += 1
                     if "timeout" not in kwargs and n_args < 3:
                         problems.append(
-                            f"{path.name}:{node.lineno}: urlopen without timeout"
+                            f"{path.name}:{node.lineno}: {name} without timeout"
+                        )
+                elif (
+                    name == "open"
+                    and isinstance(func, ast.Attribute)
+                    and isinstance(func.value, ast.Name)
+                    and func.value.id == "_LLM_OPENER"
+                ):
+                    # llm.py centralizes urllib on a private opener because it
+                    # needs a strict response class; pin the implementation as
+                    # well as the three _urlopen call sites above.
+                    n_sites += 1
+                    if "timeout" not in kwargs and n_args < 3:
+                        problems.append(
+                            f"{path.name}:{node.lineno}: opener.open without timeout"
                         )
                 elif name == "create_connection":
                     n_sites += 1
@@ -23007,6 +23340,13 @@ class TestResidualGuards(unittest.TestCase):
                             and isinstance(fn.value.value, ast.Name) and fn.value.value.id == "self"
                         ):
                             continue
+                        # urllib OpenerDirector.open is an HTTP request, not
+                        # locale-codec file I/O — the encoding pin does not apply.
+                        if (
+                            path.name == "llm.py" and fn.attr == "open"
+                            and isinstance(fn.value, ast.Name) and fn.value.id == "_LLM_OPENER"
+                        ):
+                            continue
                     else:
                         continue
                 if name not in text_fns and name not in open_fns:
@@ -23668,6 +24008,9 @@ class TestResidualGuards(unittest.TestCase):
                 "(OSError,ValueError,http.client.HTTPException)",
                 "(OSError,ValueError,http.client.HTTPException)",
                 "(AttributeError,OSError,ValueError,http.client.HTTPException)",
+                # wave 296: malformed response framing is translated to
+                # SYSTEM_LLM_BAD_RESPONSE at the chat and stream boundaries.
+                "_ResponseProtocolError", "_ResponseProtocolError",
                 # v0.2.620: RecursionError joins the malformed-frame drop set —
                 # a deeply nested delta is a parse failure like JSONDecodeError.
                 "(IndexError,KeyError,RecursionError,TypeError,json.JSONDecodeError)",
@@ -24022,7 +24365,13 @@ class TestResidualGuards(unittest.TestCase):
              #     (v0.2.716)
              # +1: extract_file's non-regular-file guard — a FIFO/device
              #     passes st_size 0 then blocks read_bytes forever (v0.2.680)
-            "llm.py": ["LLMError"] * 18 + ["RE-RAISE"] * 2,
+            # wave 296: +4 LLMError — Content-Length short-read containment
+            # (chat/stream) and malformed protocol-element translation at the
+            # chat/stream boundaries. +7 _ResponseProtocolError — private
+            # intermediate raises inside the header/framing validators; each is
+            # translated to coded LLMError (or False in available()) before any
+            # public caller can observe it.
+            "llm.py": ["LLMError"] * 22 + ["_ResponseProtocolError"] * 7 + ["RE-RAISE"] * 2,
             # +1 RE-RAISE: _post retry loop re-raises the same coded error
             "pipeline.py": [
                 "IngestError", "IngestError", "IngestError", "IngestError",
