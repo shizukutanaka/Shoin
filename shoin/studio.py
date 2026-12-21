@@ -11,12 +11,13 @@ import json
 import sqlite3
 import unicodedata
 from dataclasses import dataclass
+from itertools import zip_longest
 
-from .chunk import _match_fold
+from .chunk import _MAX_CONTEXT_CHARS, _context_blocks, _match_fold
 from .citation import CitationReport, looks_like_question, make_report
 from .config import MAX_QUESTION_LEN, ui_lang
 from .llm import LLMError
-from .qa import _LIST_PREFIX_RE, ChatBackend, build_context
+from .qa import _LIST_PREFIX_RE, ChatBackend, _section_from_context, build_context
 from .qa import _t as _qa_t
 from .search import Hit
 from .store import STUDIO_KINDS, Source, Store, StoreError
@@ -293,12 +294,6 @@ def suggest_questions_fingerprinted(
         hits = overview_hits(store, notebook_id, per_source=2)
         sources = store.sources_for_notebook(notebook_id)
         fingerprint = _questions_fingerprint_rows(sources, hits)
-        # v0.2.725: the title fallback's titles must come from THIS
-        # snapshot, not a second sources_for_notebook() after it — a
-        # rename landing between the two reads cached a question naming
-        # the new title under a fingerprint describing the old one (the
-        # same key/content mismatch v0.2.723 closed on the primary path).
-        titles = {s.id: s.title for s in sources}
         if not hits:
             return [], fingerprint
         # Same guard as generate() above and qa.ask() (v0.2.44) around the
@@ -329,9 +324,8 @@ def suggest_questions_fingerprinted(
         )
     except LLMError:
         # Model unreachable must not read as "this notebook has nothing
-        # worth asking" — fall back to title-derived skeleton questions
-        # (v0.2.660, product-review #43).
-        return _title_questions(titles, hits, n), fingerprint
+        # worth asking".
+        return _fallback_questions(sources, hits, n), fingerprint
     # Question detection is shared with citation.py's uncited_sentences() via
     # looks_like_question() — see that function's docstring for why this used to
     # be two independently-drifting copies of the same heuristic.
@@ -359,48 +353,50 @@ def suggest_questions_fingerprinted(
     return questions[:n], fingerprint
 
 
-# Titles longer than this are skipped rather than wrapped — a filename dump
-# or near-pathological title would produce a suggestion the /ask surface
-# itself reads as noise (and 60 + the template wrap stays far under
-# MAX_QUESTION_LEN).
-_FALLBACK_TITLE_MAX = 60
+# The topic plus the template must fit within MAX_QUESTION_LEN.
+_FALLBACK_TOPIC_MAX = 60
 
 
-def _title_questions(
-    titles: dict[int, str], hits: list[Hit], n: int
-) -> list[str]:
-    """Deterministic question seeds derived from source titles (v0.2.660).
+def _question_topic(text: str) -> str:
+    topic = unicodedata.normalize("NFKC", text).strip()
+    if not (2 <= len(topic) <= _FALLBACK_TOPIC_MAX) or "://" in topic or topic.startswith("www."):
+        return ""
+    return topic
 
-    suggest_questions() calls this only when llm.chat raised LLMError — a
-    model that answered but produced no question-shaped lines still returns
-    [], because "reachable and chose nothing" is honest where "unreachable"
-    is not. Title questions are answerable by construction (their source is
-    in the notebook) but deliberately shallow — they name a source, not a
-    theme inside it, mirroring the eval --gen skeleton. URL-lookalike,
-    oversized, and duplicate-folded titles are skipped. The caller hands in
-    the titles map read inside the generation snapshot (v0.2.725), so a
-    hit's source is always present in the map.
-    """
+
+def _fallback_questions(sources: list[Source], hits: list[Hit], n: int) -> list[str]:
+    """Use sampled headings, with source titles for documents without a usable heading."""
+    if n <= 0:
+        return []
+    by_id = {source.id: source for source in sources}
+    topics: dict[int, dict[str, str]] = {}
+    for h in hits:
+        headings = topics.setdefault(h.source_id, {})
+        source = by_id[h.source_id]
+        if source.kind not in ("md", "txt"):
+            continue
+        section = (
+            _section_from_context(h.context, source.title.strip())
+            if len(h.context) < _MAX_CONTEXT_CHARS else ""
+        )
+        for path in (section, *(context for context, _ in _context_blocks(h.text))):
+            heading = _question_topic(path.rpartition(" > ")[2])
+            if heading:
+                headings.setdefault(_match_fold(heading), heading)
+
+    groups = [
+        list(headings.values()) or [_question_topic(by_id[source_id].title)]
+        for source_id, headings in topics.items()
+    ]
     out: list[str] = []
     seen: set[str] = set()
-    done: set[int] = set()
-    for h in hits:
-        if h.source_id in done:
-            continue
-        done.add(h.source_id)
-        title = unicodedata.normalize("NFKC", titles[h.source_id]).strip()
-        if (
-            not (2 <= len(title) <= _FALLBACK_TITLE_MAX)
-            or "://" in title
-            or title.startswith("www.")
-        ):
-            continue
-        key = _match_fold(title)
-        if key in seen:
-            continue
-        seen.add(key)
-        # _t call sites must supply their placeholders inline (i18n pin).
-        out.append(_t("question_fallback").format(title=title))
-        if len(out) >= n:
-            break
+    for group in zip_longest(*groups, fillvalue=""):
+        for topic in group:
+            key = _match_fold(topic)
+            if not topic or key in seen:
+                continue
+            seen.add(key)
+            out.append(_t("question_fallback").format(title=topic))
+            if len(out) >= n:
+                return out
     return out
