@@ -61,6 +61,7 @@ from .config import (
     ui_lang,
 )
 from .export import ANSWER_MIME, FORMATS, export, export_answer
+from .httpwire import connection_options
 from .ingest import IngestError
 from .llm import LLMClient, LLMError
 from .pipeline import (
@@ -480,6 +481,17 @@ class _Handler(BaseHTTPRequestHandler):
                 file=sys.stderr,
             )
 
+    def _reject_hop_by_hop_header(self, name: str, *, close_connection: bool = False) -> None:
+        """Refuse a consumed end-to-end field the wire marks connection-local."""
+        nominated = connection_options(self.headers.get_all("Connection") or [])
+        if name.casefold() in nominated and self.headers.get(name) is not None:
+            if close_connection:
+                self.close_connection = True
+            raise StoreError(
+                "VALIDATION_FIELD_FORMAT_INVALID",
+                f"{name} header marked hop-by-hop",
+            )
+
     def _request_content_length(self) -> int:
         """Return the one unambiguous Content-Length, or reject bad framing.
 
@@ -493,6 +505,7 @@ class _Handler(BaseHTTPRequestHandler):
         Transfer-Encoding are refused instead. Transfer-coding decoding would
         be new acceptance behavior, so containment is an explicit coded error.
         """
+        self._reject_hop_by_hop_header("Content-Length", close_connection=True)
         if self.headers.get("Transfer-Encoding") is not None:
             self.close_connection = True  # the unread coded bytes are not a next request
             raise StoreError(
@@ -587,6 +600,7 @@ class _Handler(BaseHTTPRequestHandler):
         as repeated identical Content-Length lines); only a conflict is a
         coded input error.
         """
+        self._reject_hop_by_hop_header(name)
         return self._unambiguous_values(
             self.headers.get_all(name) or [], f"{name} headers"
         )

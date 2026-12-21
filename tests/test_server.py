@@ -5545,6 +5545,121 @@ class InputValidationSecurityTest(unittest.TestCase):
         self.assertEqual(status, 201)
         self.assertEqual(payload["name"], "redundant-framing")
 
+    def test_connection_nominated_framing_or_security_headers_are_contained(self) -> None:
+        """Connection-local request fields cannot frame a mutation or pass host/origin checks."""
+        body = json.dumps({"name": "connection-hop-framing"}).encode()
+        length = str(len(body)).encode()
+        shapes = (
+            ("host", b"Host", ()),
+            (
+                "origin",
+                b"Origin",
+                ((b"Origin", b"http://127.0.0.1"),),
+            ),
+            ("content-length", b"content-length", ()),
+        )
+        for label, nominated, extra in shapes:
+            with self.subTest(label=label):
+                wire = self._wire_post(
+                    "/api/notebooks",
+                    (
+                        (b"Content-Type", b"application/json"),
+                        (b"Content-Length", length),
+                        (b"Connection", nominated),
+                    ) + extra,
+                    body,
+                )
+                status, payload = self._wire_exchange(wire)
+                self.assertEqual(status, 400)
+                self.assertEqual(payload["error"]["code"], "VALIDATION_FIELD_FORMAT_INVALID")
+                self.assertIn("hop-by-hop", payload["error"]["message"])
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/api/notebooks") as resp:
+            listing = json.loads(resp.read())
+        self.assertNotIn("connection-hop-framing", [n["name"] for n in listing["notebooks"]])
+
+    def test_connection_nominated_x_filename_cannot_become_upload_title(self) -> None:
+        """A filename marked hop-by-hop must not persist as end-to-end document metadata."""
+        nb_body = json.dumps({"name": "connection-hop-upload"}).encode()
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=self._CONN_TIMEOUT)
+        conn.request(
+            "POST", "/api/notebooks", body=nb_body,
+            headers={"Content-Type": "application/json"},
+        )
+        nb_id = json.loads(conn.getresponse().read())["id"]
+        conn.close()
+
+        body = b"plain upload text that must not be indexed while mislabeled. " * 2
+        length = str(len(body)).encode()
+        shapes = (
+            ("exact-case", ((b"Connection", b"X-Filename"),)),
+            ("case-list-ows", ((b"Connection", b" x-other, X-FILENAME , close"),)),
+            (
+                "repeated-lines",
+                (
+                    (b"Connection", b"x-other"),
+                    (b"Connection", b"x-filename"),
+                ),
+            ),
+            ("obs-folded-list", ((b"Connection", b"x-other,\r\n x-filename"),)),
+        )
+        for label, connection_lines in shapes:
+            with self.subTest(label=label):
+                wire = self._wire_post(
+                    f"/api/notebooks/{nb_id}/upload",
+                    (
+                        (b"X-Filename", b"wire-name.txt"),
+                        (b"Content-Length", length),
+                    ) + connection_lines,
+                    body,
+                )
+                status, payload = self._wire_exchange(wire)
+                self.assertEqual(status, 400)
+                self.assertEqual(payload["error"]["code"], "VALIDATION_FIELD_FORMAT_INVALID")
+                self.assertIn("hop-by-hop", payload["error"]["message"])
+        with urllib.request.urlopen(
+            f"http://127.0.0.1:{self.port}/api/notebooks/{nb_id}"
+        ) as resp:
+            detail = json.loads(resp.read())
+        self.assertEqual(detail["counts"]["sources"], 0)
+
+    def test_connection_unrelated_hop_by_hop_upload_positive_control(self) -> None:
+        """A valid custom hop-by-hop field is not over-blocked when nothing consumes it."""
+        nb_body = json.dumps({"name": "connection-hop-positive"}).encode()
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=self._CONN_TIMEOUT)
+        conn.request(
+            "POST", "/api/notebooks", body=nb_body,
+            headers={"Content-Type": "application/json"},
+        )
+        nb_id = json.loads(conn.getresponse().read())["id"]
+        conn.close()
+
+        body = b"plain upload text accepted with unrelated hop metadata. " * 2
+        wire = self._wire_post(
+            f"/api/notebooks/{nb_id}/upload",
+            (
+                (b"X-Filename", b"accepted.txt"),
+                (b"X-Hop", b"trace"),
+                (b"Connection", b"X-Hop"),
+                (b"Content-Length", str(len(body)).encode()),
+            ),
+            body,
+        )
+        status, payload = self._wire_exchange(wire)
+        self.assertEqual(status, 201)
+        self.assertEqual(payload["source"]["title"], "accepted.txt")
+
+    def test_connection_nominated_x_filename_unconsumed_get_positive_control(self) -> None:
+        """The same valid custom nomination stays accepted where nothing reads X-Filename."""
+        wire = (
+            b"GET /api/health HTTP/1.1\r\n"
+            b"Host: 127.0.0.1\r\n"
+            b"X-Filename: not-consumed.txt\r\n"
+            b"Connection: X-Filename\r\n\r\n"
+        )
+        status, payload = self._wire_exchange(wire)
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["status"], "ok")
+
     def test_comma_combined_content_length_is_not_newly_accepted(self) -> None:
         """Comma-combined lengths were not a length before this containment.
 

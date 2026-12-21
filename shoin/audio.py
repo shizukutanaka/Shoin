@@ -15,6 +15,7 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any, cast
 
+from .httpwire import connection_options
 from .store import Store
 
 _BRACKETS = re.compile(r"[\[［]([^\[［\]］\n]+)[\]］]")
@@ -195,6 +196,25 @@ def _transfer_encoding_entries(resp: object) -> list[tuple[str, bool, bool]]:
     return entries
 
 
+_CONNECTION_END_TO_END_FIELDS = frozenset({"content-length"})
+
+
+def _validate_connection_header(resp: object) -> None:
+    """Refuse response framing data the wire marks as connection-local."""
+    nominated = connection_options(_response_header_values(resp, "Connection"))
+    conflicts = [
+        name
+        for name in sorted(_CONNECTION_END_TO_END_FIELDS & nominated)
+        if _response_header_values(resp, name)
+    ]
+    if conflicts:
+        raise AudioError(
+            "AUDIO_VOICEVOX_FAILED",
+            "VOICEVOX response marks end-to-end header as hop-by-hop: "
+            + ", ".join(conflicts),
+        )
+
+
 def _validate_transfer_encoding(resp: object) -> bool:
     status = _response_status(resp)
     if 100 <= status < 200 or status in (204, 304):
@@ -311,6 +331,7 @@ def _voicevox_post(path: str, limit: int, body: bytes | None = None) -> bytes:
         with conn.getresponse() as resp:
             if resp.status != 200:
                 raise AudioError("AUDIO_VOICEVOX_FAILED", f"VOICEVOX returned HTTP {resp.status}")
+            _validate_connection_header(resp)
             transfer_chunked = _validate_transfer_encoding(resp)
             _validate_content_length_headers(resp, limit)
             if transfer_chunked:

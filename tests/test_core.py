@@ -4048,6 +4048,26 @@ class TestChunk(unittest.TestCase):
             self.assertLessEqual(len(p), 50 * 5 + 10, msg=f"part too large: len={len(p)}")
 
 
+class TestConnectionHeaderWireSemantics(unittest.TestCase):
+    """Connection is one comma-list field even when its surface is split or folded."""
+
+    def test_connection_options_parse_the_field_not_its_surface(self) -> None:
+        from shoin.httpwire import connection_options
+
+        self.assertEqual(
+            connection_options((
+                " close, X-Debug,, ",
+                "KEEP-ALIVE,\tx-debug",
+                "folded,\r\n list-item",
+            )),
+            frozenset({"close", "x-debug", "keep-alive", "folded", "list-item"}),
+        )
+        self.assertEqual(
+            connection_options(("not a token", "", "valid")),
+            frozenset({"valid"}),
+        )
+
+
 class TestIngest(unittest.TestCase):
     def test_webvtt_extracts_cues_without_metadata_or_markup(self) -> None:
         lines = [
@@ -5500,6 +5520,129 @@ class TestIngest(unittest.TestCase):
         self.assertEqual(kind, "success")
         self.assertEqual(result.text, body.decode())
         self.assertEqual(len(requests), 1)
+
+    def test_extract_url_connection_nominated_end_to_end_headers_are_contained(self) -> None:
+        """A connection-local field cannot decide the stored representation or frame."""
+        import shoin.ingest as ing
+
+        body = b"abcdefghij plaintext body long enough"
+        shapes = (
+            (
+                "content-type",
+                (
+                    (b"Connection", b"Content-Type"),
+                    (b"Content-Type", b"text/plain"),
+                ),
+            ),
+            (
+                "content-encoding",
+                (
+                    (b"Connection", b"Content-Encoding"),
+                    (b"Content-Type", b"text/plain"),
+                    (b"Content-Encoding", b"gzip"),
+                ),
+            ),
+            (
+                "content-length",
+                (
+                    (b"Connection", b"Content-Length"),
+                    (b"Content-Type", b"text/plain"),
+                ),
+            ),
+        )
+        for label, headers in shapes:
+            with self.subTest(label=label):
+                response = raw_http_response(headers, body)
+                outcome, requests, _validated, _port = fetch_with_raw_responses(
+                    lambda _port, response=response: (response,), ing.extract_url
+                )
+                kind, result = outcome
+                self.assertEqual(kind, "error")
+                self.assertIsInstance(result, IngestError)
+                self.assertEqual(result.code, "INGEST_FETCH_FAILED")
+                self.assertIn("hop-by-hop", str(result))
+                self.assertEqual(len(requests), 1)
+
+    def test_extract_url_connection_list_surface_keeps_wire_meaning(self) -> None:
+        """Case, OWS, repetition, empty elements, and obs-fold do not split the option set."""
+        import shoin.ingest as ing
+
+        body = b"abcdefghij plaintext body long enough"
+        shapes = (
+            (
+                "case-ows-empty-list",
+                ((b"Connection", b" x-other,, CONTENT-TYPE , close"),),
+            ),
+            (
+                "repeated-lines",
+                (
+                    (b"Connection", b"x-other"),
+                    (b"Connection", b"content-type"),
+                ),
+            ),
+            (
+                "obs-folded-list",
+                ((b"Connection", b"x-other,\r\n content-type"),),
+            ),
+        )
+        for label, connection_lines in shapes:
+            with self.subTest(label=label):
+                response = raw_http_response(
+                    ((b"Content-Type", b"text/plain"),) + connection_lines,
+                    body,
+                )
+                outcome, requests, _validated, _port = fetch_with_raw_responses(
+                    lambda _port, response=response: (response,), ing.extract_url
+                )
+                kind, result = outcome
+                self.assertEqual(kind, "error")
+                self.assertIsInstance(result, IngestError)
+                self.assertEqual(result.code, "INGEST_FETCH_FAILED")
+                self.assertEqual(len(requests), 1)
+
+    def test_extract_url_unrelated_hop_by_hop_field_positive_control(self) -> None:
+        """A valid custom hop-by-hop field is not over-blocked when nothing consumes it."""
+        import shoin.ingest as ing
+
+        body = b"abcdefghij plaintext body long enough"
+        response = raw_http_response(
+            (
+                (b"Content-Type", b"text/plain"),
+                (b"Connection", b"X-Debug"),
+                (b"X-Debug", b"trace"),
+            ),
+            body,
+        )
+        outcome, requests, _validated, _port = fetch_with_raw_responses(
+            lambda _port: (response,), ing.extract_url
+        )
+        kind, result = outcome
+        self.assertEqual(kind, "success")
+        self.assertEqual(result.text, body.decode())
+        self.assertEqual(len(requests), 1)
+
+    def test_extract_url_connection_nominated_location_cannot_select_redirect(self) -> None:
+        """A connection-local Location is not end-to-end redirect metadata."""
+        import shoin.ingest as ing
+
+        body = b"abcdefghij plaintext body long enough"
+        final = raw_http_response(((b"Content-Type", b"text/plain"),), body)
+        redirect = (
+            b"HTTP/1.1 302 Found\r\n"
+            b"Connection: Location\r\n"
+            b"Location: /final\r\n"
+            b"Content-Length: 0\r\n"
+            b"Connection: close\r\n\r\n"
+        )
+        outcome, requests, _validated, _port = fetch_with_raw_responses(
+            lambda _port: (redirect, final), ing.extract_url
+        )
+        kind, result = outcome
+        self.assertEqual(kind, "error")
+        self.assertIsInstance(result, IngestError)
+        self.assertEqual(result.code, "INGEST_FETCH_FAILED")
+        self.assertIn("hop-by-hop", str(result))
+        self.assertEqual(len(requests), 1, "the hop-by-hop Location must not be followed")
 
     def test_extract_url_bare_cr_injected_content_length_is_contained(self) -> None:
         """A bare CR must not split one physical field into a framing field.
@@ -14041,6 +14184,99 @@ class TestLLMClient(unittest.TestCase):
         self.assertEqual(outcome, ("success", "ok"))
         self.assertEqual(len(requests), 2)
         self.assertTrue(requests[1].startswith(b"GET /target HTTP/1.1"), requests[1])
+
+    def test_llm_connection_nominated_response_headers_are_contained(self) -> None:
+        """A connection-local field cannot decide LLM response metadata or framing."""
+        body = json.dumps(
+            {"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]},
+            separators=(",", ":"),
+        ).encode()
+        shapes = (
+            (
+                "content-type",
+                (
+                    (b"Connection", b"Content-Type"),
+                    (b"Content-Type", b"application/json"),
+                ),
+            ),
+            (
+                "content-length",
+                (
+                    (b"Connection", b"Content-Length"),
+                    (b"Content-Type", b"application/json"),
+                ),
+            ),
+        )
+        for label, headers in shapes:
+            with self.subTest(label=label):
+                response = raw_http_response(headers, body)
+                outcome, requests = llm_with_raw_response(
+                    response,
+                    lambda client: client.chat([{"role": "user", "content": "hi"}]),
+                )
+                kind, result = outcome
+                self.assertEqual(kind, "error")
+                self.assertIsInstance(result, LLMError)
+                self.assertEqual(result.code, "SYSTEM_LLM_BAD_RESPONSE")
+                self.assertIn("hop-by-hop", str(result))
+                self.assertEqual(len(requests), 1)
+
+    def test_llm_connection_nominated_content_type_cannot_prove_availability(self) -> None:
+        """The health probe must not use connection-local bytes as the API's media type."""
+        response = raw_http_response(
+            (
+                (b"Connection", b"Content-Type"),
+                (b"Content-Type", b"application/json"),
+            ),
+            b"{}",
+        )
+        outcome, requests = llm_with_raw_response(response, lambda client: client.available())
+        self.assertEqual(outcome, ("success", False))
+        self.assertEqual(len(requests), 1)
+
+    def test_llm_unrelated_hop_by_hop_field_positive_control(self) -> None:
+        """A valid custom hop-by-hop field is not over-blocked when nothing consumes it."""
+        body = json.dumps(
+            {"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]},
+            separators=(",", ":"),
+        ).encode()
+        response = raw_http_response(
+            (
+                (b"Connection", b"X-Debug"),
+                (b"X-Debug", b"trace"),
+                (b"Content-Type", b"application/json"),
+            ),
+            body,
+        )
+        outcome, requests = llm_with_raw_response(
+            response,
+            lambda client: client.chat([{"role": "user", "content": "hi"}]),
+        )
+        self.assertEqual(outcome, ("success", "ok"))
+        self.assertEqual(len(requests), 1)
+
+    def test_llm_connection_nominated_redirect_target_is_not_followed(self) -> None:
+        """Neither Location nor legacy URI can choose a target while marked hop-by-hop."""
+        _unused, final = self._redirect_then_success((b"/unused",))
+        for field in (b"Location", b"URI"):
+            with self.subTest(field=field):
+                redirect = (
+                    b"HTTP/1.1 303 See Other\r\n"
+                    b"Connection: " + field + b"\r\n"
+                    + field + b": /target\r\n"
+                    b"Content-Length: 0\r\n"
+                    b"Connection: close\r\n\r\n"
+                )
+                outcome, requests = llm_with_raw_response(
+                    (redirect, final),
+                    lambda client: client.chat([{"role": "user", "content": "hi"}]),
+                )
+                kind, result = outcome
+                self.assertEqual(kind, "error")
+                self.assertIsInstance(result, LLMError)
+                self.assertEqual(result.code, "SYSTEM_LLM_BAD_RESPONSE")
+                self.assertIn("hop-by-hop", str(result))
+                self.assertEqual(len(requests), 1, "the target must not be contacted")
 
     def test_llm_same_origin_redirect_preserves_authorization(self) -> None:
         """The configured gateway credential remains attached inside the same origin."""
@@ -25696,7 +25932,8 @@ class TestResidualGuards(unittest.TestCase):
         baseline: dict[str, list[str]] = {
             # +14 wave 298: VOICEVOX response framing/chunk-boundary containment raises.
             # +1 wave 312: truncated response header containment.
-            "audio.py": ["AudioError"] * 30,
+            # +1 wave 317: Content-Length marked hop-by-hop is refused before framing.
+            "audio.py": ["AudioError"] * 31,
             "citation.py": [
                 "ValueError", "ValueError", "ValueError",
                 "ValueError", "ValueError",
@@ -25751,7 +25988,8 @@ class TestResidualGuards(unittest.TestCase):
             # +1: a bare CR inside response protocol elements is rejected before
             #     email.parser can reinterpret the physical line structure.
             # +1 wave 312: truncated response header containment.
-            "ingest.py": ["IngestError"] * 66 + ["zlib.error", "RE-RAISE", "RE-RAISE"],
+            # +1 wave 317: end-to-end response fields marked hop-by-hop are refused.
+            "ingest.py": ["IngestError"] * 67 + ["zlib.error", "RE-RAISE", "RE-RAISE"],
             "archive.py": ["ArchiveError"] * 33,  # Includes the worksheet notes root guard.
             "ocr.py": ["OCRError"] * 10 + ["first_error(ref)"],
              # +2: pdf_to_text's page-count + extracted-text bounds —
@@ -25780,8 +26018,10 @@ class TestResidualGuards(unittest.TestCase):
             # translates it to coded LLMError before a public boundary.
             # wave 312: +1 _ResponseProtocolError for truncated response
             # header containment inside the same private boundary.
+            # wave 317: +1 _ResponseProtocolError for end-to-end fields marked
+            # hop-by-hop; public callers still translate it to coded LLMError.
             "llm.py": (
-                ["LLMError"] * 24 + ["_ResponseProtocolError"] * 14
+                ["LLMError"] * 24 + ["_ResponseProtocolError"] * 15
                 + ["urllib.error.HTTPError"] * 2 + ["RE-RAISE"] * 2
             ),
             # +1 RE-RAISE: _post retry loop re-raises the same coded error
@@ -25839,6 +26079,9 @@ class TestResidualGuards(unittest.TestCase):
                 # +1: _unambiguous_header rejects contradictory singleton
                 #     request-header repetitions before first-value-wins can
                 #     alter a security decision or persisted filename (wave 300).
+                "StoreError",
+                # +1: _reject_hop_by_hop_header refuses a consumed singleton/framing
+                #     field whose Connection nomination makes it connection-local (wave 317).
                 "StoreError",
                 # -2: the two per-handler scope-validation raises folded
                 #     into qa.check_source_scope inside the snapshot

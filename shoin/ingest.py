@@ -39,6 +39,7 @@ from .config import (
     VERSION,
     redact_url_credentials,
 )
+from .httpwire import connection_options
 from .ocr import OCRError, scan
 
 _EXT_KIND = {
@@ -1089,6 +1090,38 @@ def _response_header_values(resp: http.client.HTTPResponse, name: str) -> list[s
     return [] if value is None or value == "" else [_unfold_header_value(value)]
 
 
+_CONNECTION_END_TO_END_FIELDS = frozenset({
+    "content-encoding",
+    "content-length",
+    "content-type",
+    "location",
+})
+
+
+def _validate_connection_header(resp: http.client.HTTPResponse) -> None:
+    """Refuse end-to-end response data the wire marks as connection-local.
+
+    A Connection option naming a present header field declares that field
+    hop-by-hop. Content-Type/Content-Encoding/Location are consumed here as
+    representation or redirect metadata, and Content-Length is part of the
+    message frame forwarded through the fetch interpretation. Treating those
+    nominated fields as ordinary end-to-end data would let connection-local
+    bytes decide the stored document or the next origin, so the malformed
+    combination has no safe product interpretation.
+    """
+    nominated = connection_options(_response_header_values(resp, "Connection"))
+    conflicts = [
+        name
+        for name in sorted(_CONNECTION_END_TO_END_FIELDS & nominated)
+        if _response_header_values(resp, name)
+    ]
+    if conflicts:
+        raise IngestError(
+            "INGEST_FETCH_FAILED",
+            "response marks end-to-end header as hop-by-hop: " + ", ".join(conflicts),
+        )
+
+
 def _location_values(resp: http.client.HTTPResponse) -> list[str]:
     """Return Location values without combining singleton headers.
 
@@ -1433,6 +1466,7 @@ def fetch_url(url: str) -> tuple[bytes, str, str]:
                 headers={"User-Agent": f"shoin/{VERSION}", "Host": host_header},
             )
             resp = conn.getresponse()
+            _validate_connection_header(resp)
             if resp.status in _REDIRECT_CODES:
                 current = urllib.parse.urljoin(current, _redirect_location_text(resp))
                 continue

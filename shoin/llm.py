@@ -32,6 +32,7 @@ from .config import (
     url_has_userinfo,
     url_userinfo,
 )
+from .httpwire import connection_options
 
 CHAT_TIMEOUT_SEC = 180
 
@@ -359,13 +360,14 @@ class _LLMHTTPRedirectHandler(urllib.request.HTTPRedirectHandler):
         active_field = "Location" if locations else "URI"
         active_values = locations or uris
         normalized = ""
-        problem = ""
+        problem = _connection_header_problem(fp)
         normalized_values: list[str] = []
-        for value in active_values:
-            normalized, problem = self._location_problem(active_field, value)
-            if problem:
-                break
-            normalized_values.append(normalized)
+        if not problem:
+            for value in active_values:
+                normalized, problem = self._location_problem(active_field, value)
+                if problem:
+                    break
+                normalized_values.append(normalized)
         if not problem and len(normalized_values) > 1 and any(
             value != normalized_values[0] for value in normalized_values[1:]
         ):
@@ -571,8 +573,37 @@ def _validate_transfer_encoding(resp: object) -> bool:
     raise _ResponseProtocolError(f"unsupported Transfer-Encoding: {names}")
 
 
+_CONNECTION_END_TO_END_FIELDS = frozenset({
+    "content-length",
+    "content-type",
+    "location",
+    "uri",
+})
+
+
+def _connection_header_problem(resp: object) -> str:
+    """Describe end-to-end response data the wire marks as connection-local."""
+    nominated = connection_options(_response_header_values(resp, "Connection"))
+    conflicts = [
+        name
+        for name in sorted(_CONNECTION_END_TO_END_FIELDS & nominated)
+        if _response_header_values(resp, name)
+    ]
+    if not conflicts:
+        return ""
+    return "response marks end-to-end header as hop-by-hop: " + ", ".join(conflicts)
+
+
+def _validate_connection_header(resp: object) -> None:
+    """Refuse end-to-end response data the wire marks as connection-local."""
+    problem = _connection_header_problem(resp)
+    if problem:
+        raise _ResponseProtocolError(problem)
+
+
 def _validate_response_framing(resp: object, *, cap_length: bool = True) -> None:
     """Validate framing headers before any body byte is interpreted."""
+    _validate_connection_header(resp)
     transfer_chunked = _validate_transfer_encoding(resp)
     if transfer_chunked:
         target = cast(Any, resp)
