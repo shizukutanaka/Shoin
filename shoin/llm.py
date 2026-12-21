@@ -8,14 +8,16 @@ failures raise LLMError with stable codes so callers can degrade gracefully
 from __future__ import annotations
 
 import http.client
+import io
 import json
 import math
+import re
 import sys
 import time
 import urllib.error
 import urllib.request
 from collections.abc import Iterator
-from typing import Any
+from typing import Any, cast
 
 from .config import (
     embed_model,
@@ -55,6 +57,259 @@ _MAX_RESPONSE = 32 * 1024 * 1024
 # server answers; retrying them just multiplies the wait to the same result.
 _RETRYABLE = frozenset({"SYSTEM_LLM_TIMEOUT", "SYSTEM_SERVICE_UNAVAILABLE"})
 _RETRY_BACKOFF_SEC = 0.25
+
+
+class _ResponseProtocolError(http.client.HTTPException):
+    """Malformed HTTP response protocol element from an LLM endpoint."""
+
+
+class _BareCRRejectingReader:
+    """Readline proxy that rejects bare CR in response protocol elements.
+
+    http.client physically reads status/header lines only up to LF, then the
+    email parser applies universal-newline splitting. One wire line can then
+    become several framing fields. The guard is active only while begin()
+    reads those protocol elements; response body bytes remain opaque content.
+    """
+
+    def __init__(self, stream: io.BufferedReader) -> None:
+        self._stream = stream
+        self.active = True
+
+    def readline(self, size: int = -1) -> bytes:
+        line = self._stream.readline(size)
+        if self.active:
+            for index, byte in enumerate(line):
+                if byte == 0x0D and (index + 1 == len(line) or line[index + 1] != 0x0A):
+                    raise _ResponseProtocolError(
+                        "response protocol element contains a bare CR"
+                    )
+        return line
+
+    def read(self, size: int | None = -1) -> bytes:
+        return self._stream.read(size)
+
+    def read1(self, size: int = -1) -> bytes:
+        return self._stream.read1(size)
+
+    def readinto(self, buffer: memoryview) -> int:
+        return self._stream.readinto(buffer)
+
+    def peek(self, size: int = 0) -> bytes:
+        return self._stream.peek(size)
+
+    def flush(self) -> None:
+        self._stream.flush()
+
+    def close(self) -> None:
+        self._stream.close()
+
+    def fileno(self) -> int:
+        return self._stream.fileno()
+
+
+class _LLMHTTPResponse(http.client.HTTPResponse):
+    """HTTP response with strict protocol-element and SSE line handling.
+
+    The stdlib's chunked readline falls back to IOBase.peek(), whose chunked
+    implementation deliberately swallows IncompleteRead and reports EOF. That
+    turns a missing terminal chunk into a clean end of stream. Read body lines
+    through read(1) instead: buffered sockets make this inexpensive, read()
+    preserves chunk-boundary errors, and SSE permits CR, LF, and CRLF line
+    endings alike. One lookahead byte is retained when CR is not followed by LF.
+    """
+
+    def __init__(
+        self,
+        sock: Any,
+        debuglevel: int = 0,
+        method: str | None = None,
+        url: str | None = None,
+    ) -> None:
+        super().__init__(sock, debuglevel, method, url)
+        self._bare_cr_reader = _BareCRRejectingReader(self.fp)
+        self.fp = cast(io.BufferedReader, self._bare_cr_reader)
+        self._line_pushback = b""
+
+    def begin(self) -> None:
+        try:
+            super().begin()
+        finally:
+            self._bare_cr_reader.active = False
+
+    def _read_line_byte(self) -> bytes:
+        if self._line_pushback:
+            byte = self._line_pushback
+            self._line_pushback = b""
+            return byte
+        return self.read(1)
+
+    def readline(self, limit: int | None = -1) -> bytes:
+        if self.fp is None or getattr(self, "_method", None) == "HEAD":
+            return b""
+        out = bytearray()
+        effective_limit = -1 if limit is None else limit
+        while effective_limit < 0 or len(out) < effective_limit:
+            byte = self._read_line_byte()
+            if not byte:
+                break
+            out += byte
+            if byte == b"\n":
+                break
+            if byte == b"\r" and (effective_limit < 0 or len(out) < effective_limit):
+                following = self._read_line_byte()
+                if following == b"\n":
+                    out += following
+                elif following:
+                    self._line_pushback = following
+                break
+        return bytes(out)
+
+
+class _LLMHTTPConnection(http.client.HTTPConnection):
+    response_class = _LLMHTTPResponse
+
+
+class _LLMHTTPSConnection(http.client.HTTPSConnection):
+    response_class = _LLMHTTPResponse
+
+
+class _LLMHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req: urllib.request.Request) -> http.client.HTTPResponse:
+        return self.do_open(_LLMHTTPConnection, req)
+
+
+class _LLMHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self) -> None:
+        # HTTPSHandler's constructor builds the default SSL context eagerly
+        # (CA-bundle file I/O at import time here).  Leave it None instead:
+        # http.client.HTTPSConnection builds it only if an HTTPS endpoint is
+        # actually configured.
+        urllib.request.AbstractHTTPHandler.__init__(self)
+        self._context = None
+
+
+_LLM_OPENER = urllib.request.build_opener(_LLMHTTPHandler(), _LLMHTTPSHandler())
+
+
+def _urlopen(req: urllib.request.Request, timeout: int) -> http.client.HTTPResponse:
+    """Open through the LLM-only opener (test seam; never the process-global one)."""
+    return cast(
+        http.client.HTTPResponse,
+        _LLM_OPENER.open(req, timeout=timeout),
+    )
+
+
+_OBS_FOLD_RE = re.compile(r"\r?\n[ \t]+")
+
+
+def _unfold_header_value(value: str) -> str:
+    """Replace obsolete line folding with the space it denotes on the wire."""
+    return _OBS_FOLD_RE.sub(" ", value)
+
+
+def _response_header_values(resp: object, name: str) -> list[str]:
+    headers = getattr(resp, "headers", None)
+    get_all = getattr(headers, "get_all", None) if headers is not None else None
+    if callable(get_all):
+        values = get_all(name)
+        if values is not None:
+            return [_unfold_header_value(str(value)) for value in values]
+    getheader = getattr(resp, "getheader", None)
+    if not callable(getheader):
+        return []
+    value = getheader(name)
+    return [] if value is None or value == "" else [_unfold_header_value(value)]
+
+
+def _response_status(resp: object) -> int:
+    status = getattr(resp, "status", 200)
+    return status if isinstance(status, int) and not isinstance(status, bool) else 200
+
+
+def _validate_content_length_headers(resp: object) -> None:
+    """Reject invalid/conflicting Content-Length and restore its wire meaning."""
+    status = _response_status(resp)
+    if 100 <= status < 200 or status in (204, 304):
+        return
+    if _response_header_values(resp, "Transfer-Encoding"):
+        return
+    values: list[str] = []
+    for line in _response_header_values(resp, "Content-Length"):
+        values.extend(piece.strip(" \t") for piece in line.split(","))
+    if not values:
+        return
+    valid = all(
+        value != "" and all("0" <= ch <= "9" for ch in value) for value in values
+    )
+    normalized = [value.lstrip("0") or "0" for value in values] if valid else []
+    first = normalized[0] if normalized else ""
+    if not normalized or any(value != first for value in normalized[1:]):
+        raise _ResponseProtocolError(
+            "response has invalid or conflicting Content-Length headers"
+        )
+    cap_text = str(_MAX_RESPONSE + 1)
+    if len(first) > len(cap_text) or (len(first) == len(cap_text) and first > cap_text):
+        cast(Any, resp).length = _MAX_RESPONSE + 1
+    else:
+        cast(Any, resp).length = int(first)
+
+
+_TRANSFER_CODING_TOKEN_RE = re.compile(r"\A[!#$%&'*+.^_`|~0-9A-Za-z-]+\Z")
+
+
+def _transfer_encoding_entries(resp: object) -> list[tuple[str, bool, bool]]:
+    entries: list[tuple[str, bool, bool]] = []
+    for line in _response_header_values(resp, "Transfer-Encoding"):
+        for piece in line.split(","):
+            item = piece.strip(" \t")
+            if not item:
+                continue
+            name_part, separator, _parameters = item.partition(";")
+            name = name_part.strip(" \t").casefold()
+            entries.append((name, bool(separator), bool(_TRANSFER_CODING_TOKEN_RE.fullmatch(name))))
+    return entries
+
+
+def _validate_transfer_encoding(resp: object) -> bool:
+    """Interpret Transfer-Encoding once instead of stdlib's exact-first-line test."""
+    status = _response_status(resp)
+    if 100 <= status < 200 or status in (204, 304):
+        return False
+    if not _response_header_values(resp, "Transfer-Encoding"):
+        return False
+    entries = _transfer_encoding_entries(resp)
+    if not entries:
+        raise _ResponseProtocolError("response has empty Transfer-Encoding")
+    if any(not valid_token for _name, _has_parameters, valid_token in entries):
+        raise _ResponseProtocolError("response has invalid Transfer-Encoding")
+    if len(entries) == 1 and entries[0] == ("chunked", False, True):
+        return True
+    if any(name == "chunked" and has_parameters for name, has_parameters, _valid in entries):
+        raise _ResponseProtocolError(
+            "response has parameterized chunked Transfer-Encoding"
+        )
+    if all(name == "chunked" for name, _has_parameters, _valid in entries):
+        raise _ResponseProtocolError("response repeats the chunked transfer coding")
+    names = ", ".join(name for name, _has_parameters, _valid in entries)
+    raise _ResponseProtocolError(f"unsupported Transfer-Encoding: {names}")
+
+
+def _validate_response_framing(resp: object) -> None:
+    """Validate framing headers before any body byte is interpreted."""
+    transfer_chunked = _validate_transfer_encoding(resp)
+    if transfer_chunked:
+        target = cast(Any, resp)
+        target.chunked = True
+        target.chunk_left = None
+        target.length = None
+    else:
+        _validate_content_length_headers(resp)
+
+
+def _remaining_length(resp: object) -> int:
+    length = getattr(resp, "length", None)
+    return length if isinstance(length, int) and length > 0 else 0
 
 
 class LLMError(Exception):
@@ -220,13 +475,19 @@ class LLMClient:
                 headers=self._headers,
                 method="POST",
             )
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with _urlopen(req, timeout=timeout) as resp:
+                _validate_response_framing(resp)
                 # Read one byte beyond the limit so len > _MAX_RESPONSE is the correct
                 # truncation signal — len == _MAX_RESPONSE means the response fit exactly
                 # (no truncation), which was wrongly rejected by the previous == check.
                 raw = resp.read(_MAX_RESPONSE + 1)
                 if len(raw) > _MAX_RESPONSE:
                     raise LLMError("SYSTEM_LLM_BAD_RESPONSE", "response exceeded 32 MB size limit")
+                if _remaining_length(resp):
+                    raise LLMError(
+                        "SYSTEM_LLM_BAD_RESPONSE",
+                        "response body ended before its Content-Length",
+                    )
                 return json.loads(raw.decode("utf-8", errors="replace"))
         except urllib.error.HTTPError as exc:
             detail = exc.read(300).decode("utf-8", errors="replace")
@@ -245,6 +506,10 @@ class LLMClient:
             # decoder's recursion budget — it is not a service-availability
             # error and must not escape uncoded.
             raise LLMError("SYSTEM_LLM_BAD_RESPONSE", f"invalid JSON from {path}") from exc
+        except _ResponseProtocolError as exc:
+            raise LLMError(
+                "SYSTEM_LLM_BAD_RESPONSE", f"malformed HTTP response from {path}: {exc}"
+            ) from exc
         except (OSError, ValueError, http.client.HTTPException) as exc:
             # urllib wraps socket.timeout in URLError(reason=TimeoutError(...));
             # bare TimeoutError also has no .reason, so fall back to exc itself.
@@ -279,7 +544,8 @@ class LLMClient:
             req = urllib.request.Request(
                 f"{self.base_url}/models", headers=self._headers
             )
-            with urllib.request.urlopen(req, timeout=HEALTH_TIMEOUT_SEC) as resp:
+            with _urlopen(req, timeout=HEALTH_TIMEOUT_SEC) as resp:
+                _validate_response_framing(resp)
                 # Check Content-Type to distinguish LLM API servers (application/json)
                 # from plain HTTP servers (text/html) that also return HTTP 200 on any
                 # path.  Without this check, available() returned True for nginx/http.server,
@@ -342,7 +608,8 @@ class LLMClient:
                 headers=self._headers,
                 method="POST",
             )
-            with urllib.request.urlopen(req, timeout=CHAT_TIMEOUT_SEC) as resp:
+            with _urlopen(req, timeout=CHAT_TIMEOUT_SEC) as resp:
+                _validate_response_framing(resp)
                 for raw in resp:
                     total_bytes += len(raw)
                     if total_bytes > _MAX_RESPONSE:
@@ -409,8 +676,17 @@ class LLMClient:
                         delta = _strip_surrogates(delta)
                         if delta:
                             yield delta
+                if _remaining_length(resp):
+                    raise LLMError(
+                        "SYSTEM_LLM_BAD_RESPONSE",
+                        "stream body ended before its Content-Length",
+                    )
         except urllib.error.HTTPError as exc:
             raise LLMError("SYSTEM_LLM_HTTP_ERROR", f"HTTP {exc.code} (stream)") from exc
+        except _ResponseProtocolError as exc:
+            raise LLMError(
+                "SYSTEM_LLM_BAD_RESPONSE", f"malformed HTTP stream response: {exc}"
+            ) from exc
         except (OSError, ValueError, http.client.HTTPException) as exc:
             # http.client.HTTPException covers IncompleteRead raised when the TCP
             # connection is dropped before the SSE stream sends data: [DONE].
