@@ -192,14 +192,18 @@ def fetch_with_raw_location(
 
 
 def raw_http_response(
-    headers: tuple[tuple[bytes, bytes], ...], body: bytes, *, declare_length: bool = True
+    headers: tuple[tuple[bytes, bytes], ...],
+    body: bytes,
+    *,
+    declare_length: bool = True,
+    eol: bytes = b"\r\n",
 ) -> bytes:
     """Build a minimal HTTP/1.1 200 response with exact header lines."""
     return (
-        b"HTTP/1.1 200 OK\r\n"
-        + b"".join(name + b": " + value + b"\r\n" for name, value in headers)
-        + (b"Content-Length: " + str(len(body)).encode() + b"\r\n" if declare_length else b"")
-        + b"Connection: close\r\n\r\n"
+        b"HTTP/1.1 200 OK" + eol
+        + b"".join(name + b": " + value + eol for name, value in headers)
+        + (b"Content-Length: " + str(len(body)).encode() + eol if declare_length else b"")
+        + b"Connection: close" + eol + eol
         + body
     )
 
@@ -4595,6 +4599,40 @@ class TestIngest(unittest.TestCase):
         self.assertEqual(len(requests), 2)
         self.assertIn(b"GET /target HTTP/1.1", requests[1])
 
+    def test_fetch_url_redirect_lf_folded_padding_and_interior_ws(self) -> None:
+        """Location uses the same LF-fold unfolding as every other response field."""
+        import shoin.ingest as ing
+
+        def response_factory(port: int, location: bytes) -> tuple[bytes, bytes]:
+            redirect = (
+                b"HTTP/1.1 302 Found\n"
+                + b"Location: " + location + b"\n"
+                + b"Content-Length: 0\nConnection: close\n\n"
+            )
+            success = raw_http_response(
+                ((b"Content-Type", b"text/plain"),), b"ok", eol=b"\n"
+            )
+            return redirect, success
+
+        outcome, requests, _validated, port = fetch_with_raw_responses(
+            lambda p: response_factory(p, b"/target\n "), ing.fetch_url
+        )
+        kind, result = outcome
+        self.assertEqual(kind, "success")
+        _body, _ctype, final = result
+        self.assertEqual(final, f"http://example.com:{port}/target")
+        self.assertEqual(len(requests), 2)
+        self.assertIn(b"GET /target HTTP/1.1", requests[1])
+
+        outcome, requests, _validated, _port = fetch_with_raw_responses(
+            lambda p: response_factory(p, b"/tar\n get"), ing.fetch_url
+        )
+        kind, result = outcome
+        self.assertEqual(kind, "error")
+        self.assertIsInstance(result, IngestError)
+        self.assertEqual(result.code, "INGEST_FETCH_FAILED")
+        self.assertEqual(len(requests), 1)
+
     def test_fetch_url_redirect_embedded_ascii_whitespace_or_control_is_contained(self) -> None:
         """URI-invalid ASCII whitespace/controls must not be silently erased.
 
@@ -4931,6 +4969,112 @@ class TestIngest(unittest.TestCase):
                 self.assertEqual(kind, "success")
                 self.assertEqual(result.text, body.decode())
                 self.assertEqual(len(requests), 1)
+
+    def test_extract_url_lf_only_response_positive_control(self) -> None:
+        """A recipient that accepts LF line terminators frames ordinary fields exactly."""
+        import shoin.ingest as ing
+
+        body = b"abcdefghij plaintext body long enough"
+        response = raw_http_response(
+            ((b"Content-Type", b"text/plain"),), body, eol=b"\n"
+        )
+        outcome, requests, _validated, _port = fetch_with_raw_responses(
+            lambda _port: (response,), ing.extract_url
+        )
+        kind, result = outcome
+        self.assertEqual(kind, "success")
+        self.assertEqual(result.text, body.decode())
+        self.assertEqual(len(requests), 1)
+
+    def test_extract_url_lf_folded_content_length_keeps_wire_meaning(self) -> None:
+        """LF continuation padding is the same field padding when LF is accepted."""
+        import shoin.ingest as ing
+
+        body = b"abcdefghij plaintext body long enough"
+        length = str(len(body)).encode()
+        for value in (length + b"\n ", length + b"\n \n\t"):
+            with self.subTest(value=value):
+                response = raw_http_response(
+                    (
+                        (b"Content-Type", b"text/plain"),
+                        (b"Content-Length", value),
+                    ),
+                    body,
+                    declare_length=False,
+                    eol=b"\n",
+                )
+                outcome, requests, _validated, _port = fetch_with_raw_responses(
+                    lambda _port, response=response: (response,), ing.extract_url
+                )
+                kind, result = outcome
+                self.assertEqual(kind, "success")
+                self.assertEqual(result.text, body.decode())
+                self.assertEqual(len(requests), 1)
+
+        folded_digit = length[:1] + b"\n " + length[1:]
+        response = raw_http_response(
+            (
+                (b"Content-Type", b"text/plain"),
+                (b"Content-Length", folded_digit),
+            ),
+            body,
+            declare_length=False,
+            eol=b"\n",
+        )
+        outcome, requests, _validated, _port = fetch_with_raw_responses(
+            lambda _port: (response,), ing.extract_url
+        )
+        kind, result = outcome
+        self.assertEqual(kind, "error")
+        self.assertIsInstance(result, IngestError)
+        self.assertEqual(result.code, "INGEST_FETCH_FAILED")
+        self.assertEqual(len(requests), 1)
+
+    def test_extract_url_lf_folded_transfer_encoding_keeps_wire_meaning(self) -> None:
+        """An LF-folded chunked list surface is the same ordered transfer coding."""
+        import shoin.ingest as ing
+
+        body = b"abcdefghij plaintext body long enough"
+        wire_body = chunked_http_body((body[:5], body[5:]))
+        for value in (b"chunked\n ", b"chunked\n\t"):
+            with self.subTest(value=value):
+                response = raw_http_response(
+                    (
+                        (b"Content-Type", b"text/plain"),
+                        (b"Transfer-Encoding", value),
+                    ),
+                    wire_body,
+                    declare_length=False,
+                    eol=b"\n",
+                )
+                outcome, requests, _validated, _port = fetch_with_raw_responses(
+                    lambda _port, response=response: (response,), ing.extract_url
+                )
+                kind, result = outcome
+                self.assertEqual(kind, "success")
+                self.assertEqual(result.text, body.decode())
+                self.assertEqual(len(requests), 1)
+
+    def test_extract_url_lf_folded_duplicate_content_type_keeps_wire_meaning(self) -> None:
+        """A redundant Content-Type remains redundant when its fold uses LF."""
+        import shoin.ingest as ing
+
+        body = b"abcdefghij plaintext body long enough"
+        response = raw_http_response(
+            (
+                (b"Content-Type", b"text/plain; charset=utf-8"),
+                (b"Content-Type", b"text/plain;\n charset=utf-8"),
+            ),
+            body,
+            eol=b"\n",
+        )
+        outcome, requests, _validated, _port = fetch_with_raw_responses(
+            lambda _port: (response,), ing.extract_url
+        )
+        kind, result = outcome
+        self.assertEqual(kind, "success")
+        self.assertEqual(result.text, body.decode())
+        self.assertEqual(len(requests), 1)
 
     def test_extract_url_obs_folded_content_type_charset_positive_control(self) -> None:
         """Folding at parameter whitespace preserves the declared charset."""
