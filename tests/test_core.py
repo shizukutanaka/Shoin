@@ -432,6 +432,129 @@ def llm_with_proxy_redirect(operation, *, target_uses_proxy: bool = False):
     return outcome, proxy_requests, target_requests
 
 
+class _PassthroughTLSContext:
+    """TLS-context test double: CONNECT parsing is finished before TLS begins.
+
+    The proxy-tunnel probes only exercise bytes up to the tunnel-establishment
+    decision. Returning the socket unchanged keeps that decision on real HTTP
+    parsing code while avoiding certificate generation in the unit suite.
+    """
+
+    def wrap_socket(self, sock: socket.socket, server_hostname: str | None = None) -> socket.socket:
+        return sock
+
+
+def llm_with_connect_response(
+    connect_response: bytes,
+    operation,
+    *,
+    complete_tunnel: bool = False,
+):
+    """Run one HTTPS LLM operation through a loopback CONNECT proxy.
+
+    The fake proxy records the CONNECT request, answers with exact bytes, and
+    half-closes its write side after malformed answers. Bytes arriving after
+    that EOF are direct evidence that the incomplete answer was accepted as a
+    tunnel. For the positive control the fake TLS context passes the same
+    socket through plaintext, letting the proxy consume the origin request and
+    answer it without certificate fixtures.
+    """
+    listener = socket.socket()
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    listener.settimeout(0.05)
+    port = listener.getsockname()[1]
+    connect_requests: list[bytes] = []
+    origin_requests: list[bytes] = []
+    post_connect = bytearray()
+    stop = threading.Event()
+
+    body = json.dumps(
+        {"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]},
+        separators=(",", ":"),
+    ).encode()
+    origin_response = (
+        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+        b"Content-Length: " + str(len(body)).encode()
+        + b"\r\nConnection: close\r\n\r\n" + body
+    )
+
+    def serve() -> None:
+        with listener:
+            while not stop.is_set():
+                try:
+                    conn, _addr = listener.accept()
+                except TimeoutError:
+                    continue
+                except OSError:
+                    return
+                with conn:
+                    conn.settimeout(1)
+                    connect_requests.append(read_raw_http_request(conn))
+                    try:
+                        conn.sendall(connect_response)
+                    except (BrokenPipeError, ConnectionResetError):
+                        return
+                    if complete_tunnel:
+                        origin_requests.append(read_raw_http_request(conn))
+                        try:
+                            conn.sendall(origin_response)
+                        except (BrokenPipeError, ConnectionResetError):
+                            pass
+                        return
+                    try:
+                        conn.shutdown(socket.SHUT_WR)
+                    except OSError:
+                        return
+                    try:
+                        piece = conn.recv(4096)
+                        if piece:
+                            post_connect.extend(piece)
+                    except (TimeoutError, ConnectionResetError):
+                        pass
+                    return
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+
+    import io
+
+    import shoin.llm as llm
+
+    https_handler = llm._LLMHTTPSHandler()
+    https_handler._context = _PassthroughTLSContext()
+    proxies = {
+        "http": f"http://127.0.0.1:{port}",
+        "https": f"http://127.0.0.1:{port}",
+    }
+    opener = llm.urllib.request.build_opener(
+        llm._LLMHTTPRedirectHandler(),
+        llm._LLMHTTPHandler(),
+        https_handler,
+        llm.urllib.request.ProxyHandler(proxies),
+    )
+    try:
+        with (
+            patch.object(llm.urllib.request, "proxy_bypass", lambda host: False),
+            patch.object(llm, "_LLM_OPENER", opener),
+            patch("sys.stderr", io.StringIO()),
+        ):
+            client = llm.LLMClient(base_url="https://example.test/v1")
+            client.retries = 0
+            try:
+                outcome = ("success", operation(client))
+            except Exception as exc:  # inspect the exact product failure shape
+                outcome = ("error", exc)
+    finally:
+        stop.set()
+        thread.join(1)
+        if thread.is_alive():
+            listener.close()
+            thread.join(1)
+    return outcome, connect_requests, bytes(post_connect), origin_requests
+
+
 def llm_with_raw_response_close_observation(response: bytes, operation):
     """Run one LLM operation and observe client-side close from the server.
 
@@ -13298,6 +13421,78 @@ class TestLLMClient(unittest.TestCase):
                         self.assertIsInstance(result, LLMError)
                         self.assertEqual(result.code, "SYSTEM_LLM_BAD_RESPONSE")
                         self.assertIn("truncated response header", str(result))
+
+    def test_llm_connect_eof_before_header_end_is_not_tunnel_success(self) -> None:
+        """EOF inside a CONNECT response head is not its terminating empty line."""
+        status = b"HTTP/1.1 200 Connection Established\r\n"
+        shapes = (
+            ("mid-status", b"HTTP/1.1 200 Conn"),
+            ("status-only", status),
+            ("mid-header", status + b"X-Test: abc"),
+            ("after-header-line", status + b"X-Test: abc\r\n"),
+        )
+        for label, response in shapes:
+            with self.subTest(label=label):
+                outcome, connect_requests, post_connect, origin_requests = (
+                    llm_with_connect_response(
+                        response,
+                        lambda client: client.chat([{"role": "user", "content": "hi"}]),
+                    )
+                )
+                kind, result = outcome
+                self.assertEqual(kind, "error")
+                self.assertIsInstance(result, LLMError)
+                self.assertEqual(result.code, "SYSTEM_LLM_BAD_RESPONSE")
+                self.assertIn("truncated response header", str(result))
+                self.assertEqual(len(connect_requests), 1)
+                self.assertTrue(connect_requests[0].startswith(b"CONNECT example.test:443 "))
+                self.assertEqual(
+                    post_connect,
+                    b"",
+                    "an incomplete CONNECT answer must not be treated as a tunnel",
+                )
+                self.assertEqual(origin_requests, [])
+
+    def test_llm_connect_complete_200_positive_control(self) -> None:
+        """A complete CONNECT 200 still establishes the tunnel and reaches the origin."""
+        outcome, connect_requests, post_connect, origin_requests = llm_with_connect_response(
+            b"HTTP/1.1 200 Connection Established\r\n\r\n",
+            lambda client: client.chat([{"role": "user", "content": "hi"}]),
+            complete_tunnel=True,
+        )
+        self.assertEqual(outcome, ("success", "ok"))
+        self.assertEqual(len(connect_requests), 1)
+        self.assertTrue(connect_requests[0].startswith(b"CONNECT example.test:443 "))
+        self.assertEqual(post_connect, b"")
+        self.assertEqual(len(origin_requests), 1)
+        self.assertTrue(origin_requests[0].startswith(b"POST /v1/chat/completions "))
+
+    def test_llm_connect_explicit_non_200_rejections_are_unchanged(self) -> None:
+        """Complete non-200 CONNECT answers remain explicit transport rejections."""
+        shapes = (
+            ("407", b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n"),
+            (
+                "1xx-then-200",
+                b"HTTP/1.1 100 Continue\r\n\r\n"
+                b"HTTP/1.1 200 Connection Established\r\n\r\n",
+            ),
+        )
+        for label, response in shapes:
+            with self.subTest(label=label):
+                outcome, connect_requests, post_connect, origin_requests = (
+                    llm_with_connect_response(
+                        response,
+                        lambda client: client.chat([{"role": "user", "content": "hi"}]),
+                    )
+                )
+                kind, result = outcome
+                self.assertEqual(kind, "error")
+                self.assertIsInstance(result, LLMError)
+                self.assertEqual(result.code, "SYSTEM_SERVICE_UNAVAILABLE")
+                self.assertIn("Tunnel connection failed", str(result))
+                self.assertEqual(len(connect_requests), 1)
+                self.assertEqual(post_connect, b"")
+                self.assertEqual(origin_requests, [])
 
     def test_chat_stream_close_delimited_empty_body_positive_control(self) -> None:
         """EOF after the complete empty line remains the stream transport end."""
