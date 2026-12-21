@@ -487,3 +487,12 @@ notebook 個別 override は `notebooks.settings`（`Store.update_notebook_setti
 | 「音声が出ない」 | serve の `--piper-model` / `--voicevox-speaker`、`cur.audio_enabled`、`_h_studio_audio()` |
 | 「復元できない」 | `Store.trash_restore()` / trash item kind / `GET /api/trash` |
 | 「暗号化 DB で UI が起きない」 | 仕様どおり。`serve` は encrypted DB を拒否。CLI で `open_encrypted()` |
+
+## 確かめ方 (Verification)
+
+```sh
+cd <repo>
+~/workspace/tmp-work/venv-shoin/bin/python -m unittest discover -s tests
+```
+
+Measured (2026-12-22, on main 0f6f8bf): **1918 tests, OK (skipped=9)**. Use the venv python and unittest, not pytest. The ingest verification paths are described in §4; header-grammar behavior is pinned by tests/test_core.py and tests/test_html_import.py.
