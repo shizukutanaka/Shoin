@@ -402,13 +402,54 @@ class _Handler(BaseHTTPRequestHandler):
                 file=sys.stderr,
             )
 
+    def _request_content_length(self) -> int:
+        """Return the one unambiguous Content-Length, or reject bad framing.
+
+        BaseHTTPRequestHandler does not decode request transfer codings, and
+        headers.get("Content-Length") silently selects the first repetition.
+        Interpreting either shape here would make the bytes treated as the
+        body differ from the single wire framing (or invent one where the
+        wire has none). Repeated identical field lines are redundant but
+        unambiguous, so they keep the acceptance they already had; conflicts,
+        comma-combined values (never previously a length here), and any
+        Transfer-Encoding are refused instead. Transfer-coding decoding would
+        be new acceptance behavior, so containment is an explicit coded error.
+        """
+        if self.headers.get("Transfer-Encoding") is not None:
+            self.close_connection = True  # the unread coded bytes are not a next request
+            raise StoreError(
+                "VALIDATION_FIELD_FORMAT_INVALID",
+                "unsupported Transfer-Encoding in request",
+            )
+        values = [
+            line.strip(" \t") for line in self.headers.get_all("Content-Length") or []
+        ]
+        if not values:
+            return 0
+        valid = all(
+            value != "" and all("0" <= ch <= "9" for ch in value) for value in values
+        )
+        normalized = [value.lstrip("0") or "0" for value in values] if valid else []
+        first = normalized[0] if normalized else ""
+        if not normalized or any(value != first for value in normalized[1:]):
+            self.close_connection = True  # the undelimited bytes are not a next request
+            raise StoreError(
+                "VALIDATION_FIELD_FORMAT_INVALID",
+                "invalid or conflicting Content-Length headers",
+            )
+        # Parse with a ceiling: request headers may legally carry a digit run
+        # longer than Python's int-conversion digit limit, while every value
+        # above the drain ceiling is operationally identical here.
+        ceiling = MAX_UPLOAD_BYTES + 65536 + 1
+        n = 0
+        for ch in first:
+            n = n * 10 + ord(ch) - ord("0")
+            if n >= ceiling:
+                return ceiling
+        return n
+
     def _read_json(self) -> Json:
-        try:
-            n = int(self.headers.get("Content-Length") or 0)
-        except ValueError:
-            n = 0
-        if n < 0:
-            raise StoreError("VALIDATION_FIELD_FORMAT_INVALID", "invalid Content-Length")
+        n = self._request_content_length()
         if n > MAX_UPLOAD_BYTES:
             self._drain(n)  # consume (bounded) so the error response reaches the client
             raise IngestError("INGEST_FILE_TOO_LARGE", "request body too large")
@@ -1181,10 +1222,7 @@ class _Handler(BaseHTTPRequestHandler):
         self, target_id: int, raw_name: str, *, replace: bool = False
     ) -> None:
         suffix = Path(raw_name).suffix.lower() or ".txt"
-        try:
-            n = int(self.headers.get("Content-Length") or 0)
-        except ValueError as exc:
-            raise IngestError("INGEST_EMPTY", "invalid Content-Length header") from exc
+        n = self._request_content_length()
         if n <= 0:
             raise IngestError("INGEST_EMPTY", "empty upload")
         if n > MAX_UPLOAD_BYTES:
