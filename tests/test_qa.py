@@ -445,6 +445,35 @@ class TestAsk(unittest.TestCase):
             self.assertIn(passage, answer.report["source_excerpts"]["S1"])
             self.assertEqual(answer.report["invalid"], [])
 
+    def test_equivalent_query_spellings_keep_original_passage_in_answer_evidence(self) -> None:
+        prefix = "夜間当番は巡回前に、受付で鍵と記録簿を受け取ってください。" * 6
+        cases = (("データロガー", "ﾃﾞｰﾀﾛｶﾞｰ"), ("ﾃﾞｰﾀﾛｶﾞｰ", "データロガー"), ("UPS", "ＵＰＳ"))
+        for query, spelling in cases:
+            with self.subTest(query=query, spelling=spelling), Store(":memory:") as store:
+                nb = store.create_notebook("夜間設備引継ぎ").id
+                store.update_notebook_settings(nb, {"source_text_tokens": 64})
+                source = store.add_source(nb, "txt", "備品表", "備品表.txt", "test")
+                passage = f"{spelling}の予備機は北棟にあります。"
+                document = f"{prefix}\n\n{passage}"
+                ids = store.add_chunks(source.id, [document])
+
+                llm = FakeLLM()
+                result = ask(store, llm, nb, query, persist=False)
+                body = result.report["source_excerpts"]["S1"]
+                self.assertIn(passage, body)
+                self.assertLessEqual(estimate_tokens(body), 64)
+                self.assertIn(body, llm.chat_calls[0][-1]["content"])
+                self.assertEqual(result.report["source_chunk_ids"]["S1"], ids)
+
+                offline = ask(store, FakeLLM(chat_error=True), nb, query, persist=False)
+                self.assertTrue(offline.degraded)
+                self.assertEqual(offline.report["source_chunk_ids"]["S1"], ids)
+                _, snippet = offline.text.split("[S1] …", 1)
+                self.assertIn(passage, snippet)
+                self.assertIn(snippet, document)
+                self.assertLessEqual(len(snippet), 120)
+                self.assertEqual(offline.report["source_excerpts"]["S1"], snippet)
+
     def test_degraded_response_citations_extract_correctly(self) -> None:
         """Degraded response text must use valid [S#] numbers so citations extract properly.
 
