@@ -2107,8 +2107,8 @@ class Store:
     def duplicate_notebook(self, notebook_id: int, name: str | None = None) -> Notebook:
         """Full-fidelity fork of a notebook in one transaction (v0.2.645).
 
-        Sources, chunks (embedding BLOBs verbatim — the same embed model
-        produced them, so they stay valid), notes, studio outputs and
+        Sources and their revisions, chunks (embedding BLOBs verbatim —
+        the same embed model produced them), notes, studio outputs and
         messages are all copied. The FTS triggers re-index new chunks on
         INSERT, and the questions cache is keyed on source ids so nothing
         bleeds across the fork. Child rows keep their original timestamps
@@ -2160,6 +2160,7 @@ class Store:
             )
             new_id = int(cur.lastrowid or 0)
             id_map: dict[int, int] = {}
+            current_revisions: dict[int, int] = {}
             for row in self.conn.execute(
                 "SELECT * FROM sources WHERE notebook_id=? ORDER BY id",
                 (notebook_id,),
@@ -2167,12 +2168,26 @@ class Store:
                 cur = self.conn.execute(
                     "INSERT INTO sources"
                     "(notebook_id, kind, title, origin, sha256, added_at, weight,"
-                    " meta) VALUES (?,?,?,?,?,?,?,?)",
+                    " meta, content_rev) VALUES (?,?,?,?,?,?,?,?,?)",
                     (new_id, row["kind"], row["title"], row["origin"],
                      row["sha256"], row["added_at"], float(row["weight"]),
-                     row["meta"]),
+                     row["meta"], row["content_rev"]),
                 )
-                id_map[int(row["id"])] = int(cur.lastrowid or 0)
+                source_id = int(row["id"])
+                id_map[source_id] = int(cur.lastrowid or 0)
+                current_revisions[source_id] = int(row["content_rev"])
+            self.conn.executemany(
+                "INSERT INTO source_history(source_id, rev, id, seq, context, text)"
+                " SELECT ?, rev, id, seq, context, text FROM source_history WHERE source_id=?",
+                ((new_sid, old_sid) for old_sid, new_sid in id_map.items()),
+            )
+            archived: dict[tuple[int, int], set[int]] = {}
+            for row in self.conn.execute(
+                "SELECT h.source_id, h.rev, h.id FROM source_history h"
+                " JOIN sources s ON s.id=h.source_id WHERE s.notebook_id=?",
+                (notebook_id,),
+            ):
+                archived.setdefault((row["source_id"], row["rev"]), set()).add(row["id"])
             chunk_id_map: dict[int, int] = {}
             for row in self.conn.execute(
                 "SELECT c.id, c.source_id, c.seq, c.text, c.context,"
@@ -2211,7 +2226,8 @@ class Store:
                     (
                         new_id, row["kind"], row["body"],
                         _remap_report_source_ids(
-                            row["citation_report"], id_map, chunk_id_map
+                            row["citation_report"], id_map, chunk_id_map,
+                            archived, current_revisions,
                         ),
                         row["created_at"],
                     ),
@@ -2226,7 +2242,8 @@ class Store:
                     (
                         new_id, row["role"], row["body"],
                         _remap_report_source_ids(
-                            row["citation_report"], id_map, chunk_id_map
+                            row["citation_report"], id_map, chunk_id_map,
+                            archived, current_revisions,
                         ),
                         row["created_at"],
                     ),
