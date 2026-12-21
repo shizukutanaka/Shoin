@@ -939,7 +939,7 @@ function renderGlobalSearchHits(list, hits, close){
     const preview = el("button", "search-preview");
     preview.type = "button";
     preview.append(el("strong", null, hit.title), el("span", "muted", hit.notebook),
-      el("span", "search-snippet", hit.text));
+      el("span", "search-snippet", hit.snippet ?? hit.text));
     preview.onclick = () => {
       close();
       showSource(hit.source_id, hit.title, hit.text, hit.section);

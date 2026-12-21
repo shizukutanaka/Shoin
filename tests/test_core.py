@@ -16207,6 +16207,32 @@ class TestCLI(unittest.TestCase):
 
             os.unlink(db_file)
 
+    def test_cli_search_preview_shows_the_matching_passage(self) -> None:
+        import io
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+
+        from shoin.cli import main
+        from tests.test_qa import FakeLLM
+
+        passage = "ﾃﾞｰﾀﾛｶﾞｰの予備機は北棟にあります。"
+        document = "当番は巡回前に受付で鍵と記録簿を受け取ってください。" * 7 + passage
+        with TemporaryDirectory() as tmp:
+            db = str(Path(tmp) / "notebooks.db")
+            with Store(db) as store:
+                nb = store.create_notebook("夜間設備引継ぎ").id
+                src = store.add_source(nb, "txt", "設備引継ぎ.txt", "local", "test")
+                store.add_chunks(src.id, [document])
+            out = io.StringIO()
+            with patch("sys.stdout", out):
+                rc = main(["--db", db, "search", "データロガー"], llm=FakeLLM(chat_error=True))
+        self.assertEqual(rc, 0)
+        preview = out.getvalue().split(": ", 1)[1].rstrip("\n")
+        self.assertIn(passage, preview)
+        self.assertTrue(preview.startswith("…"))
+        self.assertLessEqual(len(preview), 80)
+        self.assertTrue(document.endswith(preview[1:]))
+
     def test_cli_search_suggests_on_zero_hits(self) -> None:
         """v0.2.650: `shoin search` turns a zero-hit typo into the nearest
         in-corpus spelling (もしかして) instead of a bare empty list."""
