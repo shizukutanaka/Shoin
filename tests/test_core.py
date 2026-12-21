@@ -290,6 +290,92 @@ def llm_with_raw_response(response: bytes, operation):
     return outcome, requests
 
 
+def llm_with_raw_response_close_observation(response: bytes, operation):
+    """Run one LLM operation and observe client-side close from the server.
+
+    The exact-wire response advertises keep-alive and the server deliberately
+    stays open after sending it. EOF or a reset during the bounded observation
+    window therefore means the client closed its response handle; a timeout
+    means the handle is still holding the connection open. The operation's
+    exception object is retained in `outcome` while that observation runs, so
+    exception chaining cannot hide an unclosed handle behind later garbage
+    collection.
+    """
+    listener = socket.socket()
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    listener.settimeout(1)
+    port = listener.getsockname()[1]
+    requests: list[bytes] = []
+    observations: list[str] = []
+
+    def serve() -> None:
+        with listener:
+            try:
+                conn, _addr = listener.accept()
+            except OSError:
+                return
+            with conn:
+                conn.settimeout(2)
+                data = b""
+                try:
+                    while b"\r\n\r\n" not in data and len(data) < 65536:
+                        piece = conn.recv(4096)
+                        if not piece:
+                            break
+                        data += piece
+                    head, separator, rest = data.partition(b"\r\n\r\n")
+                    if separator:
+                        want = 0
+                        for line in head.split(b"\r\n")[1:]:
+                            if line.lower().startswith(b"content-length:"):
+                                want = int(line.split(b":", 1)[1].strip())
+                        while len(rest) < want:
+                            piece = conn.recv(4096)
+                            if not piece:
+                                break
+                            rest += piece
+                        data = head + separator + rest
+                except OSError:
+                    pass
+                requests.append(data)
+                try:
+                    conn.sendall(response)
+                except (BrokenPipeError, ConnectionResetError):
+                    return
+                conn.settimeout(0.5)
+                try:
+                    extra = conn.recv(1)
+                    observations.append(
+                        "eof-client-closed" if extra == b"" else "unexpected-client-byte"
+                    )
+                except TimeoutError:
+                    observations.append("timeout-still-open")
+                except ConnectionResetError:
+                    observations.append("reset-client-closed")
+                except OSError:
+                    observations.append("socket-error")
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    from shoin.llm import LLMClient
+
+    client = LLMClient(base_url=f"http://127.0.0.1:{port}/v1")
+    client.retries = 0
+    try:
+        try:
+            outcome = ("success", operation(client))
+        except Exception as exc:  # inspect the exact product failure shape
+            outcome = ("error", exc)
+    finally:
+        thread.join(2)
+        if thread.is_alive():
+            listener.close()
+            thread.join(1)
+    return outcome, requests, observations[0] if observations else "not-observed"
+
+
 class _RacyConn:
     """sqlite3.Connection proxy that injects one concurrent write (or failure)
     the first time a statement containing `trigger` executes — a deterministic
@@ -13190,6 +13276,38 @@ class TestLLMClient(unittest.TestCase):
         self.assertIsInstance(result, LLMError)
         self.assertEqual(result.code, "SYSTEM_LLM_BAD_RESPONSE")
         self.assertIn("chunked transfer coding", str(result))
+
+    def test_chat_stream_http_error_closes_response_before_error_survives(self) -> None:
+        """An HTTP-error stream response must not stay open through exception chaining.
+
+        chat_stream() raises LLMError from urllib's HTTPError. The cause keeps
+        the response object reachable for as long as the propagated error (or
+        a log/traceback of it) survives. Before containment nothing closed that
+        response: with the error object still live, a keep-alive loopback
+        server observed the connection as open until it timed out.
+        """
+        body = b'{"error":"unavailable"}' + b"x" * 1024
+        response = (
+            b"HTTP/1.1 503 Service Unavailable\r\n"
+            b"Content-Type: application/json\r\n"
+            b"Content-Length: " + str(len(body)).encode() + b"\r\n"
+            b"Connection: keep-alive\r\n\r\n"
+            + body
+        )
+        outcome, requests, observation = llm_with_raw_response_close_observation(
+            response,
+            lambda client: list(client.chat_stream([{"role": "user", "content": "hi"}])),
+        )
+        kind, result = outcome
+        self.assertEqual(kind, "error")
+        self.assertIsInstance(result, LLMError)
+        self.assertEqual(result.code, "SYSTEM_LLM_HTTP_ERROR")
+        self.assertIn(
+            observation,
+            {"eof-client-closed", "reset-client-closed"},
+            "HTTP-error response handle must close even while its LLMError chain survives",
+        )
+        self.assertEqual(len(requests), 1)
 
     def test_available_bare_cr_response_is_false(self) -> None:
         """The health probe treats a malformed response protocol element as down."""
