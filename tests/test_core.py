@@ -20030,7 +20030,7 @@ _DYNAMIC_COMPILE_CATALOG = {
     "citation.py:671", "citation.py:675", "citation.py:687",
     "citation.py:688", "citation.py:725", "citation.py:738",
     "citation.py:1135", "citation.py:1542", "citation.py:1783",
-    "qa.py:270",  # Alternation of escaped query terms with fixed ASCII boundaries.
+    "qa.py:288",  # Escaped query spelling variants with fixed word boundaries.
     # +2 by the v0.2.750 import block (accel / sqlite3).
     "search.py:79",
     # shifted +153 by the v0.2.662 synonym-table block (952 -> 1105);

@@ -33,8 +33,16 @@ from .config import (
 )
 from .llm import LLMError, Message
 from .log import emit, one_line
-from .search import _ASCII_STOPWORDS, Hit, query_terms, retrieve, retrieve_multi, strip_neg_terms
-from .store import Store, StoreError, page_chunk_context
+from .search import (
+    _ASCII_STOPWORDS,
+    Hit,
+    query_terms,
+    retrieve,
+    retrieve_multi,
+    strip_neg_terms,
+    term_variants,
+)
+from .store import Store, StoreError, normalize_search, page_chunk_context
 
 CONTEXT_TOKENS = 2400  # lightweight-LLM friendly context budget: the TOTAL prompt
 # (see CLAUDE.md's "Token-Aware Truncation" breakdown: ~900 system prompt+headers,
@@ -258,15 +266,25 @@ _SYMBOL_RUN = re.compile(r"[^\w\s]{16,}")
 
 
 def _excerpt_terms(query: str) -> re.Pattern[str] | None:
-    terms = set()
-    for term in query_terms(query):
+    words: set[str] = set()
+    grams: set[str] = set()
+    for term in query_terms(normalize_search(strip_neg_terms(query))):
         if term.isascii():
             if term.casefold() not in _ASCII_STOPWORDS and (
                 len(term) >= 2 or term in "0123456789"
             ):
-                terms.add(r"(?<![A-Za-z0-9_])" + re.escape(term) + r"(?![A-Za-z0-9_])")
+                words.add(term)
         elif len(term) >= 2:
-            terms.update(re.escape(term[i : i + 3]) for i in range(max(1, len(term) - 2)))
+            grams.update(term[i : i + 3] for i in range(max(1, len(term) - 2)))
+    terms = {re.escape(variant) for gram in grams for variant in term_variants(gram)}
+    word_chars = "[A-Za-z0-9_Ａ-Ｚａ-ｚ０-９＿]"
+    for word in words:
+        for variant in term_variants(word):
+            escaped = re.escape(variant)
+            if normalize_search(variant).isascii():
+                terms.add(rf"(?<!{word_chars}){escaped}(?!{word_chars})")
+            else:
+                terms.add(escaped)
     return re.compile("|".join(sorted(terms)), re.IGNORECASE) if terms else None
 
 
@@ -938,7 +956,7 @@ def degraded_context(
     lines: list[str] = []
     bodies = context.source_bodies.copy()
     chunk_ids = context.source_chunk_ids.copy()
-    terms = _excerpt_terms(strip_neg_terms(query))
+    terms = _excerpt_terms(query)
     excerpt_chars = 120
     lead_in = excerpt_chars // 5
     for h in context.hits:
