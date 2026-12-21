@@ -4,6 +4,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from shoin.cli import main
 from shoin.ingest import extract_file
@@ -144,6 +145,53 @@ class SourceVersionTest(unittest.TestCase):
             refresh("--reextract")
             with Store(db) as store:
                 self.assertEqual(store.get_source(src.id).content_rev, 1)
+
+    def test_batch_reextract_repairs_local_sources_without_fetching_urls(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = str(root / "index.db")
+            stale = "旧索引の本文"
+            with Store(db) as store:
+                nb = store.create_notebook("設備台帳").id
+                local_ids = {}
+                for name, text in (
+                    ("受付.txt", "夜間の受付は守衛室です。"),
+                    ("保管.txt", "非常用電源は中央倉庫にあります。"),
+                ):
+                    path = root / name
+                    path.write_text(text, encoding="utf-8")
+                    source = store.add_source(nb, "txt", name, str(path), extract_file(path).sha256)
+                    [chunk_id] = store.add_chunks(source.id, [stale])
+                    local_ids[source.id] = (name, text, chunk_id)
+                remote = store.add_source(nb, "url", "Web資料", "https://example.org/", "url")
+                missing = store.add_source(
+                    nb, "txt", "移動済み", str(root / "missing.txt"), "missing",
+                )
+                store.add_chunks(remote.id, ["保存済みのウェブ資料"])
+                store.add_chunks(missing.id, ["保存済みのローカル資料"])
+
+            args = ["--db", db, "source", "refresh-all", str(nb), "--reextract"]
+            with patch("shoin.pipeline.extract_url") as fetch:
+                for status in ("refreshed", "unchanged"):
+                    output = io.StringIO()
+                    with contextlib.redirect_stdout(output):
+                        self.assertEqual(main(args, _NoEmbed()), 0)
+                    for source_id, (name, _, _) in local_ids.items():
+                        self.assertIn(f"[{source_id}] {name}: {status}", output.getvalue())
+                    self.assertIn(f"[{remote.id}] Web資料: skipped", output.getvalue())
+                    self.assertIn(f"[{missing.id}] 移動済み: skipped", output.getvalue())
+                fetch.assert_not_called()
+
+            with Store(db) as store:
+                for source_id, (_, text, chunk_id) in local_ids.items():
+                    self.assertEqual(store.get_source(source_id).content_rev, 1)
+                    self.assertEqual(store.text_chunks_for_source(source_id), [(0, text)])
+                    self.assertEqual(
+                        store.source_revision_rows(source_id, 0, limit=1, offset=0),
+                        [(chunk_id, 0, stale)],
+                    )
+                for source in (remote, missing):
+                    self.assertEqual(store.get_source(source.id).content_rev, 0)
 
     def test_trash_restore_preserves_japanese_revisions_and_saved_citations(self) -> None:
         old = "指定避難先は旧体育館です。"

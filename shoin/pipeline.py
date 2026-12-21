@@ -507,25 +507,23 @@ def source_is_refreshable(src: Source) -> bool:
 
 
 def refresh_all_sources(
-    store: Store, notebook_id: int, llm: ChatBackend | None = None
+    store: Store, notebook_id: int, llm: ChatBackend | None = None, *, reextract: bool = False,
 ) -> list[dict[str, object]]:
     """Refresh every refreshable source in a notebook (v0.2.648 — the batch
     path a cron job or a one-shot UI action needs, product-review #49).
 
     Per-source outcomes are collected, never raised mid-batch: one dead
-    origin must not stop the rest. Statuses — `refreshed` (sha changed),
-    `unchanged` (byte-identical re-read, refresh_source's no-op path),
-    `skipped` (origin no longer readable), `failed` (coded error).
+    origin must not stop the rest. With reextract=True, skip URL sources
+    and re-extract local files even when their bytes have not changed.
     """
     store.get_notebook(notebook_id)  # raises NOTEBOOK_NOT_FOUND if missing
     out: list[dict[str, object]] = []
     for src in store.sources_for_notebook(notebook_id):
-        if not source_is_refreshable(src):
+        if (reextract and is_http_url(src.origin)) or not source_is_refreshable(src):
             out.append({"id": src.id, "title": src.title, "status": "skipped"})
             continue
-        before = src.sha256
         try:
-            res = refresh_source(store, src.id, llm)
+            res = refresh_source(store, src.id, llm, reextract=reextract)
         except (StoreError, IngestError, LLMError) as exc:
             out.append(
                 {
@@ -536,10 +534,13 @@ def refresh_all_sources(
                 }
             )
             continue
+        refreshed = res.source.sha256 != src.sha256 or (
+            reextract and res.source.content_rev != src.content_rev
+        )
         item: dict[str, object] = {
             "id": src.id,
             "title": src.title,
-            "status": "unchanged" if res.source.sha256 == before else "refreshed",
+            "status": "refreshed" if refreshed else "unchanged",
             "n_chunks": res.n_chunks,
             "n_embedded": res.n_embedded,
         }
