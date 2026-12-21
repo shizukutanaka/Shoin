@@ -11,6 +11,7 @@ from collections.abc import Callable, Iterator
 from datetime import date
 from decimal import Decimal, InvalidOperation, localcontext
 from functools import partial
+from itertools import chain
 from xml.etree import ElementTree as ET
 
 from .config import MAX_UPLOAD_BYTES
@@ -377,7 +378,7 @@ def _consume_text_budget(remaining: int, size: int) -> int:
     return remaining
 
 
-def _sheets(pkg: _Package) -> Iterator[str]:
+def _sheets(pkg: _Package) -> Iterator[tuple[str, Iterator[str]]]:
     part = _find_related(_relationships(pkg, ""), "", "officeDocument", required=True)
     workbook = pkg.xml(part)
     ns = _ns(workbook, "workbook",
@@ -390,7 +391,6 @@ def _sheets(pkg: _Package) -> Iterator[str]:
     )
     epoch = (date(1904, 1, 1) if date_1904 else date(1899, 12, 31)).toordinal()
     shared = _find_related(links, part, "sharedStrings")
-    separator = " | "
     strings: list[str] = []
     if shared:
         table = pkg.xml(shared)
@@ -407,40 +407,48 @@ def _sheets(pkg: _Package) -> Iterator[str]:
             chart = pkg.xml(sheet_part)
             if chart.tag != ns + "chartsheet":
                 raise ArchiveError("invalid chart sheet member")
-            yield name
-            yield from _sheet_extras(pkg, sheet_part, chart, ns)
+            yield f"Sheet: {name}", chain((name,), _sheet_extras(pkg, sheet_part, chart, ns))
             continue
         sheet_part = _related(rel, part, "worksheet")
         root = pkg.xml(sheet_part)
         if root.tag != ns + "worksheet":
             raise ArchiveError("invalid worksheet member")
-        yield name
-        for row in root.iterfind(f"{ns}sheetData/{ns}row"):
-            cells: list[str] = []
-            remaining = MAX_UPLOAD_BYTES - 2
-            for cell in row.iterfind(ns + "c"):
-                kind = cell.get("t")
-                value = cell.findtext(ns + "v", "")
-                if kind == "s":
-                    index = int(value)
-                    if not 0 <= index < len(strings):
-                        raise ArchiveError("invalid shared string index")
-                    value = strings[index]
-                elif kind == "inlineStr":
-                    inline = cell.find(ns + "is")
-                    value = _rich_string(inline, ns) if inline is not None else ""
-                elif value and kind in (None, "n") and cell.get("s", "0") in date_styles:
-                    value = _date_cell(value, epoch, date_1904)
-                if value:
-                    ref = cell.get("r")
-                    text = f"{ref}: {value}" if ref else value
-                    remaining = _consume_text_budget(
-                        remaining, len(text) + (len(separator) if cells else 0),
-                    )
-                    cells.append(text)
-            if cells:
-                yield separator.join(cells)
-        yield from _sheet_extras(pkg, sheet_part, root, ns)
+        yield f"Sheet: {name}", chain(
+            (name,), _worksheet_rows(root, ns, strings, date_styles, epoch, date_1904),
+            _sheet_extras(pkg, sheet_part, root, ns),
+        )
+
+
+def _worksheet_rows(
+    root: ET.Element, ns: str, strings: list[str], date_styles: set[str],
+    epoch: int, date_1904: bool,
+) -> Iterator[str]:
+    separator = " | "
+    for row in root.iterfind(f"{ns}sheetData/{ns}row"):
+        cells: list[str] = []
+        remaining = MAX_UPLOAD_BYTES - 2
+        for cell in row.iterfind(ns + "c"):
+            kind = cell.get("t")
+            value = cell.findtext(ns + "v", "")
+            if kind == "s":
+                index = int(value)
+                if not 0 <= index < len(strings):
+                    raise ArchiveError("invalid shared string index")
+                value = strings[index]
+            elif kind == "inlineStr":
+                inline = cell.find(ns + "is")
+                value = _rich_string(inline, ns) if inline is not None else ""
+            elif value and kind in (None, "n") and cell.get("s", "0") in date_styles:
+                value = _date_cell(value, epoch, date_1904)
+            if value:
+                ref = cell.get("r")
+                text = f"{ref}: {value}" if ref else value
+                remaining = _consume_text_budget(
+                    remaining, len(text) + (len(separator) if cells else 0),
+                )
+                cells.append(text)
+        if cells:
+            yield separator.join(cells)
 
 
 def _epub_font_obfuscation_only(
@@ -602,7 +610,7 @@ def extract_archive(
             if kind == "pptx":
                 sections = _slides(pkg)
             elif kind == "xlsx":
-                sections = iter((("", _sheets(pkg)),))
+                sections = _sheets(pkg)
             else:
                 sections = iter((("", _chapters(pkg, chapter_text)),))
             extracted: list[tuple[str, str]] = []

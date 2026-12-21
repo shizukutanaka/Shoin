@@ -25,7 +25,7 @@ from .ingest import Extracted, IngestError, extract_file, extract_url
 from .llm import LLMError
 from .log import emit
 from .qa import ChatBackend
-from .store import Source, Store, StoreError, numbered_chunk_context
+from .store import Source, Store, StoreError, section_chunk_context
 
 EMBED_BATCH = 16
 
@@ -279,7 +279,7 @@ def index_source(
         source = store.add_source(
             notebook_id, extracted.kind, title_used, extracted.origin, extracted.sha256
         )
-        context_for = numbered_chunk_context if extracted.sections else _chunk_context
+        context_for = section_chunk_context if extracted.sections else _chunk_context
         full_contexts = [context_for(source.title, c) for c in contexts]
         chunk_ids = store.add_chunks(source.id, texts, full_contexts)
         embed_texts = [
@@ -474,7 +474,7 @@ def _replace_source(
     # time). Re-reading the title here, immediately before use, shrinks that
     # window from the full fetch duration down to this single DB round-trip.
     current = store.get_source(source_id)
-    context_for = numbered_chunk_context if extracted.sections else _chunk_context
+    context_for = section_chunk_context if extracted.sections else _chunk_context
     full_contexts = [context_for(current.title, c) for c in contexts]
     if reextract and extracted.sha256 == current.sha256:
         rows = store.id_context_text_chunks_for_source(source_id)
