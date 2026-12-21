@@ -122,6 +122,7 @@ Items already in Trash before this change do not regain lost revisions.
 To move a notebook with its source history and revision-linked citations, use
 `shoin export <notebook_id> --format tree` and load the JSON with `shoin import <file>`.
 Older JSON exports that did not include the history cannot recover it.
+Duplicating a notebook also keeps its source history and links to cited revisions.
 
 ### Save recurring questions
 

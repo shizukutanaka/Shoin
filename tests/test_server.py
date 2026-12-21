@@ -717,6 +717,55 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(status, 404)
         self.assertEqual(err["error"]["code"], "NOTEBOOK_NOT_FOUND")
 
+    def test_nb_duplicate_preserves_japanese_citation_revisions(self) -> None:
+        from shoin.pipeline import _NoEmbed
+        from shoin.qa import ask
+
+        old = "夜間の緊急連絡先は守衛室の内線３１７です。"
+        new = "夜間の緊急連絡先は夜間受付の内線４０１です。"
+        with Store(self.server.RequestHandlerClass.db) as store:
+            nb = store.create_notebook("夜間引継ぎ").id
+            src = store.add_source(nb, "txt", "連絡手順", "連絡手順.txt", "hash")
+            [cid] = store.add_chunks(src.id, [old], ["連絡先"])
+            answer = ask(store, _NoEmbed(), nb, "夜間の緊急連絡先は？")
+            store.add_studio_output(nb, "briefing", f"{old} [S1]", json.dumps(answer.report))
+            store.update_chunk_text(cid, new)
+            ask(store, _NoEmbed(), nb, "夜間の緊急連絡先は？")
+
+        versions = (200, {"current": 1, "history": [0], "more": False})
+        self.assertEqual(self._json("GET", f"/api/sources/{src.id}/versions"), versions)
+        status, dup = self._json("POST", f"/api/notebooks/{nb}/duplicate")
+        self.assertEqual(status, 201)
+        status, detail = self._json("GET", f"/api/notebooks/{dup['id']}")
+        self.assertEqual(status, 200)
+        [copied_src] = detail["sources"]
+        sid = copied_src["id"]
+        self.assertNotEqual(sid, src.id)
+        self.assertEqual(self._json("GET", f"/api/sources/{sid}/versions"), versions)
+        self.assertEqual(self._json("GET", f"/api/sources/{sid}/diff?rev=0"), (200, {
+            "from_rev": 0, "to_rev": 1, "more": False,
+            "changes": [
+                {"sign": "-", "section": "連絡先", "text": old},
+                {"sign": "+", "section": "連絡先", "text": new},
+            ],
+        }))
+        [before, after] = [m["report"] for m in detail["messages"] if m["role"] == "assistant"]
+        [studio] = detail["studio"]
+        for field in ("source_id_map", "source_revisions", "source_chunk_ids", "source_excerpts"):
+            self.assertEqual(studio["report"][field], before[field])
+        for rev, report, text in [(0, before, old), (1, after, new)]:
+            self.assertEqual(report["source_id_map"], {"S1": sid})
+            self.assertEqual(report["source_revisions"], {"S1": rev})
+            self.assertIn(text, report["source_excerpts"]["S1"])
+            [cited] = report["source_chunk_ids"]["S1"]
+            if rev == 0:
+                self.assertEqual(cited, cid)
+            else:
+                self.assertNotEqual(cited, cid)
+            status, page = self._json("GET", f"/api/sources/{sid}/text?rev={rev}")
+            self.assertEqual(status, 200)
+            self.assertEqual(page["chunks"], [{"id": cited, "seq": 0, "text": text}])
+
     def test_src_text_paged_at_bytes_cap(self) -> None:
         """v0.2.695: GET /api/sources/{id}/text bounds one response at
         SRC_TEXT_BYTES_MAX — the last unbounded payload on the API (import
