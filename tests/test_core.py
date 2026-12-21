@@ -5155,6 +5155,23 @@ class TestIngest(unittest.TestCase):
         self.assertEqual(len(requests), 2)
         self.assertIn(b"GET /pr HTTP/1.1", requests[1])
 
+    def test_fetch_url_redirect_non_http_scheme_is_blocked_before_connect(self) -> None:
+        """A redirect cannot turn the sanctioned HTTP fetch into another protocol."""
+        for location in (
+            b"ftp://example.com:{PORT}/target",
+            b"file:///etc/passwd",
+            b"gopher://example.com/target",
+        ):
+            with self.subTest(location=location):
+                outcome, requests, validated, _port = fetch_with_raw_location(location)
+                kind, result = outcome
+                self.assertEqual(kind, "error")
+                self.assertIsInstance(result, IngestError)
+                self.assertEqual(result.code, "INGEST_URL_BLOCKED")
+                self.assertIn("scheme not allowed", str(result))
+                self.assertEqual(len(requests), 1)
+                self.assertEqual(validated, ["example.com"])
+
     def test_extract_url_duplicate_identical_content_type_preserves_charset(self) -> None:
         """Redundant identical Content-Type lines must keep their single charset.
 
@@ -14359,6 +14376,7 @@ class TestLLMClient(unittest.TestCase):
         same_origin = (
             ("http://example.com/v1", "http://example.com/target"),
             ("http://Example.COM:80/v1", "http://example.com/target"),
+            ("http://example.com/v1", "HTTP://example.com/target"),
             ("https://example.com/v1", "https://example.com:443/target"),
         )
         for old, new in same_origin:
@@ -14468,6 +14486,49 @@ class TestLLMClient(unittest.TestCase):
         self.assertEqual(outcome, ("success", "ok"))
         self.assertEqual(len(requests), 2)
         self.assertTrue(requests[1].startswith(b"GET /tar%20get HTTP/1.1"), requests[1])
+
+    def test_llm_redirect_network_path_and_uppercase_scheme_positive_controls(self) -> None:
+        """Scheme-relative and case-variant HTTP targets remain ordinary HTTP redirects."""
+        for template in (
+            b"//127.0.0.1:{PORT}/target",
+            b"HTTP://127.0.0.1:{PORT}/target",
+        ):
+            with self.subTest(template=template):
+                def responses(port: int, template: bytes = template) -> tuple[bytes, bytes]:
+                    location = template.replace(b"{PORT}", str(port).encode())
+                    return self._redirect_then_success((location,))
+
+                outcome, requests = llm_with_raw_response(
+                    responses,
+                    lambda client: client.chat([{"role": "user", "content": "hi"}]),
+                )
+                self.assertEqual(outcome, ("success", "ok"))
+                self.assertEqual(len(requests), 2)
+                self.assertTrue(requests[1].startswith(b"GET /target HTTP/1.1"), requests[1])
+
+    def test_llm_redirect_non_http_scheme_is_contained_before_handler_dispatch(self) -> None:
+        """A redirect must not dispatch urllib's non-HTTP protocol handlers."""
+        for location in (
+            b"ftp://127.0.0.1/target",
+            b"file:///etc/passwd",
+            b"gopher://example.com/target",
+            b"telnet://example.com/target",
+        ):
+            with self.subTest(location=location):
+                with patch.object(
+                    socket, "gethostbyname", side_effect=AssertionError("FTP resolution attempted")
+                ) as resolve:
+                    outcome, requests = llm_with_raw_response(
+                        self._redirect_then_success((location,)),
+                        lambda client: client.chat([{"role": "user", "content": "hi"}]),
+                    )
+                kind, result = outcome
+                self.assertEqual(kind, "error")
+                self.assertIsInstance(result, LLMError)
+                self.assertEqual(result.code, "SYSTEM_LLM_BAD_RESPONSE")
+                self.assertIn("redirect target scheme not allowed", str(result))
+                self.assertEqual(len(requests), 1, "no redirect target may be contacted")
+                resolve.assert_not_called()
 
     def test_llm_redirect_hostless_or_control_targets_are_contained(self) -> None:
         """Hostless/empty-authority forms and line-control characters cannot be re-rooted."""
@@ -26020,9 +26081,12 @@ class TestResidualGuards(unittest.TestCase):
             # header containment inside the same private boundary.
             # wave 317: +1 _ResponseProtocolError for end-to-end fields marked
             # hop-by-hop; public callers still translate it to coded LLMError.
+            # wave 322: +1 _ResponseProtocolError / -1 urllib.error.HTTPError
+            # for a redirect target whose scheme would leave HTTP — containment
+            # before urllib handler dispatch replaces the stdlib control-flow error.
             "llm.py": (
-                ["LLMError"] * 24 + ["_ResponseProtocolError"] * 15
-                + ["urllib.error.HTTPError"] * 2 + ["RE-RAISE"] * 2
+                ["LLMError"] * 24 + ["_ResponseProtocolError"] * 16
+                + ["urllib.error.HTTPError"] + ["RE-RAISE"] * 2
             ),
             # +1 RE-RAISE: _post retry loop re-raises the same coded error
             "pipeline.py": [

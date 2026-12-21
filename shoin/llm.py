@@ -384,17 +384,15 @@ class _LLMHTTPRedirectHandler(urllib.request.HTTPRedirectHandler):
 
         # The remainder applies urllib's redirect policy with the already
         # normalized target substituted and with the body drain streamed and
-        # framing-checked. Keep the scheme allowance, space conciliation,
-        # redirect-loop bookkeeping, and request rebuilding identical.
+        # framing-checked, except that urllib's legacy FTP allowance stays
+        # closed: this opener carries FTPHandler by default, so allowing the
+        # scheme here would silently dispatch a non-HTTP protocol connection.
         newurl = normalized
         urlparts = urllib.parse.urlparse(newurl)
-        if urlparts.scheme not in ("http", "https", "ftp", ""):
-            raise urllib.error.HTTPError(
-                newurl,
-                code,
-                f"{msg} - Redirection to url '{newurl}' is not allowed",
-                headers,
-                fp,
+        if urlparts.scheme not in ("http", "https", ""):
+            fp.close()
+            raise _ResponseProtocolError(
+                f"redirect target scheme not allowed: {urlparts.scheme!r}"
             )
         if not urlparts.path and urlparts.netloc:
             urlparts = urlparts._replace(path="/")
