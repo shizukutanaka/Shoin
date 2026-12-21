@@ -608,6 +608,34 @@ class ServerTest(unittest.TestCase):
         self.assertLessEqual(len(preview), 120)
         self.assertTrue(document.endswith(preview[1:]))
 
+    def test_global_search_preview_prefers_passage_covering_distinct_query_terms(self) -> None:
+        from shoin.store import Store
+
+        intro = "停電時は周囲の安全を確認してください。"
+        passage = "停電時の連絡先は夜間受付の内線３１７です。"
+        document = intro + "巡回は指定の経路で行ってください。" * 10 + passage
+        _, nb = self._json("POST", "/api/notebooks", {"name": "夜間設備引継ぎ"})
+        with Store(str(Path(self.tmp.name) / "s.db")) as store:
+            src = store.add_source(nb["id"], "txt", "夜間停電対応手順.txt", "local", "test")
+            [chunk_id] = store.add_chunks(src.id, [document])
+
+        status, out = self._json("POST", "/api/search", {"question": "停電時 連絡先"})
+        self.assertEqual(status, 200)
+        [hit] = out["hits"]
+        self.assertEqual(hit["chunk_id"], chunk_id)
+        self.assertEqual(hit["text"], document)
+        preview = hit["snippet"]
+        self.assertIn(passage, preview)
+        self.assertTrue(preview.startswith("…"))
+        self.assertTrue(document.endswith(preview[1:]))
+        self.assertLessEqual(len(preview), 120)
+
+        status, out = self._json("POST", "/api/search", {"question": "停電時"})
+        self.assertEqual(status, 200)
+        [hit] = out["hits"]
+        self.assertTrue(hit["snippet"].startswith(intro))
+        self.assertTrue(hit["snippet"].endswith("…"))
+
     def test_search_zero_hit_returns_suggestions(self) -> None:
         """v0.2.650 (product-review #42): a zero-hit query is no dead end —
         both search routes echo `suggestions` carrying the nearest in-corpus
