@@ -40,6 +40,7 @@ const I18N = {
     "reindex.ok":"{n}/{total} チャンクを再埋め込みしました",
     "chat.export_md":"回答を Markdown で保存","chat.export_docx":"回答を Word で保存",
     "viewer.excerpt":"参照箇所","viewer.full_src":"ソース全文を表示","viewer.section":"節:","viewer.cited_chunk":"引用箇所","viewer.match_label":"検出:","viewer.match_fts":"全文","viewer.match_vec":"意味","viewer.match_lex":"語彙",
+    "viewer.search_hit":"検索で一致した箇所",
     "viewer.saved_excerpt_only":"保存された抜粋のみ。元のソースはこのノートブックにありません。",
     "src.refresh":"更新","src.refresh.ok":"ソースを更新しました",
     "src.versions":"版の履歴と変更","src.replace":"改訂ファイルを選択",
@@ -124,6 +125,7 @@ const I18N = {
     "reindex.ok":"Re-embedded {n}/{total} chunks",
     "chat.export_md":"Save answer as Markdown","chat.export_docx":"Save answer as Word",
     "viewer.excerpt":"Supporting passage","viewer.full_src":"View full source","viewer.section":"Section:","viewer.cited_chunk":"cited here","viewer.match_label":"found:","viewer.match_fts":"full-text","viewer.match_vec":"semantic","viewer.match_lex":"lexical",
+    "viewer.search_hit":"Search match",
     "viewer.saved_excerpt_only":"Saved excerpt only. The original source is not in this notebook.",
     "src.refresh":"Refresh","src.refresh.ok":"Source refreshed",
     "src.versions":"Versions and changes","src.replace":"Choose revised file",
@@ -686,7 +688,7 @@ function closeViewer(){
 // to the first one. This is the last mile of "verifiable citation": the reader
 // sees the cited wording in its original position, not just a detached excerpt.
 // citedIds absent (old persisted report / Studio output) → plain text, unmarked.
-function appendSourceChunks(container, chunks, citedIds, excerpt, continuing){
+function appendSourceChunks(container, chunks, citedIds, excerpt, continuing, searchHitId){
   const marked = new Set(citedIds || []);
   // chunks.id is a plain rowid (no AUTOINCREMENT) — a refreshed source's new
   // chunks can REUSE the ids an old report stored, so an id match alone can
@@ -703,18 +705,20 @@ function appendSourceChunks(container, chunks, citedIds, excerpt, continuing){
     if (i || continuing) container.append(el("div","chunk-sep","⋯"));
     const isCited = marked.has(c.id) &&
       (!provable || excerpt.includes(String(c.text).slice(0, 24)));
-    const block = el("div", isCited ? "src-chunk cited-chunk" : "src-chunk", c.text);
-    if (isCited){
-      block.prepend(el("div","cited-label", t("viewer.cited_chunk")));
+    const isSearchHit = searchHitId != null && c.id === searchHitId && c.text === excerpt;
+    const isMarked = isCited || isSearchHit;
+    const block = el("div", isMarked ? "src-chunk cited-chunk" : "src-chunk", c.text);
+    if (isMarked){
+      block.prepend(el("div","cited-label", t(isSearchHit ? "viewer.search_hit" : "viewer.cited_chunk")));
       if (!first) first = block;
     }
     container.append(block);
   });
   return first;
 }
-function renderFullSource(container, chunks, citedIds, excerpt){
+function renderFullSource(container, chunks, citedIds, excerpt, searchHitId){
   container.replaceChildren();
-  const first = appendSourceChunks(container, chunks, citedIds, excerpt);
+  const first = appendSourceChunks(container, chunks, citedIds, excerpt, false, searchHitId);
   // Bring the first cited passage into view so a long document doesn't require
   // manual scanning. Guarded: no cited chunks (or an old report) → no scroll.
   if (first) first.scrollIntoView({block:"nearest"});
@@ -722,7 +726,7 @@ function renderFullSource(container, chunks, citedIds, excerpt){
 // v0.2.695: the text endpoint caps one response at SRC_TEXT_BYTES_MAX — when
 // `truncated` is set, offer the next page on demand instead of dropping it
 // (every row stays reachable; the disclosure count is honest via `total`).
-function wireSrcTextPager(container, id, j, citedIds, excerpt, sig, pinnedRev){
+function wireSrcTextPager(container, id, j, citedIds, excerpt, sig, pinnedRev, searchHitId){
   let next = j.next_offset, total = j.total, left = j.truncated;
   const rev = j.rev;
   if (!left) return;
@@ -743,14 +747,15 @@ function wireSrcTextPager(container, id, j, citedIds, excerpt, sig, pinnedRev){
       // `rev` — either way splicing post-change rows under pre-change ones
       // silently tears the displayed document (v0.2.704, v0.2.706).
       if (p.total !== total || p.rev !== rev){ toast(t("src.changed")); return; }
-      appendSourceChunks(container, p.chunks, citedIds, excerpt, true);
-      wireSrcTextPager(container, id, p, citedIds, excerpt, sig, pinnedRev);
+      const first = appendSourceChunks(container, p.chunks, citedIds, excerpt, true, searchHitId);
+      if (first && searchHitId != null) first.scrollIntoView({block:"nearest"});
+      wireSrcTextPager(container, id, p, citedIds, excerpt, sig, pinnedRev, searchHitId);
     }catch(e){
       if (!sig.aborted){ btn.disabled = false; toast(e.message); }
     }
   };
 }
-async function showSource(id, title, excerpt, section, citedIds, detail, pinnedRev, source){
+async function showSource(id, title, excerpt, section, citedIds, detail, pinnedRev, source, searchHitId){
   if (_srcAbort) _srcAbort.abort();
   _srcAbort = new AbortController();
   const sig = _srcAbort.signal;
@@ -802,8 +807,8 @@ async function showSource(id, title, excerpt, section, citedIds, detail, pinnedR
       try{
         const j = await (await api(textUrl, {signal:sig})).json();
         if (sig.aborted) return;
-        renderFullSource(body, j.chunks, citedIds, excerpt);
-        wireSrcTextPager(body, id, j, citedIds, excerpt, sig, pinnedRev);
+        renderFullSource(body, j.chunks, citedIds, excerpt, searchHitId);
+        wireSrcTextPager(body, id, j, citedIds, excerpt, sig, pinnedRev, searchHitId);
       }catch(e){
         // Failure must clear `loaded` — collapse→reopen is the retry gesture,
         // and keeping the flag set would pin the error text on permanently.
@@ -944,7 +949,7 @@ function renderGlobalSearchHits(list, hits, close){
       el("span", "search-snippet", hit.snippet ?? hit.text));
     preview.onclick = () => {
       close();
-      showSource(hit.source_id, hit.title, hit.text, hit.section);
+      showSource(hit.source_id, hit.title, hit.text, hit.section, null, null, null, null, hit.chunk_id);
     };
     const notebook = el("button", "btn", t("search.notebook"));
     notebook.type = "button";
