@@ -22400,6 +22400,7 @@ class TestResidualGuards(unittest.TestCase):
             "_rewrite_chunk_context_titles": 1,  # runs inside caller's with
             "_archive_source": 1,  # runs inside the revision writer's with
             "_insert_source_history": 1,  # caller owns the trash restore transaction
+            "_insert_saved_question_rows": 1,  # caller owns the notebook transaction
             # v0.2.729: +1 for the guarded-write branch — `expected_text`
             # selects `UPDATE ... WHERE id=? AND text=?` vs the unguarded
             # UPDATE, both literal, then the norm UPDATE (3 sites, still
@@ -22479,7 +22480,8 @@ class TestResidualGuards(unittest.TestCase):
     def test_callee_transaction_contract_call_sites_covered(self) -> None:
         """Callee-transacted helpers (`touch_notebook`,
         `_rewrite_chunk_context_titles`, `_set_embedding_pair`,
-        `_insert_tree_rows`, `_optimize_fts`, `_archive_source`, `_insert_source_history`) contain
+        `_insert_tree_rows`, `_optimize_fts`, `_archive_source`, `_insert_source_history`,
+        `_insert_saved_question_rows`) contain
         bare write-executes by design — their docstrings make the CALLER
         own the transaction. The C250 pin checks the callees' statements
         against the allowlist, but cannot see whether every call site
@@ -22496,7 +22498,7 @@ class TestResidualGuards(unittest.TestCase):
         call = re.compile(
             r"self\.(touch_notebook|_rewrite_chunk_context_titles|"
             r"_set_embedding_pair|_insert_tree_rows|_optimize_fts|"
-            r"_archive_source|_insert_source_history)\s*\("
+            r"_archive_source|_insert_source_history|_insert_saved_question_rows)\s*\("
         )
         method = ""
         in_sig = False  # multi-line signatures close at `) -> T:` (indent 4)
@@ -22569,6 +22571,7 @@ class TestResidualGuards(unittest.TestCase):
         self.assertTrue(sites.get("_optimize_fts"), "non-vacuous")  # v0.2.664
         self.assertTrue(sites.get("_archive_source"), "non-vacuous")
         self.assertTrue(sites.get("_insert_source_history"), "non-vacuous")
+        self.assertTrue(sites.get("_insert_saved_question_rows"), "non-vacuous")
 
     def test_no_nested_with_conn_call_sites(self) -> None:
         """sqlite3's context manager commits on __exit__ — a `with self.conn:`
@@ -25255,6 +25258,9 @@ class TestResidualGuards(unittest.TestCase):
                 # boundary classifies it as NOTEBOOK_IMPORT_INVALID.
                 "ValueError",
                 # Source-history shape, integer bounds and referential integrity
+                # use the same NOTEBOOK_IMPORT_INVALID boundary.
+                "ValueError", "ValueError", "ValueError",
+                # Saved-question array, question and uniqueness checks
                 # use the same NOTEBOOK_IMPORT_INVALID boundary.
                 "ValueError", "ValueError", "ValueError",
             ] + ["StoreError"] * 109,  # +3: set_embedding non-real/unpackable/non-finite guards

@@ -2820,6 +2820,47 @@ class ServerTest(unittest.TestCase):
         self.assertNotIn("source_revisions", reports[0])
         self.assertIn(old, reports[0]["source_excerpts"]["S1"])
 
+    def test_nb_tree_transfer_preserves_saved_questions_and_baselines(self) -> None:
+        question = "出張規程の日当はいくらですか？"
+        unused = "出張規程の申請期限はいつですか？"
+        with Store(self.server.RequestHandlerClass.db) as store:
+            nb = store.create_notebook("出張規程").id
+            src = store.add_source(nb, "txt", "出張規程", "規程.txt", "hash")
+            store.add_chunks(src.id, ["出張規程：日当は三千円です。"])
+            qid = store.add_saved_question(nb, question)
+            unused_id = store.add_saved_question(nb, unused)
+        path = f"/api/notebooks/{nb}/saved-questions"
+        status, first = self._json("POST", f"{path}/{qid}/run")
+        self.assertEqual(status, 200)
+        self.assertIsNotNone(first["last_run_at"])
+
+        status, doc = self._json("GET", f"/api/notebooks/{nb}/export?format=tree")
+        self.assertEqual(status, 200)
+        status, copied = self._json("POST", "/api/notebooks/import", doc)
+        self.assertEqual(status, 201)
+        copied_path = f"/api/notebooks/{copied['id']}"
+        status, listed = self._json("GET", f"{copied_path}/saved-questions")
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            [(q["question"], q["last_run_at"]) for q in listed["questions"]],
+            [(question, first["last_run_at"]), (unused, None)],
+        )
+        [saved, not_run] = listed["questions"]
+        self.assertNotEqual(saved["id"], qid)
+        self.assertNotEqual(not_run["id"], unused_id)
+        run_path = f"{copied_path}/saved-questions/{saved['id']}/run"
+        status, same = self._json("POST", run_path)
+        self.assertEqual(status, 200)
+        self.assertEqual(same["changed"], {"text": False, "evidence": False})
+        with Store(self.server.RequestHandlerClass.db) as store:
+            [source] = store.sources_for_notebook(copied["id"])
+            [(cid, _, _)] = store.id_seq_text_chunks_for_source(source.id)
+            store.update_chunk_text(cid, "出張規程：日当は五千円です。")
+        status, changed = self._json("POST", run_path)
+        self.assertEqual(status, 200)
+        self.assertEqual(changed["changed"], {"text": False, "evidence": True})
+        self.assertEqual(changed["report"]["source_excerpts"]["S1"], "出張規程：日当は五千円です。")
+
     def test_nb_tree_export_and_import_round_trip(self) -> None:
         """GET .../export?format=tree emits the portable document; POST
         /api/notebooks/import re-inserts it under fresh ids (v0.2.655)."""

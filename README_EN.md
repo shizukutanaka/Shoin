@@ -131,6 +131,8 @@ questions**, choose **Run again** to get a fresh answer from the notebook's
 current sources. Shoin reports changes to answer wording and to the cited
 excerpts or sections separately. A paraphrase counts as a wording change.
 Retrieval-only or truncated answers do not replace the comparison baseline.
+Exporting and importing a notebook as a JSON tree also carries over its saved
+questions and their comparison baselines.
 
 ```sh
 shoin saved-questions add 1 "What is the travel allowance?"
