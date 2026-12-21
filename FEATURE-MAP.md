@@ -272,7 +272,7 @@
 | `.pdf` / pdf | `_ocr_sections()` → `_pdf_pages()` / `pdf_to_text()`、必要時 `ocr.scan()` | pypdf でページ毎抽出し、textless page だけローカル OCR。ページラベル・form XObject・インライン画像つきスキャンも OCR 対象。失敗ページ数を `pages_failed` へ |
 | `.png` / png、`.jpg` `.jpeg` / jpeg | `_ocr_sections()` → `ocr.scan()` | ローカル Tesseract。外部送信なし |
 | `.docx` / docx | `_docx_to_text()` | OOXML/strict namespace、見出し outline を考慮。参照されるヘッダー/フッターと現行の互換ブランチも索引対象 |
-| `.pptx` `.xlsx` `.epub` / pptx,xlsx,epub | `archive.archive_to_text()` | ZIP package を slide/sheet/chapter 単位で展開。PowerPoint の SmartArt（`_diagram_text()`）とチャート（`_chart_text()`）、Excel のセルノート・テキストボックス・チャート（`_sheet_notes()` / `_sheet_extras()`）、EPUB の SVG ページ・章内 SVG テキスト（`_svg_page_text()`）も証拠として索引する |
+| `.pptx` `.xlsx` `.epub` / pptx,xlsx,epub | `archive.extract_archive()` | ZIP package を slide/sheet/chapter 単位で展開。PowerPoint の SmartArt（`_diagram_text()`）とチャート（`_chart_text()`）、Excel のセルノート・テキストボックス・チャート（`_sheet_notes()` / `_sheet_extras()`）、EPUB の SVG ページ・章内 SVG テキスト（`_svg_page_text()`）も証拠として索引する |
 | `.vtt` / vtt | `_vtt_to_text()` | WEBVTT cue から字幕本文を抽出 |
 | URL / url | `extract_url()` | Content-Type と内容先頭から pdf/html/plain text を判別。kind は常に `url` |
 
@@ -293,7 +293,7 @@ URL は `extract_url()` → `fetch_url()` → `validate_public_url()` → `_vali
 
 `pipeline.index_source()` の順序は、抽出（`extract_file()`/`extract_url()`）→ chunking（`_source_chunks()`）→ notebook chunk 上限確認（`MAX_CHUNKS_PER_NOTEBOOK=50_000`）→ `Store.add_source()` → `Store.add_chunks()` → `_embed_chunks()`。途中失敗では source 行を best-effort rollback し、0-chunk orphan を残さない。embedding 失敗は致命的ではなく BM25-only で利用できる。
 
-chunking は `chunk.split_text_with_context()`。既定は `SHOIN_CHUNK_TOKENS=512` / `SHOIN_CHUNK_OVERLAP=64`。context は `_chunk_context()`、PDF/OCR sections は `page_chunk_context()`。rename では `pipeline.rename_source()` が context と embedding を更新する。refresh/replace は `_replace_source()` が sha256 変化時だけ chunks を置き換え、revision 履歴を残す。例外は CLI `source refresh --reextract`（`pipeline.refresh_source()` の `reextract=True`）で、元データが同一でも再抽出して索引側の手動編集を置き換える（再抽出結果が既存 chunk と完全一致なら置き換えはしない）。
+chunking は `chunk.split_text_with_context()`。既定は `SHOIN_CHUNK_TOKENS=512` / `SHOIN_CHUNK_OVERLAP=64`。context は `_chunk_context()`、PDF/OCR のページや PPTX のスライドは `numbered_chunk_context()`。rename では `pipeline.rename_source()` が context と embedding を更新する。refresh/replace は `_replace_source()` が sha256 変化時だけ chunks を置き換え、revision 履歴を残す。例外は CLI `source refresh --reextract`（`pipeline.refresh_source()` の `reextract=True`）で、元データが同一でも再抽出して索引側の手動編集を置き換える（再抽出結果が既存 chunk と完全一致なら置き換えはしない）。
 
 ---
 
@@ -449,7 +449,7 @@ notebook 個別 override は `notebooks.settings`（`Store.update_notebook_setti
 | Web UI markup | `shoin/static/index.html` | §1 の DOM id 群 |
 | Web UI behavior | `shoin/static/app.js` | `loadNotebooks()` / `renderNotebook()` / `showSource()` / `renderWithSeals()` / `buildKindButtons()` |
 | ingest dispatch/extract | `shoin/ingest.py` | `extract_file()` / `extract_url()` / `fetch_url()` / `html_to_text()` / `pdf_to_text()` |
-| Office/EPUB extraction | `shoin/archive.py` | `archive_to_text()` |
+| Office/EPUB extraction | `shoin/archive.py` | `extract_archive()` |
 | OCR | `shoin/ocr.py` | `scan()` |
 | indexing/refresh | `shoin/pipeline.py` | `index_source()` / `refresh_source()` / `_replace_source()` / `reindex_notebook()` / `_embed_chunks()` |
 | chunking/token estimate | `shoin/chunk.py` | `split_text_with_context()` / `split_text()` / `estimate_tokens()` |

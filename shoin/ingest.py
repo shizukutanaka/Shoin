@@ -29,7 +29,7 @@ from types import MappingProxyType
 from typing import Any, cast
 from xml.etree import ElementTree as ET
 
-from .archive import ArchiveError, _related, archive_to_text
+from .archive import ArchiveError, _related, extract_archive
 from .config import (
     MAX_EXTRACT_CHARS,
     MAX_PDF_PAGES,
@@ -1602,7 +1602,8 @@ def extract_file(path: Path | str) -> Extracted:
         text = _docx_to_text(data)
     elif kind in ("pptx", "xlsx", "epub"):
         try:
-            text = archive_to_text(data, kind, _chapter_text)
+            text, parts = extract_archive(data, kind, _chapter_text)
+            sections = tuple((label, body.replace("\x00", "")) for label, body in parts)
         except ArchiveError as exc:
             raise IngestError(exc.code, f"{p.name}: {exc}") from exc
     elif kind == "html":

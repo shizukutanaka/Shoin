@@ -477,6 +477,34 @@ def _epub_with_chapter(chapter: bytes) -> bytes:
 
 
 class TestArchiveFormats(unittest.TestCase):
+    def test_pptx_offline_citations_name_the_slide_in_presentation_order(self) -> None:
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "館内案内.pptx"
+            path.write_bytes(sample_pptx())
+            db = str(Path(tmp) / "index.sqlite3")
+            with Store(db) as store:
+                nb = store.create_notebook("館内案内").id
+            with redirect_stdout(StringIO()):
+                self.assertEqual(main(["--db", db, "add", str(nb), str(path)], _NoEmbed()), 0)
+            with Store(db) as store:
+                [source] = store.sources_for_notebook(nb)
+                for question, slide, excerpt in (
+                    ("北階段", "Slide 1", "北階段を使います。"),
+                    ("連絡先 管理課", "Slide 2", "連絡先は管理課です。"),
+                ):
+                    with self.subTest(slide=slide):
+                        answer = ask(store, _NoEmbed(), nb, question, persist=False)
+                        self.assertTrue(answer.degraded)
+                        self.assertEqual(answer.report.get("source_contexts"), {"S1": slide})
+                        self.assertIn(excerpt, answer.report["source_excerpts"]["S1"])
+                        if slide == "Slide 1":
+                            self.assertNotIn(
+                                "連絡先は管理課です。", answer.report["source_excerpts"]["S1"],
+                            )
+                store.update_source_title(source.id, "改訂版" * 85, source.origin)
+                answer = ask(store, _NoEmbed(), nb, "北階段", persist=False)
+                self.assertEqual(answer.report.get("source_contexts"), {"S1": "Slide 1"})
+
     def test_pptx_table_keeps_japanese_labels_and_values_in_the_same_citation(self) -> None:
         def paragraph(text: str) -> str:
             return f"<a:p><a:r><a:t>{text}</a:t></a:r></a:p>"

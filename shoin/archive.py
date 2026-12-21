@@ -234,7 +234,7 @@ def _chart_text(
                     yield text
 
 
-def _slides(pkg: _Package) -> Iterator[str]:
+def _slides(pkg: _Package) -> Iterator[tuple[str, Iterator[str]]]:
     part = _find_related(_relationships(pkg, ""), "", "officeDocument", required=True)
     presentation = pkg.xml(part)
     ns = _ns(presentation, "presentation",
@@ -245,27 +245,31 @@ def _slides(pkg: _Package) -> Iterator[str]:
         else "{http://schemas.openxmlformats.org/drawingml/2006/main}"
     )
     links = _relationships(pkg, part)
-    for ref in presentation.findall(f"{ns}sldIdLst/{ns}sldId"):
+    for number, ref in enumerate(presentation.iterfind(f"{ns}sldIdLst/{ns}sldId"), 1):
         slide = _related(_link(links, ref), part, "slide")
-        root = pkg.xml(slide)
-        if root.tag != ns + "sld":
-            raise ArchiveError("invalid slide member")
-        yield from _slide_text(root, drawing)
-        directory, name = posixpath.split(slide)
-        if posixpath.join(directory, "_rels", name + ".rels") not in pkg.entries:
-            continue
-        slide_links = _relationships(pkg, slide)
-        yield from _diagram_text(pkg, slide, root, slide_links, drawing)
-        yield from _chart_text(pkg, slide, root, slide_links, drawing)
-        notes = _find_related(slide_links, slide, "notesSlide")
-        if notes:
-            root = pkg.xml(notes)
-            if root.tag != ns + "notes":
-                raise ArchiveError("invalid speaker notes member")
-            for shape in root.iter(ns + "sp"):
-                ph = shape.find(f"{ns}nvSpPr/{ns}nvPr/{ns}ph")
-                if ph is None or ph.get("type") == "body":
-                    yield from _drawing_text(shape, drawing)
+        yield f"Slide {number}", _slide_blocks(pkg, slide, ns, drawing)
+
+
+def _slide_blocks(pkg: _Package, slide: str, ns: str, drawing: str) -> Iterator[str]:
+    root = pkg.xml(slide)
+    if root.tag != ns + "sld":
+        raise ArchiveError("invalid slide member")
+    yield from _slide_text(root, drawing)
+    directory, name = posixpath.split(slide)
+    if posixpath.join(directory, "_rels", name + ".rels") not in pkg.entries:
+        return
+    slide_links = _relationships(pkg, slide)
+    yield from _diagram_text(pkg, slide, root, slide_links, drawing)
+    yield from _chart_text(pkg, slide, root, slide_links, drawing)
+    notes = _find_related(slide_links, slide, "notesSlide")
+    if notes:
+        root = pkg.xml(notes)
+        if root.tag != ns + "notes":
+            raise ArchiveError("invalid speaker notes member")
+        for shape in root.iter(ns + "sp"):
+            ph = shape.find(f"{ns}nvSpPr/{ns}nvPr/{ns}ph")
+            if ph is None or ph.get("type") == "body":
+                yield from _drawing_text(shape, drawing)
 
 
 def _rich_string(item: ET.Element, ns: str) -> str:
@@ -568,7 +572,9 @@ def _chapters(pkg: _Package, chapter_text: _ChapterText) -> Iterator[str]:
             yield from _svg_page_text(pkg.xml(_target(part, svg.get("href", ""))))
 
 
-def archive_to_text(data: bytes, kind: str, chapter_text: _ChapterText) -> str:
+def extract_archive(
+    data: bytes, kind: str, chapter_text: _ChapterText,
+) -> tuple[str, tuple[tuple[str, str], ...]]:
     if kind in ("pptx", "xlsx") and data.startswith(bytes.fromhex("D0CF11E0A1B11AE1")):
         raise ArchiveError(
             "password-protected or legacy Office document", "INGEST_ARCHIVE_ENCRYPTED",
@@ -576,19 +582,27 @@ def archive_to_text(data: bytes, kind: str, chapter_text: _ChapterText) -> str:
     try:
         with zipfile.ZipFile(io.BytesIO(data)) as archive:
             pkg = _Package(archive)
-            sections = (
-                _slides(pkg) if kind == "pptx" else _sheets(pkg) if kind == "xlsx"
-                else _chapters(pkg, chapter_text)
-            )
-            result = []
+            if kind == "pptx":
+                sections = _slides(pkg)
+            elif kind == "xlsx":
+                sections = iter((("", _sheets(pkg)),))
+            else:
+                sections = iter((("", _chapters(pkg, chapter_text)),))
+            extracted: list[tuple[str, str]] = []
             remaining = MAX_UPLOAD_BYTES
-            for section in sections:
-                remaining -= len(section) + 2
-                if remaining < 0:
-                    raise ArchiveError("extracted text exceeds 10 MiB", "INGEST_FILE_TOO_LARGE")
-                if section.strip():
-                    result.append(section)
-            return "\n\n".join(result)
+            for label, blocks in sections:
+                text: list[str] = []
+                for block in blocks:
+                    remaining -= len(block) + 2
+                    if remaining < 0:
+                        raise ArchiveError("extracted text exceeds 10 MiB", "INGEST_FILE_TOO_LARGE")
+                    if block.strip():
+                        text.append(block)
+                if text:
+                    extracted.append((label, "\n\n".join(text)))
+            return "\n\n".join(text for _, text in extracted), tuple(
+                (label, text) for label, text in extracted if label
+            )
     except (
         zipfile.BadZipFile, zlib.error, EOFError, ET.ParseError, LookupError, ValueError,
     ) as exc:
