@@ -940,6 +940,27 @@ class _BareCRRejectingHTTPResponse(http.client.HTTPResponse):
         self._bare_cr_reader = _BareCRRejectingReader(self.fp)
         self.fp = cast(io.BufferedReader, self._bare_cr_reader)
 
+    def _read_status(self) -> tuple[str, int, str]:
+        """Read the next non-informational status, except terminal 101.
+
+        http.client skips only 100 Continue. Other 1xx blocks (103 Early
+        Hints or an unknown 199, for example) would otherwise be exposed as
+        the final response; because every 1xx response has a mandated empty
+        body, the real final block behind them would never be interpreted.
+        Informational blocks have no body, so discard only their header block
+        and continue with the next status line. 101 Switching Protocols is
+        the boundary case: it terminates HTTP semantics rather than promising
+        another response, so leave it for the normal response machinery.
+        """
+        read_status = cast(
+            Callable[[], tuple[str, int, str]], cast(Any, super())._read_status
+        )
+        version, status, reason = read_status()
+        while 100 <= status < 200 and status != http.client.SWITCHING_PROTOCOLS:
+            http.client.parse_headers(self.fp)
+            version, status, reason = read_status()
+        return version, status, reason
+
     def begin(self) -> None:
         try:
             super().begin()

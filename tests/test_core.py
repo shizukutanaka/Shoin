@@ -5452,6 +5452,51 @@ class TestIngest(unittest.TestCase):
                 self.assertIn("bare CR", str(result))
                 self.assertEqual(len(requests), 1)
 
+    def test_fetch_url_informational_chain_reaches_final_response(self) -> None:
+        """Non-terminal 1xx blocks must not become the final response head."""
+        import shoin.ingest as ing
+
+        body = b"final plaintext body"
+        final = raw_http_response(((b"Content-Type", b"text/plain"),), body)
+        shapes = (
+            ("100", b"HTTP/1.1 100 Continue\r\nX-Interim: text/plain\r\n\r\n"),
+            ("103", b"HTTP/1.1 103 Early Hints\r\nLink: </style.css>\r\n\r\n"),
+            (
+                "100+103",
+                b"HTTP/1.1 100 Continue\r\n\r\n"
+                b"HTTP/1.1 103 Early Hints\r\nLink: </style.css>\r\n\r\n",
+            ),
+            ("199", b"HTTP/1.1 199 Unknown\r\nX-Interim: yes\r\n\r\n"),
+        )
+        for label, interim in shapes:
+            with self.subTest(label=label):
+                outcome, requests, _validated, _port = fetch_with_raw_responses(
+                    lambda _port, response=interim + final: (response,), ing.fetch_url
+                )
+                kind, result = outcome
+                self.assertEqual(kind, "success")
+                self.assertEqual(result[0], body)
+                self.assertEqual(result[1], "text/plain")
+                self.assertEqual(len(requests), 1)
+
+    def test_fetch_url_switching_protocols_remains_terminal(self) -> None:
+        """101 is not skipped as informational even if further HTTP bytes follow."""
+        import shoin.ingest as ing
+
+        final = raw_http_response(((b"Content-Type", b"text/plain"),), b"final")
+        switching = (
+            b"HTTP/1.1 101 Switching Protocols\r\n"
+            b"Connection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+        )
+        outcome, requests, _validated, _port = fetch_with_raw_responses(
+            lambda _port: (switching + final,), ing.fetch_url
+        )
+        kind, result = outcome
+        self.assertEqual(kind, "error")
+        self.assertIsInstance(result, IngestError)
+        self.assertEqual(result.code, "INGEST_EMPTY")
+        self.assertEqual(len(requests), 1)
+
     def test_fetch_url_bare_cr_redirect_location_is_contained(self) -> None:
         """A bare CR must not turn a malformed Location into a clean redirect."""
         import shoin.ingest as ing
@@ -13196,6 +13241,69 @@ class TestLLMClient(unittest.TestCase):
             "off-by-one on exact-limit responses",
         )
 
+
+    def test_llm_informational_chain_reaches_final_response(self) -> None:
+        """Non-terminal 1xx blocks must not hide the final LLM response."""
+        chat_body = json.dumps(
+            {"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]},
+            separators=(",", ":"),
+        ).encode()
+        events = (
+            b'data: {"choices":[{"delta":{"content":"ok"},'
+            b'"finish_reason":"stop"}]}\n'
+            b"data: [DONE]\n"
+        )
+        operations = (
+            (
+                "chat",
+                raw_http_response(((b"Content-Type", b"application/json"),), chat_body),
+                lambda client: client.chat([{"role": "user", "content": "hi"}]),
+                "ok",
+            ),
+            (
+                "stream",
+                raw_http_response(((b"Content-Type", b"text/event-stream"),), events),
+                lambda client: list(client.chat_stream([{"role": "user", "content": "hi"}])),
+                ["ok"],
+            ),
+        )
+        shapes = (
+            ("100", b"HTTP/1.1 100 Continue\r\nX-Interim: json\r\n\r\n"),
+            ("103", b"HTTP/1.1 103 Early Hints\r\nLink: </style.css>\r\n\r\n"),
+            (
+                "100+103",
+                b"HTTP/1.1 100 Continue\r\n\r\n"
+                b"HTTP/1.1 103 Early Hints\r\nLink: </style.css>\r\n\r\n",
+            ),
+            ("199", b"HTTP/1.1 199 Unknown\r\nX-Interim: yes\r\n\r\n"),
+        )
+        for operation_name, final, operation, expected in operations:
+            for label, interim in shapes:
+                with self.subTest(operation=operation_name, label=label):
+                    outcome, requests = llm_with_raw_response(interim + final, operation)
+                    self.assertEqual(outcome, ("success", expected))
+                    self.assertEqual(len(requests), 1)
+
+    def test_llm_switching_protocols_remains_terminal(self) -> None:
+        """101 is not skipped as informational even if further HTTP bytes follow."""
+        body = json.dumps(
+            {"choices": [{"message": {"content": "ok"}}]}, separators=(",", ":")
+        ).encode()
+        final = raw_http_response(((b"Content-Type", b"application/json"),), body)
+        switching = (
+            b"HTTP/1.1 101 Switching Protocols\r\n"
+            b"Connection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+        )
+        outcome, requests = llm_with_raw_response(
+            switching + final,
+            lambda client: client.chat([{"role": "user", "content": "hi"}]),
+        )
+        kind, result = outcome
+        self.assertEqual(kind, "error")
+        self.assertIsInstance(result, LLMError)
+        self.assertEqual(result.code, "SYSTEM_LLM_HTTP_ERROR")
+        self.assertIn("HTTP 101", str(result))
+        self.assertEqual(len(requests), 1)
 
     def test_chat_bare_cr_injected_content_length_is_contained(self) -> None:
         """A bare CR in a response header must not become a framing field.
