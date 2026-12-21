@@ -632,6 +632,36 @@ class ServerTest(unittest.TestCase):
             self.assertTrue(hit["hits"])
             self.assertEqual(hit["suggestions"], [])
 
+    def test_global_search_suggestion_retries_with_the_corrected_query(self) -> None:
+        import shutil
+        import subprocess
+
+        node = shutil.which("node")
+        if node is None:
+            self.skipTest("Node.js unavailable for browser script regression")
+        typo, correction = "気海衛生", "気象衛星"
+        _, nb = self._json("POST", "/api/notebooks", {"name": "気象観測"})
+        with Store(str(Path(self.tmp.name) / "s.db")) as store:
+            src = store.add_source(nb["id"], "txt", "気象衛星メモ", "local", "test")
+            store.add_chunks(src.id, ["気象衛星は赤外放射量を観測する。"])
+        miss_status, miss = self._json("POST", "/api/search", {"question": typo})
+        hit_status, hit = self._json("POST", "/api/search", {"question": correction})
+        self.assertEqual((miss_status, hit_status), (200, 200))
+        self.assertEqual(miss["hits"], [])
+        self.assertEqual(miss["suggestions"], [correction])
+        self.assertIn("気象衛星は赤外放射量を観測する。", [row["text"] for row in hit["hits"]])
+        status, _, app = self._req("GET", "/static/app.js")
+        self.assertEqual(status, 200)
+        script = Path(__file__).with_name("global_search_suggestions.js")
+        result = subprocess.run(
+            [node, str(script)], check=False, text=True, capture_output=True, timeout=10,
+            input=json.dumps({
+                "app": app.decode(), "typo": typo, "correction": correction,
+                "miss": miss, "hit": hit,
+            }),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_nb_duplicate_forks_notebook_and_stays_coded(self) -> None:
         """v0.2.645: POST /api/notebooks/{id}/duplicate forks the notebook —
         empty body yields '<name> (copy)', {"name": "..."} is honored, and
