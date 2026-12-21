@@ -138,6 +138,8 @@ Exporting and importing a notebook as a JSON tree also carries over its saved
 questions and their comparison baselines.
 Merging notebooks carries them over too. If both notebooks have the same
 question, the destination keeps its own baseline.
+Duplicating a notebook copies its saved questions and baselines, which then
+update independently of the original.
 
 ```sh
 shoin saved-questions add 1 "What is the travel allowance?"

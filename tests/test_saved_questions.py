@@ -27,6 +27,45 @@ class LocalLLM:
 
 
 class SavedQuestionTest(unittest.TestCase):
+    def test_duplicate_keeps_saved_questions_and_independent_baselines(self) -> None:
+        question = "出張規程の日当はいくらですか？"
+        unrun = "出張規程の申請期限はいつですか？"
+        old = "出張規程：日当は三千円です。"
+        new = "出張規程：日当は五千円です。"
+        llm = LocalLLM()
+        with Store(":memory:") as store:
+            original = store.create_notebook("出張規程").id
+            source = store.add_source(original, "txt", "出張規程", "出張規程.txt", "policy")
+            store.add_chunks(source.id, [old])
+            original_id = store.add_saved_question(original, question)
+            store.add_saved_question(original, unrun)
+            _, last_run_at, _ = run_saved_question(store, llm, original, original_id)
+            self.assertIsNotNone(last_run_at)
+
+            copy = store.duplicate_notebook(original, "改定案").id
+            copied_questions = store.list_saved_questions(copy)
+            self.assertEqual(
+                [(row["question"], row["last_run_at"]) for row in copied_questions],
+                [(question, last_run_at), (unrun, None)],
+            )
+            copy_id = copied_questions[0]["id"]
+            self.assertNotEqual(copy_id, original_id)
+            _, _, changed = run_saved_question(store, llm, copy, copy_id)
+            self.assertEqual(changed, {"text": False, "evidence": False})
+
+            [copied_source] = store.sources_for_notebook(copy)
+            [(copied_chunk, _, _)] = store.id_seq_text_chunks_for_source(copied_source.id)
+            store.update_chunk_text(copied_chunk, new)
+            llm.reply = "日当は五千円です [S1]。"
+            answer, _, changed = run_saved_question(store, llm, copy, copy_id)
+            self.assertEqual(changed, {"text": True, "evidence": True})
+            self.assertEqual(answer.report["source_excerpts"]["S1"], new)
+
+            llm.reply = "日当は三千円です [S1]。"
+            answer, _, changed = run_saved_question(store, llm, original, original_id)
+            self.assertEqual(changed, {"text": False, "evidence": False})
+            self.assertEqual(answer.report["source_excerpts"]["S1"], old)
+
     def test_merge_preserves_saved_questions_in_destination_and_trash(self) -> None:
         question = "出張規程の日当はいくらですか？"
         shared = "出張規程の日当の金額を確認してください。"
