@@ -10,6 +10,7 @@ import os
 import re
 import socket
 import sqlite3
+import ssl
 import sys
 import tempfile
 import threading
@@ -439,6 +440,9 @@ class _PassthroughTLSContext:
     decision. Returning the socket unchanged keeps that decision on real HTTP
     parsing code while avoiding certificate generation in the unit suite.
     """
+
+    verify_mode = ssl.CERT_NONE
+    check_hostname = False
 
     def wrap_socket(self, sock: socket.socket, server_hostname: str | None = None) -> socket.socket:
         return sock
