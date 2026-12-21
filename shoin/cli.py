@@ -391,6 +391,9 @@ _STRINGS: dict[str, dict[str, str]] = {
             "元データが同一でも再抽出する（索引の手動編集は現行版から置き換わります）"
         ),
         "help.source.refresh_all": "ノートブック内の全ソースを一括再取込 (cron向け)",
+        "help.source.refresh_all.reextract": (
+            "ローカルファイルのみ再抽出する（URLは対象外、索引の手動編集を置き換えます）"
+        ),
         "help.source.diff": "過去の版から追加・削除された箇所を表示",
         "src.diff.none": "保存済みの旧版がありません。",
         "src.diff.empty": "追加・削除された箇所はありません。",
@@ -719,6 +722,9 @@ _STRINGS: dict[str, dict[str, str]] = {
         ),
         "help.source.reextract": "Re-extract unchanged source bytes (replaces indexed edits)",
         "help.source.refresh_all": "Re-fetch every source in a notebook (for cron)",
+        "help.source.refresh_all.reextract": (
+            "Re-extract local files only (skips URLs and replaces indexed edits)"
+        ),
         "help.source.diff": "Show added and removed passages since an earlier revision",
         "src.diff.none": "No previous revision saved.",
         "src.diff.empty": "No passages added or removed.",
@@ -883,6 +889,9 @@ def _build_parser() -> argparse.ArgumentParser:
         "refresh-all", help=_t("help.source.refresh_all")
     )
     src_ra.add_argument("notebook_id", type=int)
+    src_ra.add_argument(
+        "--reextract", action="store_true", help=_t("help.source.refresh_all.reextract"),
+    )
     src_missing = srcsub.add_parser("missing", help=_t("help.source.missing"))
     src_missing.add_argument("notebook_id", type=int)
     src_missing.add_argument("directory")
@@ -2330,7 +2339,7 @@ def _cmd_source(store: Store, llm: ChatBackend, args: argparse.Namespace) -> int
             if not changed:
                 print(_t("src.diff.empty"))
     elif action == "refresh-all":
-        results = refresh_all_sources(store, int(args.notebook_id), llm)
+        results = refresh_all_sources(store, int(args.notebook_id), llm, reextract=args.reextract)
         tally: dict[str, int] = {}
         for r in results:
             status = str(r["status"])

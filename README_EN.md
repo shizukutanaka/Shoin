@@ -112,6 +112,11 @@ run the current extractor even if the original bytes have not changed. The
 source ID stays the same. If the extracted passages differ, they replace the
 current text, including manual index edits, and the previous version is saved.
 
+To re-extract local files across a notebook, run
+`shoin source refresh-all <notebook_id> --reextract`. It skips URL sources
+and missing originals, and replaces manual index edits just like single-source
+re-extraction.
+
 New answers search only current text. Their citations open the version used
 to answer. Text lost before this feature cannot be recovered. For citations
 without a version number, use the saved excerpt and browse the source's history.
