@@ -25254,6 +25254,9 @@ class TestResidualGuards(unittest.TestCase):
                 # guard — import_notebook's existing malformed-document
                 # boundary classifies it as NOTEBOOK_IMPORT_INVALID.
                 "ValueError",
+                # Source-history shape, integer bounds and referential integrity
+                # use the same NOTEBOOK_IMPORT_INVALID boundary.
+                "ValueError", "ValueError", "ValueError",
             ] + ["StoreError"] * 109,  # +3: set_embedding non-real/unpackable/non-finite guards
                                       # +4: saved-question validation and scoped lookup/delete
                                       # +1: missing historical revision

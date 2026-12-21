@@ -681,6 +681,36 @@ def _import_str(value: Any) -> None:
     value.encode("utf-8")
 
 
+def _import_revision_int(value: Any, minimum: int = 0) -> int:
+    if not isinstance(value, int) or isinstance(value, bool) or not minimum <= value < 2**63:
+        raise ValueError("export revision fields must be SQLite integers in range")
+    return value
+
+
+def _import_source_history(
+    sources: list[dict[str, Any]], rows: Any,
+) -> list[dict[str, Any]]:
+    if not isinstance(rows, list):
+        raise ValueError("export source history must be an array")
+    current = {
+        _import_revision_int(s["id"], 1): _import_revision_int(s.get("content_rev", 0))
+        for s in sources
+    }
+    seen: set[tuple[int, int, int, int]] = set()
+    for row in rows:
+        source_id = _import_revision_int(row["source_id"], 1)
+        rev = _import_revision_int(row["rev"])
+        seq = _import_revision_int(row["seq"])
+        chunk_id = _import_revision_int(row["id"], 1)
+        key = (source_id, rev, seq, chunk_id)
+        if rev >= current.get(source_id, 0) or key in seen:
+            raise ValueError("export has an invalid or duplicate historical chunk")
+        _import_str(row["context"])
+        _import_str(row["text"])
+        seen.add(key)
+    return rows
+
+
 _IMPORTED_ORIGIN_PREFIX = "imported:"
 
 
@@ -1602,7 +1632,10 @@ class Store:
         call _notebook_tree_dict directly, so the snapshot lives here at
         the standalone-read boundary only."""
         with self.read_snapshot():
-            return self._notebook_tree_dict(notebook_id)
+            payload = self._notebook_tree_dict(notebook_id)
+            if any(source["content_rev"] for source in payload["sources"]):
+                payload["source_history"] = self._notebook_source_history(notebook_id)
+            return payload
 
     def import_notebook(self, payload: dict[str, Any]) -> Notebook:
         """Insert an export document as a NEW notebook (v0.2.655).
@@ -1685,6 +1718,10 @@ class Store:
                 for k in ("title", "origin", "sha256", "added_at"):
                     _import_str(s[k])
                 _meta_text(s.get("meta"))
+            history = (
+                _import_source_history(sources, payload["source_history"])
+                if "source_history" in payload else None
+            )
             for c in chunks:
                 if c["source_id"] not in src_ids:
                     raise StoreError(
@@ -1774,7 +1811,7 @@ class Store:
                 )
                 new_id = int(cur.lastrowid or 0)
                 self._insert_tree_rows(
-                    new_id, sources, chunks, notes, studio_outputs, messages
+                    new_id, sources, chunks, notes, studio_outputs, messages, history=history,
                 )
         except sqlite3.InterfaceError as exc:
             # Unbindable value types (dict where TEXT belongs) are a
@@ -1858,7 +1895,11 @@ class Store:
                     seen_sha[sha] = s
                     s["sha256"] = sha
                     break
-                if sorted(_corpus(owner)) == mine:
+                # Identical live passages do not imply identical historical revisions.
+                versioned = history is not None and (
+                    s.get("content_rev") or (isinstance(owner, dict) and owner.get("content_rev"))
+                )
+                if not versioned and sorted(_corpus(owner)) == mine:
                     deduped.add(s["id"])
                     dedupe_owner[s["id"]] = owner
                     break
