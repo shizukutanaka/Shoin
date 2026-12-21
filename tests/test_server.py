@@ -2725,6 +2725,52 @@ class ServerTest(unittest.TestCase):
         self.assertEqual([s["title"] for s in body["sources"]], ["memo.txt"])
         self.assertEqual([n["title"] for n in body["notes"]], ["memo"])
 
+    def test_nb_tree_transfer_preserves_japanese_citation_revisions(self) -> None:
+        from shoin.pipeline import _NoEmbed
+        from shoin.qa import ask
+
+        old = "指定避難先は旧体育館です。"
+        new = "指定避難先は中央公民館です。"
+        with Store(self.server.RequestHandlerClass.db) as store:
+            nb = store.create_notebook("防災").id
+            src = store.add_source(nb, "txt", "避難手順", "避難手順.txt", "hash")
+            [cid] = store.add_chunks(src.id, [old], ["避難手順 > 指定避難先"])
+            ask(store, _NoEmbed(), nb, "指定避難先は？")
+            store.update_chunk_text(cid, new)
+            ask(store, _NoEmbed(), nb, "指定避難先は？")
+        status, doc = self._json("GET", f"/api/notebooks/{nb}/export?format=tree")
+        self.assertEqual(status, 200)
+        status, copied = self._json("POST", "/api/notebooks/import", doc)
+        self.assertEqual(status, 201)
+        _, detail = self._json("GET", f"/api/notebooks/{copied['id']}")
+        [copied_src] = detail["sources"]
+        sid = copied_src["id"]
+        self.assertNotEqual(sid, src.id)
+        self.assertEqual(self._json("GET", f"/api/sources/{sid}/versions"), (
+            200, {"current": 1, "history": [0], "more": False},
+        ))
+        reports = [m["report"] for m in detail["messages"] if m["role"] == "assistant"]
+        self.assertEqual(len(reports), 2)
+        for rev, (report, text) in enumerate(zip(reports, (old, new), strict=True)):
+            self.assertEqual(report["source_id_map"], {"S1": sid})
+            self.assertEqual(report["source_revisions"], {"S1": rev})
+            self.assertIn(text, report["source_excerpts"]["S1"])
+            [cited] = report["source_chunk_ids"]["S1"]
+            if rev == 0:
+                self.assertEqual(cited, cid)
+            else:
+                self.assertNotEqual(cited, cid)
+            status, page = self._json("GET", f"/api/sources/{sid}/text?rev={rev}")
+            self.assertEqual(status, 200)
+            self.assertEqual(page["chunks"], [{"id": cited, "seq": 0, "text": text}])
+        doc.pop("source_history")
+        status, legacy = self._json("POST", "/api/notebooks/import", doc)
+        self.assertEqual(status, 201)
+        _, detail = self._json("GET", f"/api/notebooks/{legacy['id']}")
+        reports = [m["report"] for m in detail["messages"] if m["role"] == "assistant"]
+        self.assertNotIn("source_revisions", reports[0])
+        self.assertIn(old, reports[0]["source_excerpts"]["S1"])
+
     def test_nb_tree_export_and_import_round_trip(self) -> None:
         """GET .../export?format=tree emits the portable document; POST
         /api/notebooks/import re-inserts it under fresh ids (v0.2.655)."""

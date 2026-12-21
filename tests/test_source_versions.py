@@ -10,7 +10,7 @@ from shoin.ingest import extract_file
 from shoin.pipeline import _NoEmbed
 from shoin.qa import ask
 from shoin.search import retrieve
-from shoin.store import Store
+from shoin.store import Store, StoreError
 
 
 class LocalLLM:
@@ -30,6 +30,46 @@ class LocalLLM:
 
 
 class SourceVersionTest(unittest.TestCase):
+    def test_tree_import_rejects_invalid_revision_rows(self) -> None:
+        with Store(":memory:") as store:
+            nb = store.create_notebook("防災").id
+            source = store.add_source(nb, "txt", "避難手順", "手順.txt", "hash")
+            [cid] = store.add_chunks(source.id, ["指定避難先は旧体育館です。"])
+            store.update_chunk_text(cid, "指定避難先は中央公民館です。")
+            doc = store.export_notebook(nb)
+            [row] = doc["source_history"]
+            invalid = (
+                None, [row, row], [{**row, "source_id": source.id + 1}],
+                [{**row, "rev": 1}], [{**row, "rev": True}],
+                [{**row, "seq": 2**63}], [{**row, "text": ["invalid"]}],
+            )
+            for rows in invalid:
+                with self.subTest(rows=rows), self.assertRaises(StoreError) as exc:
+                    store.import_notebook({**doc, "source_history": rows})
+                self.assertEqual(exc.exception.code, "NOTEBOOK_IMPORT_INVALID")
+            self.assertEqual([n.id for n in store.list_notebooks()], [nb])
+
+    def test_tree_import_does_not_conflate_different_histories_with_same_live_text(self) -> None:
+        with Store(":memory:") as store:
+            nb = store.create_notebook("防災").id
+            current = "指定避難先は中央公民館です。"
+            old = ["指定避難先は旧体育館です。", "指定避難先は学校です。"]
+            for i, text in enumerate(old):
+                source = store.add_source(nb, "txt", f"避難手順{i}", f"{i}.txt", f"hash{i}")
+                [cid] = store.add_chunks(source.id, [text])
+                store.update_chunk_text(cid, current)
+            doc = store.export_notebook(nb)
+            doc["sources"][1]["sha256"] = doc["sources"][0]["sha256"]
+            copied = store.import_notebook(doc)
+            copies = store.sources_for_notebook(copied.id)
+            self.assertEqual(len(copies), 2)
+            for source, text in zip(copies, old, strict=True):
+                [(cid, _, archived)] = store.source_revision_rows(
+                    source.id, 0, limit=1, offset=0,
+                )
+                self.assertEqual(archived, text)
+                self.assertEqual(store.text_chunks_for_source(source.id), [(0, current)])
+
     def test_reextract_same_bytes_repairs_japanese_index_and_keeps_history(self) -> None:
         evidence = "設備異常時の連絡先は夜間受付の内線３１７です。"
         with tempfile.TemporaryDirectory() as tmp:

@@ -119,6 +119,10 @@ without a version number, use the saved excerpt and browse the source's history.
 Restoring a source or notebook from Trash also restores its saved revisions.
 Items already in Trash before this change do not regain lost revisions.
 
+To move a notebook with its source history and revision-linked citations, use
+`shoin export <notebook_id> --format tree` and load the JSON with `shoin import <file>`.
+Older JSON exports that did not include the history cannot recover it.
+
 ### Save recurring questions
 
 Type a question in the chat box and choose **Save question**. Under **Saved
