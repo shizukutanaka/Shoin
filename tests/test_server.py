@@ -2924,6 +2924,50 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(status, 404)
         self.assertEqual(err["error"]["code"], "NOTEBOOK_NOT_FOUND")
 
+    def test_nb_merge_keeps_japanese_historical_citations(self) -> None:
+        from shoin.pipeline import _NoEmbed
+        from shoin.qa import ask
+
+        old = "夜間の避難経路は東階段です。"
+        new = "夜間の避難経路は西階段です。"
+        with Store(self.server.RequestHandlerClass.db) as store:
+            target = store.create_notebook("防災台帳").id
+            incoming = store.create_notebook("夜間の避難手順").id
+            src = store.add_source(incoming, "txt", "避難手順", "避難手順.txt", "hash")
+            [cid] = store.add_chunks(src.id, [old], ["夜間"])
+            answer = ask(store, _NoEmbed(), incoming, "夜間の避難経路は？")
+            store.add_studio_output(incoming, "briefing", f"{old} [S1]", json.dumps(answer.report))
+            store.update_chunk_text(cid, new)
+            ask(store, _NoEmbed(), incoming, "夜間の避難経路は？")
+        versions = (200, {"current": 1, "history": [0], "more": False})
+        self.assertEqual(self._json("GET", f"/api/sources/{src.id}/versions"), versions)
+
+        path = f"/api/notebooks/{target}"
+        status, _ = self._json("POST", f"{path}/merge", {"source_id": incoming})
+        self.assertEqual(status, 200)
+        status, detail = self._json("GET", path)
+        self.assertEqual(status, 200)
+        [merged] = detail["sources"]
+        sid = merged["id"]
+        self.assertNotEqual(sid, src.id)
+        self.assertEqual(self._json("GET", f"/api/sources/{sid}/versions"), versions)
+
+        [before, after] = [m["report"] for m in detail["messages"] if m["role"] == "assistant"]
+        [studio] = detail["studio"]
+        for field in ("source_id_map", "source_revisions", "source_chunk_ids", "source_excerpts"):
+            self.assertEqual(studio["report"][field], before[field])
+        for rev, report, text in [(0, before, old), (1, after, new)]:
+            self.assertEqual(report["source_id_map"], {"S1": sid})
+            self.assertEqual(report["source_revisions"], {"S1": rev})
+            [cited] = report["source_chunk_ids"]["S1"]
+            if rev == 0:
+                self.assertEqual(cited, cid)
+            else:
+                self.assertNotEqual(cited, cid)
+            status, page = self._json("GET", f"/api/sources/{sid}/text?rev={rev}")
+            self.assertEqual(status, 200)
+            self.assertEqual(page["chunks"], [{"id": cited, "seq": 0, "text": text}])
+
     def test_nb_merge_endpoint(self) -> None:
         """POST /api/notebooks/{id}/merge (v0.2.656): folds the source
         notebook's tree in under fresh ids and archives the emptied

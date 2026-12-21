@@ -123,6 +123,9 @@ To move a notebook with its source history and revision-linked citations, use
 `shoin export <notebook_id> --format tree` and load the JSON with `shoin import <file>`.
 Older JSON exports that did not include the history cannot recover it.
 Duplicating a notebook also keeps its source history and links to cited revisions.
+Merging notebooks preserves these links and their revision history in the
+destination. Sources with revision history stay separate even if their current
+text matches.
 
 ### Save recurring questions
 

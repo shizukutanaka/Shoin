@@ -1883,13 +1883,16 @@ class Store:
             )
         # sha -> owner: an existing sources.id (int) or the dict of a doc
         # source still waiting for its INSERT (in-document collisions).
-        seen_sha: dict[str, Any] = {
-            str(row[1]): int(row[0])
-            for row in self.conn.execute(
-                "SELECT id, sha256 FROM sources WHERE notebook_id=?",
-                (notebook_id,),
-            )
-        }
+        existing_versioned: set[int] = set()
+        seen_sha: dict[str, Any] = {}
+        for row in self.conn.execute(
+            "SELECT id, sha256, content_rev FROM sources WHERE notebook_id=?",
+            (notebook_id,),
+        ):
+            source_id = int(row["id"])
+            seen_sha[str(row["sha256"])] = source_id
+            if row["content_rev"]:
+                existing_versioned.add(source_id)
 
         def _corpus(owner: Any) -> list[tuple[Any, str]]:
             if isinstance(owner, int):
@@ -1915,8 +1918,12 @@ class Store:
                     s["sha256"] = sha
                     break
                 # Identical live passages do not imply identical historical revisions.
+                owner_versioned = (
+                    owner in existing_versioned
+                    if isinstance(owner, int) else owner.get("content_rev")
+                )
                 versioned = history is not None and (
-                    s.get("content_rev") or (isinstance(owner, dict) and owner.get("content_rev"))
+                    s.get("content_rev") or owner_versioned
                 )
                 if not versioned and sorted(_corpus(owner)) == mine:
                     deduped.add(s["id"])
@@ -2095,6 +2102,7 @@ class Store:
                     doc["notes"],
                     doc["studio_outputs"],
                     doc["messages"],
+                    history=doc["source_history"],
                 )
                 # The archive is the same serialized tree — under the
                 # lock it is exactly what the delete removes.

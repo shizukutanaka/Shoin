@@ -30,6 +30,39 @@ class LocalLLM:
 
 
 class SourceVersionTest(unittest.TestCase):
+    def test_merge_keeps_same_live_text_separate_when_either_source_has_history(self) -> None:
+        old = "夜間の避難経路は東階段です。"
+        current = "夜間の避難経路は西階段です。"
+        for versioned_side in ("target", "incoming"):
+            with self.subTest(versioned_side=versioned_side), Store(":memory:") as store:
+                target = store.create_notebook("防災台帳").id
+                incoming = store.create_notebook("夜間の避難手順").id
+                for side, notebook in (("target", target), ("incoming", incoming)):
+                    src = store.add_source(notebook, "txt", side, "手順.txt", "same-hash")
+                    versioned = side == versioned_side
+                    [cid] = store.add_chunks(src.id, [old if versioned else current])
+                    if versioned:
+                        store.update_chunk_text(cid, current)
+                    ask(store, _NoEmbed(), notebook, "夜間の避難経路は？")
+
+                store.merge_notebooks(target, incoming)
+                sources = {src.title: src for src in store.sources_for_notebook(target)}
+                self.assertEqual(set(sources), {"target", "incoming"})
+                reports = [
+                    json.loads(row["citation_report"]) for row in store.list_messages(target)
+                    if row["role"] == "assistant"
+                ]
+                for side, report in zip(("target", "incoming"), reports, strict=True):
+                    src = sources[side]
+                    versioned = side == versioned_side
+                    self.assertEqual(store.source_revisions(src.id), [0] if versioned else [])
+                    self.assertEqual(report["source_id_map"], {"S1": src.id})
+                    self.assertEqual(report["source_revisions"], {"S1": int(versioned)})
+                    [cid] = report["source_chunk_ids"]["S1"]
+                    self.assertEqual(
+                        store.id_seq_text_chunks_for_source(src.id), [(cid, 0, current)],
+                    )
+
     def test_tree_import_rejects_invalid_revision_rows(self) -> None:
         with Store(":memory:") as store:
             nb = store.create_notebook("防災").id
