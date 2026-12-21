@@ -4098,6 +4098,66 @@ class TestConnectionHeaderWireSemantics(unittest.TestCase):
                 self.assertFalse(connection_field_is_malformed((value,)))
 
 
+class TestHTTPWireMediaTypeGrammar(unittest.TestCase):
+    """Media-type parameters have exact token/quoted-string boundaries."""
+
+    def test_parse_media_type_valid_surface_forms(self) -> None:
+        from shoin.httpwire import charset_parameters, parse_media_type
+
+        valid = (
+            ("text/plain", (), None),
+            ("text/plain; charset=iso-8859-1", (("charset", "iso-8859-1"),), "iso-8859-1"),
+            ('text/plain; charset="iso-8859-1"', (("charset", "iso-8859-1"),), "iso-8859-1"),
+            ("Text/Plain; Charset=UTF-8", (("charset", "UTF-8"),), "UTF-8"),
+            ("text/plain;;charset=utf-8", (("charset", "utf-8"),), "utf-8"),
+            ("text/plain;", (), None),
+            ("text/plain ; charset=utf-8", (("charset", "utf-8"),), "utf-8"),
+            ('text/plain; x="a;charset=utf-8;b"; charset=iso-8859-1', None, "iso-8859-1"),
+        )
+        for value, parameters, charset in valid:
+            with self.subTest(value=value):
+                media = parse_media_type(value)
+                self.assertIsNotNone(media)
+                assert media is not None
+                self.assertEqual((media.type, media.subtype), ("text", "plain"))
+                if parameters is not None:
+                    self.assertEqual(media.parameters, parameters)
+                self.assertEqual(charset_parameters(media), (charset, False))
+
+    def test_parse_media_type_rejects_malformed_items(self) -> None:
+        from shoin.httpwire import parse_media_type
+
+        malformed = (
+            "text",
+            "text/",
+            "text/pl ain",
+            "text/plain; charset =utf-8",
+            "text/plain; charset= utf-8",
+            'text/plain; charset="utf-8',
+            "text/plain; broken; charset=utf-8",
+            "text/plain; charset==utf-8",
+            "text/plain; charset=utf-8ぐ",
+            "text/plain; x=\x00; charset=utf-8",
+            "text/plain; x=\x7f; charset=utf-8",
+            'text/plain; x="unterminated',
+        )
+        for value in malformed:
+            with self.subTest(value=value):
+                self.assertIsNone(parse_media_type(value))
+
+    def test_charset_parameters_detect_conflicting_repetition(self) -> None:
+        from shoin.httpwire import charset_parameters, parse_media_type
+
+        media = parse_media_type("text/plain; charset=utf-8; charset=iso-8859-1")
+        self.assertIsNotNone(media)
+        assert media is not None
+        self.assertEqual(charset_parameters(media), ("utf-8", True))
+        same = parse_media_type('text/plain; charset=utf-8; charset="UTF-8"')
+        self.assertIsNotNone(same)
+        assert same is not None
+        self.assertEqual(charset_parameters(same), ("utf-8", False))
+
+
 class TestIngest(unittest.TestCase):
     def test_webvtt_extracts_cues_without_metadata_or_markup(self) -> None:
         lines = [
@@ -5298,6 +5358,143 @@ class TestIngest(unittest.TestCase):
         kind, result = outcome
         self.assertEqual(kind, "success")
         self.assertEqual(result.text, text)
+        self.assertEqual(len(requests), 1)
+
+
+    def test_extract_url_malformed_content_type_is_contained(self) -> None:
+        """Malformed media-type parameters cannot be dropped to recover a charset/type."""
+        import shoin.ingest as ing
+
+        body = "café au lait - texte suffisamment long.".encode("iso-8859-1")
+        shapes = (
+            b"text/plain; charset = iso-8859-1",
+            b'text/plain; charset="iso-8859-1',
+            b"text/plain; broken; charset=iso-8859-1",
+            b"text/plain; charset==iso-8859-1",
+            "text/plain; charset=iso-8859-1ぐ".encode(),
+            b"text/plain; x=\x00; charset=iso-8859-1",
+            b"text/plain; x=\x7f; charset=iso-8859-1",
+            b"text/plain; charset=iso-8859-1; charset=utf-8",
+            b'text/plain; note="unterminated, text/html; charset=utf-8',
+            b"text",
+        )
+        for value in shapes:
+            with self.subTest(value=value):
+                response = raw_http_response(((b"Content-Type", value),), body)
+                outcome, requests, _validated, _port = fetch_with_raw_responses(
+                    lambda _port, response=response: (response,), ing.extract_url
+                )
+                kind, result = outcome
+                self.assertEqual(kind, "error")
+                self.assertIsInstance(result, IngestError)
+                self.assertEqual(result.code, "INGEST_FETCH_FAILED")
+                message = str(result)
+                self.assertIn("Content-Type", message)
+                self.assertRegex(message, r"\A[\x20-\x7e]+\Z")
+                self.assertEqual(len(requests), 1)
+
+    def test_extract_url_valid_content_type_parameter_surface_positive_controls(self) -> None:
+        """RFC-valid empty and quoted parameter forms keep their exact meaning."""
+        import shoin.ingest as ing
+
+        text = "café au lait - texte suffisamment long."
+        body = text.encode("iso-8859-1")
+        shapes = (
+            b"text/plain;;charset=iso-8859-1",
+            b"text/plain ; charset=iso-8859-1",
+            b'text/plain; x="a;charset=utf-8;b"; charset=iso-8859-1',
+        )
+        for value in shapes:
+            with self.subTest(value=value):
+                response = raw_http_response(((b"Content-Type", value),), body)
+                outcome, requests, _validated, _port = fetch_with_raw_responses(
+                    lambda _port, response=response: (response,), ing.extract_url
+                )
+                kind, result = outcome
+                self.assertEqual(kind, "success")
+                self.assertEqual(result.text, text)
+                self.assertEqual(len(requests), 1)
+
+    def test_extract_url_parameter_text_does_not_select_type_dispatch(self) -> None:
+        """A valid parameter mentioning pdf/html is not the media type itself."""
+        import shoin.ingest as ing
+
+        # The markup-shaped text makes an accidental text/html dispatch visible:
+        # the HTML extractor would remove the tags, while the correct text/plain
+        # representation preserves them literally.
+        text = "café <b>gras</b> fin - texte suffisamment long."
+        body = text.encode("iso-8859-1")
+        for value in (
+            b'text/plain; note="application/pdf"; charset=iso-8859-1',
+            b'text/plain; note="text/html"; charset=iso-8859-1',
+        ):
+            with self.subTest(value=value):
+                response = raw_http_response(((b"Content-Type", value),), body)
+                outcome, requests, _validated, _port = fetch_with_raw_responses(
+                    lambda _port, response=response: (response,), ing.extract_url
+                )
+                kind, result = outcome
+                self.assertEqual(kind, "success")
+                self.assertEqual(result.text, text)
+                self.assertEqual(len(requests), 1)
+
+    def test_extract_url_invalid_content_encoding_item_is_wire_error(self) -> None:
+        """A malformed non-empty content-coding is invalid wire, not an unknown coding."""
+        import gzip as _gzip
+
+        import shoin.ingest as ing
+
+        body = _gzip.compress(b"plain ascii body text")
+        shapes = (
+            b"g zip",
+            b'"gzip"',
+            b"gzip;;x",
+            "gzipぐ".encode(),
+            b"gzip\x00",
+            b"gzip\x7f",
+            b"gzip, g zip",
+        )
+        for value in shapes:
+            with self.subTest(value=value):
+                response = raw_http_response(
+                    (
+                        (b"Content-Type", b"text/plain"),
+                        (b"Content-Encoding", value),
+                    ),
+                    body,
+                )
+                outcome, requests, _validated, _port = fetch_with_raw_responses(
+                    lambda _port, response=response: (response,), ing.extract_url
+                )
+                kind, result = outcome
+                self.assertEqual(kind, "error")
+                self.assertIsInstance(result, IngestError)
+                self.assertEqual(result.code, "INGEST_FETCH_FAILED")
+                message = str(result)
+                self.assertIn("invalid Content-Encoding", message)
+                self.assertRegex(message, r"\A[\x20-\x7e]+\Z")
+                self.assertEqual(len(requests), 1)
+
+    def test_extract_url_valid_empty_content_encoding_element_positive_control(self) -> None:
+        """Empty list positions contribute no coding; the gzip item still decodes."""
+        import gzip as _gzip
+
+        import shoin.ingest as ing
+
+        plain = b"plain ascii body text"
+        response = raw_http_response(
+            (
+                (b"Content-Type", b"text/plain"),
+                (b"Content-Encoding", b"gzip,,"),
+            ),
+            _gzip.compress(plain),
+        )
+        outcome, requests, _validated, _port = fetch_with_raw_responses(
+            lambda _port: (response,), ing.extract_url
+        )
+        kind, result = outcome
+        self.assertEqual(kind, "success")
+        self.assertEqual(result.text, plain.decode())
         self.assertEqual(len(requests), 1)
 
     def test_extract_url_duplicate_content_encoding_remains_list_concatenation(self) -> None:
@@ -7219,6 +7416,21 @@ class TestIngest(unittest.TestCase):
         self.assertEqual(_charset_from_ctype('text/html; charset="windows-1252"'), "windows-1252")
         self.assertIsNone(_charset_from_ctype("text/html"))
         self.assertIsNone(_charset_from_ctype("application/json"))
+
+    def test_html_meta_content_type_keeps_legacy_lenient_charset_form(self) -> None:
+        """The local-HTML meta path is not wire Content-Type grammar.
+
+        Wave 327 strict parsing applies to HTTP response metadata. It must not
+        narrow the historically accepted charset extraction for legacy local
+        HTML, where the meta content may omit the media type or carry whitespace
+        around ``=``.
+        """
+        from shoin.ingest import _charset_from_meta_content
+
+        self.assertEqual(_charset_from_meta_content("charset=shift_jis"), "shift_jis")
+        self.assertEqual(
+            _charset_from_meta_content("text/html; charset = shift_jis"), "shift_jis"
+        )
 
     def test_decode_malformed_charset_hint_falls_through(self) -> None:
         """A malformed charset hint must degrade to the default chain.
@@ -13454,7 +13666,12 @@ class TestLLMClient(unittest.TestCase):
             resp = MagicMock()
             resp.__enter__ = lambda s: s
             resp.__exit__ = MagicMock(return_value=False)
-            resp.getheader.return_value = "application/json"
+            resp.headers = None
+            resp.getheader.side_effect = (
+                lambda name, default=None: "application/json"
+                if name == "Content-Type"
+                else default
+            )
             return resp
 
         with patch("shoin.llm._urlopen", side_effect=_capture_ct):
@@ -13581,7 +13798,12 @@ class TestLLMClient(unittest.TestCase):
         mock_resp = MagicMock()
         mock_resp.__enter__ = lambda s: s
         mock_resp.__exit__ = MagicMock(return_value=False)
-        mock_resp.getheader.return_value = "text/html; charset=utf-8"
+        mock_resp.headers = None
+        mock_resp.getheader.side_effect = (
+            lambda name, default=None: "text/html; charset=utf-8"
+            if name == "Content-Type"
+            else default
+        )
 
         with patch("shoin.llm._urlopen", return_value=mock_resp):
             client = LLMClient(base_url="http://localhost:11434/v1")
@@ -13596,11 +13818,58 @@ class TestLLMClient(unittest.TestCase):
         mock_resp = MagicMock()
         mock_resp.__enter__ = lambda s: s
         mock_resp.__exit__ = MagicMock(return_value=False)
-        mock_resp.getheader.return_value = "application/json"
+        mock_resp.headers = None
+        mock_resp.getheader.side_effect = (
+            lambda name, default=None: "application/json"
+            if name == "Content-Type"
+            else default
+        )
 
         with patch("shoin.llm._urlopen", return_value=mock_resp):
             client = LLMClient(base_url="http://localhost:11434/v1")
             self.assertTrue(client.available())
+
+
+    def test_available_malformed_content_type_is_not_json_capability(self) -> None:
+        """Malformed media-type surface cannot smuggle a json substring into health."""
+        health_body = b'{"models":[]}'
+        malformed = (
+            b"applicationjson",
+            b"application/json; charset = utf-8",
+            b'application/json; charset="utf-8',
+            b"application/json; broken",
+            b"application/json; charset==utf-8",
+            b"application/json; x=\x00",
+            b"application/json; x=\x7f",
+            b"application/json, text/html",
+            b'text/html; note="x, application/json',
+        )
+        for value in malformed:
+            with self.subTest(value=value):
+                response = raw_http_response(((b"Content-Type", value),), health_body)
+                outcome, requests = llm_with_raw_response(
+                    response, lambda client: client.available()
+                )
+                self.assertEqual(outcome, ("success", False))
+                self.assertEqual(len(requests), 1)
+
+    def test_available_valid_content_type_surface_positive_controls(self) -> None:
+        """Syntactically valid empty parameters do not block a real JSON media type."""
+        health_body = b'{"models":[]}'
+        for value, expected in (
+            (b"application/json", True),
+            (b"application/json;;charset=utf-8", True),
+            (b"application/json ; charset=utf-8", True),
+            (b"application/problem+json", True),
+            (b"text/plain; note=json", False),
+        ):
+            with self.subTest(value=value):
+                response = raw_http_response(((b"Content-Type", value),), health_body)
+                outcome, requests = llm_with_raw_response(
+                    response, lambda client: client.available()
+                )
+                self.assertEqual(outcome, ("success", expected))
+                self.assertEqual(len(requests), 1)
 
     def test_available_returns_false_when_response_lacks_getheader(self) -> None:
         """available() must return False (not raise AttributeError) when the response
@@ -26151,7 +26420,10 @@ class TestResidualGuards(unittest.TestCase):
             #     email.parser can reinterpret the physical line structure.
             # +1 wave 312: truncated response header containment.
             # +1 wave 317: end-to-end response fields marked hop-by-hop are refused.
-            "ingest.py": ["IngestError"] * 67 + ["zlib.error", "RE-RAISE", "RE-RAISE"],
+            # +3 wave 327: malformed/charset-conflicting Content-Type and malformed
+            #     Content-Encoding items are coded fetch failures rather than partially
+            #     interpreted representation metadata.
+            "ingest.py": ["IngestError"] * 70 + ["zlib.error", "RE-RAISE", "RE-RAISE"],
             "archive.py": ["ArchiveError"] * 33,  # Includes the worksheet notes root guard.
             "ocr.py": ["OCRError"] * 10 + ["first_error(ref)"],
              # +2: pdf_to_text's page-count + extracted-text bounds —
@@ -26185,8 +26457,12 @@ class TestResidualGuards(unittest.TestCase):
             # wave 322: +1 _ResponseProtocolError / -1 urllib.error.HTTPError
             # for a redirect target whose scheme would leave HTTP — containment
             # before urllib handler dispatch replaces the stdlib control-flow error.
+            # wave 327: +3 _ResponseProtocolError inside Content-Type validation
+            # (conflicting repetition, malformed media type, conflicting charset);
+            # available() still fails closed to False rather than treating malformed
+            # text as JSON capability.
             "llm.py": (
-                ["LLMError"] * 24 + ["_ResponseProtocolError"] * 16
+                ["LLMError"] * 24 + ["_ResponseProtocolError"] * 19
                 + ["urllib.error.HTTPError"] + ["RE-RAISE"] * 2
             ),
             # +1 RE-RAISE: _post retry loop re-raises the same coded error
@@ -26457,7 +26733,11 @@ class TestResidualGuards(unittest.TestCase):
             # config.py +1: is_http_url's scheme compare — URI schemes are
             # ASCII-case-insensitive by RFC 3986 §3.1, while casefold()
             # would fold U+017F to ASCII s and misrecognize 'httpſ://'.
-            "config.py": 4, "ingest.py": 4, "search.py": 4,
+            # ingest.py -2: Content-Type type/charset extraction is structured
+            # media-type parsing rather than lowercase substring scanning;
+            # +1: the legacy local-HTML meta charset probe remains an ASCII-token
+            # compare so wave 327 does not narrow local-file compatibility.
+            "config.py": 4, "ingest.py": 3, "search.py": 4,
             # llm.py +1: cleartext-credential warning's scheme compare —
             # URI schemes are ASCII-case-insensitive by RFC 3986 §3.1
             # (v0.2.676).

@@ -39,7 +39,15 @@ from .config import (
     VERSION,
     redact_url_credentials,
 )
-from .httpwire import connection_field_is_malformed, connection_options
+from .httpwire import (
+    MediaType,
+    charset_parameters,
+    connection_field_is_malformed,
+    connection_options,
+    is_http_token,
+    parse_media_type,
+    split_comma_quoted,
+)
 from .ocr import OCRError, scan
 
 _EXT_KIND = {
@@ -1286,53 +1294,20 @@ def _read_chunked_body(resp: http.client.HTTPResponse, limit: int) -> bytes:
             raise IngestError("INGEST_FETCH_FAILED", "chunk data is not CRLF-terminated")
 
 
-def _content_type_field_values(value: str) -> list[str]:
-    """Split a comma-combined Content-Type only at commas outside quoted strings."""
-    parts: list[str] = []
-    part: list[str] = []
-    quoted = False
-    escaped = False
-    significant = ""
-    for ch in value:
-        if escaped:
-            part.append(ch)
-            escaped = False
-            continue
-        if quoted and ch == "\\":
-            part.append(ch)
-            escaped = True
-            continue
-        if ch == '"' and (quoted or significant == "="):
-            part.append(ch)
-            quoted = not quoted
-            if not quoted:
-                significant = ch
-            continue
-        if ch == "," and not quoted:
-            parts.append("".join(part).strip(" \t"))
-            part = []
-            significant = ""
-            continue
-        part.append(ch)
-        if not quoted and ch not in " \t":
-            significant = ch
-    parts.append("".join(part).strip(" \t"))
-    return parts
-
-
 def _content_type_text(resp: http.client.HTTPResponse) -> str:
-    """Read Content-Type without interpreting a comma-combined singleton.
+    """Read and validate Content-Type without interpreting a comma-combined singleton.
 
     Content-Type is defined as one media-type, not a list field. Repeating the
     same field line — directly or through the combined comma form — is redundant
     but unambiguous; preserving that single value keeps its charset effective.
-    Conflicting repetitions have no single wire interpretation, and the invented
-    comma+space can otherwise erase the charset or change the type dispatch, so
-    they are contained as a fetch failure.
+    Conflicting repetitions have no single wire interpretation. A malformed
+    media type or parameter is likewise not a partially ignorable value: the
+    same surface carries both type dispatch and the charset used to decode the
+    representation, so dropping malformed items can change the stored document.
     """
     values: list[str] = []
     for line in _response_header_values(resp, "Content-Type"):
-        values.extend(_content_type_field_values(line.strip(" \t")))
+        values.extend(split_comma_quoted(line.strip(" \t")))
     if not values:
         return ""
     first = values[0]
@@ -1340,7 +1315,22 @@ def _content_type_text(resp: http.client.HTTPResponse) -> str:
         raise IngestError(
             "INGEST_FETCH_FAILED", "response has conflicting Content-Type headers"
         )
+    _parse_content_type(first)
     return first
+
+
+def _parse_content_type(ctype: str) -> MediaType:
+    """Parse one Content-Type value, rejecting malformed or ambiguous parameters."""
+    media = parse_media_type(ctype)
+    if media is None:
+        raise IngestError("INGEST_FETCH_FAILED", "response has invalid Content-Type")
+    _charset, charset_conflict = charset_parameters(media)
+    if charset_conflict:
+        raise IngestError(
+            "INGEST_FETCH_FAILED",
+            "response has conflicting Content-Type charset parameters",
+        )
+    return media
 
 
 def _redirect_location_text(resp: http.client.HTTPResponse) -> str:
@@ -1407,8 +1397,18 @@ def _decode_content_encoding(header: str | None, body: bytes) -> bytes:
     mojibake into the notebook with zero signal. Encodings are applied in
     reverse order (the header lists them in application order); anything we
     cannot decode (br, zstd, …) fails cleanly rather than poisoning the index.
+    Empty comma-list positions are valid HTTP list surface, but every
+    non-empty content-coding must be one token; otherwise it is malformed
+    wire metadata rather than an unknown coding name.
     """
-    encodings = [e.strip().lower() for e in (header or "").split(",") if e.strip()]
+    encodings: list[str] = []
+    for piece in (header or "").split(","):
+        item = piece.strip(" \t")
+        if not item:
+            continue
+        if not is_http_token(item):
+            raise IngestError("INGEST_FETCH_FAILED", "response has invalid Content-Encoding")
+        encodings.append(item.lower())
     for enc in reversed(encodings):
         if enc == "identity":
             continue
@@ -1652,8 +1652,23 @@ def _chapter_text(data: bytes, image_text: Callable[[str], str]) -> str:
 
 
 def _charset_from_ctype(ctype: str) -> str | None:
-    """Extract the charset parameter from a Content-Type header value."""
-    for part in ctype.split(";"):
+    """Extract the charset parameter from a syntactically valid Content-Type value."""
+    media = parse_media_type(ctype)
+    if media is None:
+        return None
+    charset, conflict = charset_parameters(media)
+    return None if conflict else charset
+
+
+def _charset_from_meta_content(content: str) -> str | None:
+    """Extract a charset from HTML meta content using its historically lenient form.
+
+    This is not wire Content-Type grammar: local legacy HTML commonly omits the
+    media type or leaves whitespace around ``=``. The strict parser above is for
+    the HTTP surface only; this helper preserves the pre-existing local-file
+    behavior rather than narrowing it as a side effect.
+    """
+    for part in content.split(";"):
         kv = part.strip().split("=", 1)
         if len(kv) == 2 and kv[0].strip().lower() == "charset":
             return kv[1].strip().strip('"').strip("'")
@@ -1671,7 +1686,7 @@ class _HTMLCharset(HTMLParser):
         meta = dict(attrs)
         self.charset = meta.get("charset")
         if self.charset is None and (meta.get("http-equiv") or "").casefold() == "content-type":
-            self.charset = _charset_from_ctype(meta.get("content") or "")
+            self.charset = _charset_from_meta_content(meta.get("content") or "")
 
 
 _XML_DECLARATION = re.compile(r"\A<\?xml[ \t\r\n][^?>]{0,768}\?>", re.IGNORECASE)
@@ -1720,7 +1735,10 @@ def _decode_local_html(data: bytes) -> str:
 def extract_url(url: str) -> Extracted:
     """Fetch and extract text from a public URL (html / pdf / plain text)."""
     body, ctype, final_url = fetch_url(url)
-    low = ctype.lower()
+    media = _parse_content_type(ctype) if ctype else None
+    # Parameters are auxiliary metadata, not part of type/subtype dispatch:
+    # their text must not turn a plain representation into pdf/html processing.
+    low = f"{media.type}/{media.subtype}" if media is not None else ""
     charset = _charset_from_ctype(ctype)
     pages_failed = 0
     if "pdf" in low or body.lstrip()[:4] == b"%PDF":

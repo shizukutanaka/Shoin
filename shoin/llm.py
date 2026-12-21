@@ -32,7 +32,13 @@ from .config import (
     url_has_userinfo,
     url_userinfo,
 )
-from .httpwire import connection_field_is_malformed, connection_options
+from .httpwire import (
+    charset_parameters,
+    connection_field_is_malformed,
+    connection_options,
+    parse_media_type,
+    split_comma_quoted,
+)
 
 CHAT_TIMEOUT_SEC = 180
 
@@ -602,6 +608,25 @@ def _validate_connection_header(resp: object) -> None:
         raise _ResponseProtocolError(problem)
 
 
+def _content_type_text(resp: object) -> str:
+    """Read and validate Content-Type without combining singleton repetitions."""
+    values: list[str] = []
+    for line in _response_header_values(resp, "Content-Type"):
+        values.extend(split_comma_quoted(line.strip(" \t")))
+    if not values:
+        return ""
+    first = values[0]
+    if any(value != first for value in values[1:]):
+        raise _ResponseProtocolError("response has conflicting Content-Type headers")
+    media = parse_media_type(first)
+    if media is None:
+        raise _ResponseProtocolError("response has invalid Content-Type")
+    _charset, charset_conflict = charset_parameters(media)
+    if charset_conflict:
+        raise _ResponseProtocolError("response has conflicting Content-Type charset parameters")
+    return first
+
+
 def _validate_response_framing(resp: object, *, cap_length: bool = True) -> None:
     """Validate framing headers before any body byte is interpreted."""
     _validate_connection_header(resp)
@@ -903,8 +928,11 @@ class LLMClient:
                 # path.  Without this check, available() returned True for nginx/http.server,
                 # causing every subsequent chat() to fail with SYSTEM_LLM_BAD_RESPONSE
                 # instead of the graceful SYSTEM_SERVICE_UNAVAILABLE degradation path.
-                ct = resp.getheader("Content-Type", "")
-                return "json" in ct
+                ct = _content_type_text(resp)
+                media = parse_media_type(ct)
+                if media is None:
+                    return False
+                return "json" in f"{media.type}/{media.subtype}"
         except (OSError, ValueError, http.client.HTTPException, AttributeError):
             # ValueError: unknown URL scheme.  HTTPException: BadStatusLine from a
             # non-HTTP server occupying the configured port.  AttributeError: urlopen
