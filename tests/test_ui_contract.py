@@ -469,7 +469,7 @@ const submit = value => {
     {notebook_id:4, source_id:14, notebook:"設備", title:"保全台帳",
      text:"中央倉庫の北側", section:"備品"},
     {notebook_id:9, source_id:17, notebook:"総務", title:"<資料>",
-     text:"中央倉庫の鍵", section:"防災"},
+     text:"中央倉庫の鍵", section:"防災", chunk_id:31},
   ];
   reply(1, hits); await current;
   reply(0, []); await stale;
@@ -480,7 +480,8 @@ const submit = value => {
   preview.onclick();
   assert.equal(dialog.open, false);
   assert.equal(focused, trigger);
-  assert.deepEqual(openedSource, [17, "<資料>", "中央倉庫の鍵", "防災"]);
+  assert.deepEqual(openedSource.slice(0, 4), [17, "<資料>", "中央倉庫の鍵", "防災"]);
+  assert.equal(openedSource[8], 31);
   assert.equal(openedNotebook, undefined);
   trigger.onclick(); notebook.onclick();
   assert.equal(openedNotebook, 9);
@@ -2078,6 +2079,39 @@ console.log("ok")
                 [node, str(js)], capture_output=True, text=True, timeout=60
             )
         self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+
+    def test_full_source_marks_and_scrolls_to_the_unchanged_search_hit(self) -> None:
+        if not shutil.which("node"):
+            self.skipTest("node not available; JS behavior check skipped")
+        src = _script()
+        fn = _js_block(src, "function appendSourceChunks") + "\n" + _js_block(
+            src, "function renderFullSource"
+        )
+        harness = """
+import assert from "node:assert/strict";
+const t = k => k;
+const scroll = [];
+const el = (tag, cls, text) => ({tag, cls, text, children:[],
+  prepend(x){ this.children.unshift(x); },
+  scrollIntoView(){ scroll.push(this.text); },
+});
+const container = {children:[], replaceChildren(){ this.children = []; },
+  append(x){ this.children.push(x); }};
+const marked = () => container.children.filter(x => x.cls === "src-chunk cited-chunk");
+""" + fn + """
+const contact = "停電時の連絡先は夜間受付の内線３１７です。";
+const chunks = [{id:4, text:contact}, {id:5, text:contact}];
+renderFullSource(container, chunks, null, contact, 5);
+assert.deepEqual(marked(), [container.children.at(-1)]);
+assert.equal(marked()[0].children[0].text, "viewer.search_hit");
+assert.deepEqual(scroll, [contact]);
+chunks[1].text = "停電時の連絡先は夜間受付の内線４０１です。";
+renderFullSource(container, chunks, null, contact, 5);
+assert.deepEqual(marked(), []);
+assert.deepEqual(scroll, [contact]);
+"""
+        rc, out = _run_node(harness)
+        self.assertEqual(rc, 0, out)
 
     def test_renderNotebook_clears_export_links_without_notebook(self) -> None:
         """v0.2.179 defect class: after the last notebook is deleted, the export
@@ -3737,7 +3771,7 @@ console.log("ok");
         )
         harness = (
             """\
-const calls = {fetches: [], toasts: []};
+const calls = {fetches: [], toasts: [], scrolled: []};
 const mk = () => {
   const n = {textContent: "", children: [], kids: [], dataset: {}, style: {},
     disabled: false, type: "", className: "", tag: "", onclick: null,
@@ -3748,7 +3782,8 @@ const mk = () => {
     classList: {add(){}, remove(){}, contains: () => false},
     remove(){ const c = n._parent; if (c){
       c.kids = c.kids.filter(k => k !== n); c.children = c.children.filter(k => k !== n); } },
-    focus(){}, addEventListener(){}, setAttribute(){}, scrollIntoView(){},
+    focus(){}, addEventListener(){}, setAttribute(){},
+    scrollIntoView(){ calls.scrolled.push(n.textContent); },
   };
   return n;
 };
@@ -3845,6 +3880,14 @@ const sig = {aborted: false};
   if (c3.kids.some(k => k.className === "src-chunk"))
     { console.error("edited rows spliced: "
         + c3.kids.map(k=>k.textContent).join("|")); process.exit(1) }
+  const c4 = mk();
+  wireSrcTextPager(c4, 7, {chunks: [], total: 5, offset: 0,
+    truncated: true, next_offset: 2, bytes_cap: 1000}, null, "E", sig, null, 5);
+  await c4.kids.find(k => k.className === "src-more").kids[0].onclick();
+  await c4.kids.find(k => k.className === "src-more").kids[0].onclick();
+  const searchHit = c4.kids.find(k => k.className === "src-chunk cited-chunk");
+  if (searchHit?.kids[0].textContent !== "viewer.search_hit" || calls.scrolled.join() !== "E")
+    { console.error("paged search hit not marked and scrolled to"); process.exit(1) }
   console.log("ok");
 })();
 """
