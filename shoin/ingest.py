@@ -1660,19 +1660,84 @@ def _charset_from_ctype(ctype: str) -> str | None:
     return None if conflict else charset
 
 
+_WHATWG_ENCODING_LABELS = frozenset("""
+866 ansi_x3.4-1968 arabic ascii asmo-708 big5 big5-hkscs chinese cn-big5 cp1250 cp1251 cp1252
+cp1253 cp1254 cp1255 cp1256 cp1257 cp1258 cp819 cp866 csbig5 cseuckr cseucpkdfmtjapanese
+csgb2312 csibm866 csiso2022jp csiso2022kr csiso58gb231280 csiso88596e csiso88596i csiso88598e
+csiso88598i csisolatin1 csisolatin2 csisolatin3 csisolatin4 csisolatin5 csisolatin6 csisolatin9
+csisolatinarabic csisolatincyrillic csisolatingreek csisolatinhebrew cskoi8r csksc56011987
+csmacintosh csshiftjis csunicode cyrillic dos-874 ecma-114 ecma-118 elot_928 euc-jp euc-kr
+gb18030 gb2312 gb_2312 gb_2312-80 gbk greek greek8 hebrew hz-gb-2312 ibm819 ibm866
+iso-10646-ucs-2 iso-2022-cn iso-2022-cn-ext iso-2022-jp iso-2022-kr iso-8859-1 iso-8859-10
+iso-8859-11 iso-8859-13 iso-8859-14 iso-8859-15 iso-8859-16 iso-8859-2 iso-8859-3 iso-8859-4
+iso-8859-5 iso-8859-6 iso-8859-6-e iso-8859-6-i iso-8859-7 iso-8859-8 iso-8859-8-e iso-8859-8-i
+iso-8859-9 iso-ir-100 iso-ir-101 iso-ir-109 iso-ir-110 iso-ir-126 iso-ir-127 iso-ir-138
+iso-ir-144 iso-ir-148 iso-ir-149 iso-ir-157 iso-ir-58 iso8859-1 iso8859-10 iso8859-11
+iso8859-13 iso8859-14 iso8859-15 iso8859-2 iso8859-3 iso8859-4 iso8859-5 iso8859-6 iso8859-7
+iso8859-8 iso8859-9 iso88591 iso885910 iso885911 iso885913 iso885914 iso885915 iso88592
+iso88593 iso88594 iso88595 iso88596 iso88597 iso88598 iso88599 iso_8859-1 iso_8859-15
+iso_8859-1:1987 iso_8859-2 iso_8859-2:1987 iso_8859-3 iso_8859-3:1988 iso_8859-4
+iso_8859-4:1988 iso_8859-5 iso_8859-5:1988 iso_8859-6 iso_8859-6:1987 iso_8859-7
+iso_8859-7:1987 iso_8859-8 iso_8859-8:1988 iso_8859-9 iso_8859-9:1989 koi koi8 koi8-r koi8-ru
+koi8-u koi8_r korean ks_c_5601-1987 ks_c_5601-1989 ksc5601 ksc_5601 l1 l2 l3 l4 l5 l6 l9 latin1
+latin2 latin3 latin4 latin5 latin6 logical mac macintosh ms932 ms_kanji replacement shift-jis
+shift_jis sjis sun_eu_greek tis-620 ucs-2 unicode unicode-1-1-utf-8 unicode11utf8 unicode20utf8
+unicodefeff unicodefffe us-ascii utf-16 utf-16be utf-16le utf-8 utf8 visual windows-1250
+windows-1251 windows-1252 windows-1253 windows-1254 windows-1255 windows-1256 windows-1257
+windows-1258 windows-31j windows-874 windows-949 x-cp1250 x-cp1251 x-cp1252 x-cp1253 x-cp1254
+x-cp1255 x-cp1256 x-cp1257 x-cp1258 x-euc-jp x-gbk x-mac-cyrillic x-mac-roman x-mac-ukrainian
+x-sjis x-unicode20utf8 x-user-defined x-x-big5
+""".split())
+
+_META_CHARSET_RE = re.compile("charset", re.IGNORECASE | re.ASCII)
+_HTML_SPACE_CHARS = " \t\n\f\r"
+
+
+def _html_encoding_label(value: str) -> str | None:
+    label = value.strip(_HTML_SPACE_CHARS)
+    if not label.isascii():
+        return None
+    label = label.casefold()
+    return label if label in _WHATWG_ENCODING_LABELS else None
+
+
 def _charset_from_meta_content(content: str) -> str | None:
     """Extract a charset from HTML meta content using its historically lenient form.
 
     This is not wire Content-Type grammar: local legacy HTML commonly omits the
     media type or leaves whitespace around ``=``. The strict parser above is for
-    the HTTP surface only; this helper preserves the pre-existing local-file
-    behavior rather than narrowing it as a side effect.
+    the HTTP surface only; this helper keeps those valid legacy forms while
+    applying the HTML quote-boundary and encoding-label rules deterministically.
     """
-    for part in content.split(";"):
-        kv = part.strip().split("=", 1)
-        if len(kv) == 2 and kv[0].strip().lower() == "charset":
-            return kv[1].strip().strip('"').strip("'")
-    return None
+    position = 0
+    while True:
+        match = _META_CHARSET_RE.search(content, position)
+        if match is None:
+            return None
+        start = match.start()
+        position = match.end()
+        while position < len(content) and content[position] in _HTML_SPACE_CHARS:
+            position += 1
+        if position >= len(content) or content[position] != "=":
+            position = start + 1
+            continue
+        position += 1
+        while position < len(content) and content[position] in _HTML_SPACE_CHARS:
+            position += 1
+        if position >= len(content):
+            return None
+        if content[position] in "\"'":
+            quote = content[position]
+            end = content.find(quote, position + 1)
+            if end < 0:
+                return None
+            label = content[position + 1:end]
+        else:
+            end = position
+            while end < len(content) and content[end] not in _HTML_SPACE_CHARS + ";":
+                end += 1
+            label = content[position:end]
+        return _html_encoding_label(label)
 
 
 class _HTMLCharset(HTMLParser):
@@ -1683,10 +1748,33 @@ class _HTMLCharset(HTMLParser):
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if tag != "meta" or self.charset:
             return
-        meta = dict(attrs)
-        self.charset = meta.get("charset")
-        if self.charset is None and (meta.get("http-equiv") or "").casefold() == "content-type":
-            self.charset = _charset_from_meta_content(meta.get("content") or "")
+        got_pragma = False
+        need_pragma: bool | None = None
+        encoding_state = "null"
+        encoding: str | None = None
+        seen: set[str] = set()
+        for name, raw_value in attrs:
+            if name in seen:
+                continue
+            seen.add(name)
+            value = raw_value or ""
+            if name == "http-equiv":
+                if value.casefold() == "content-type":
+                    got_pragma = True
+            elif name == "content":
+                extracted = _charset_from_meta_content(value)
+                if extracted is not None and encoding_state == "null":
+                    encoding = extracted
+                    encoding_state = "value"
+                    need_pragma = True
+            elif name == "charset":
+                encoding = _html_encoding_label(value)
+                encoding_state = "failure" if encoding is None else "value"
+                need_pragma = False
+        if need_pragma is None or (need_pragma and not got_pragma):
+            return
+        if encoding_state == "value":
+            self.charset = encoding
 
 
 _XML_DECLARATION = re.compile(r"\A<\?xml[ \t\r\n][^?>]{0,768}\?>", re.IGNORECASE)

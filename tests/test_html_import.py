@@ -59,6 +59,39 @@ class TestHtmlImport(unittest.TestCase):
                 result = ask(store, _NoEmbed(), nb.id, "管理室", persist=False, use_history=False)
                 self.assertIn(f"[S1] …{passage}", result.text)
 
+        for name, meta in (
+            (
+                "unknown first",
+                '<meta charset="x-unknown"><meta charset="EUC-JP">',
+            ),
+            (
+                "duplicate first wins",
+                '<meta charset="EUC-JP" charset="UTF-8">',
+            ),
+            (
+                "unmatched quote",
+                '<meta http-equiv="Content-Type" content="text/html; charset=\'SHIFT_JIS">'
+                '<meta charset="EUC-JP">',
+            ),
+            (
+                "mismatched quote",
+                '<meta http-equiv="Content-Type" content="text/html; charset=\'SHIFT_JIS&quot;">'
+                '<meta charset="EUC-JP">',
+            ),
+            (
+                "quoted semicolon boundary",
+                '<meta http-equiv="Content-Type" content="text/html; charset=\'SHIFT_JIS; x=y\'">'
+                '<meta charset="EUC-JP">',
+            ),
+        ):
+            with self.subTest(name=name), TemporaryDirectory() as tmp:
+                path = Path(tmp) / "legacy.html"
+                path.write_bytes((
+                    '<!doctype html><html lang="ja"><head>'
+                    f"{meta}<title>夜間案内</title></head><body><p>{passage}</p></body></html>"
+                ).encode("euc_jp"))
+                self.assertEqual(extract_file(path).text, passage)
+
     def test_unicode_bom_takes_precedence_over_legacy_meta(self) -> None:
         with TemporaryDirectory() as tmp:
             path = Path(tmp) / "案内.html"
@@ -94,5 +127,16 @@ class TestHtmlImport(unittest.TestCase):
             f"<title>{title}</title></head><body><p>{passage}</p></body></html>"
         ).encode("iso2022_jp")
         with patch.object(ing, "fetch_url", return_value=(body, "text/html", url)):
+            extracted = ing.extract_url(url)
+        self.assertEqual((extracted.title, extracted.text), (title, passage))
+
+        conflicting = (
+            '<!doctype html><html lang="ja"><head><meta charset="EUC-JP">'
+            f"<title>{title}</title></head><body><p>{passage}</p></body></html>"
+        ).encode("iso2022_jp")
+        with patch.object(
+            ing, "fetch_url",
+            return_value=(conflicting, "text/html; charset=ISO-2022-JP", url),
+        ):
             extracted = ing.extract_url(url)
         self.assertEqual((extracted.title, extracted.text), (title, passage))
