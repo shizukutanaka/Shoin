@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import html
 import http.client
+import io
 import ipaddress
 import os
 import re
@@ -1010,6 +1011,116 @@ def _validate_content_length_headers(resp: http.client.HTTPResponse) -> None:
         resp.length = int(first)
 
 
+_TRANSFER_CODING_TOKEN_RE = re.compile(r"\A[!#$%&'*+.^_`|~0-9A-Za-z-]+\Z")
+_CHUNK_LINE_MAX = 65536
+
+
+def _transfer_encoding_entries(resp: http.client.HTTPResponse) -> list[tuple[str, bool, bool]]:
+    """Read Transfer-Encoding as the ordered list the wire field denotes.
+
+    Empty list elements do not contribute elements under HTTP's recipient list
+    rules. Each returned tuple is (casefolded coding name, has-parameters,
+    is-token); parameters are not interpreted because only a single bare
+    `chunked` coding is supported by the fetch path.
+    """
+    entries: list[tuple[str, bool, bool]] = []
+    for line in _response_header_values(resp, "Transfer-Encoding"):
+        for piece in line.split(","):
+            item = piece.strip(" \t")
+            if not item:
+                continue
+            name_part, separator, _parameters = item.partition(";")
+            name = name_part.strip(" \t").casefold()
+            entries.append((name, bool(separator), bool(_TRANSFER_CODING_TOKEN_RE.fullmatch(name))))
+    return entries
+
+
+def _validate_transfer_encoding(resp: http.client.HTTPResponse) -> bool:
+    """Validate Transfer-Encoding before selecting the response body reader.
+
+    http.client recognizes only the exact string "chunked" in the first field
+    line. Trailing OWS and empty list elements are wire-equivalent surface forms
+    of the same one coding, while repeated field lines and comma combination are
+    the same ordered list. Interpret that list once here: a single bare chunked
+    coding is supported; repeated/parameterized chunked is invalid, and every
+    other transfer coding is unsupported rather than indexing transport bytes.
+    """
+    if 100 <= resp.status < 200 or resp.status in (204, 304):
+        return False
+    if not _response_header_values(resp, "Transfer-Encoding"):
+        return False
+    entries = _transfer_encoding_entries(resp)
+    if not entries:
+        raise IngestError("INGEST_FETCH_FAILED", "response has empty Transfer-Encoding")
+    if any(not valid_token for _name, _has_parameters, valid_token in entries):
+        raise IngestError("INGEST_FETCH_FAILED", "response has invalid Transfer-Encoding")
+    if len(entries) == 1 and entries[0] == ("chunked", False, True):
+        return True
+    if any(name == "chunked" and has_parameters for name, has_parameters, _valid in entries):
+        raise IngestError(
+            "INGEST_FETCH_FAILED", "response has parameterized chunked Transfer-Encoding"
+        )
+    if all(name == "chunked" for name, _has_parameters, _valid in entries):
+        raise IngestError(
+            "INGEST_FETCH_FAILED", "response repeats the chunked transfer coding"
+        )
+    names = ", ".join(name for name, _has_parameters, _valid in entries)
+    raise IngestError("INGEST_UNSUPPORTED_FORMAT", f"unsupported Transfer-Encoding: {names}")
+
+
+def _read_chunk_line(stream: io.BufferedReader) -> bytes:
+    """Read one CRLF-terminated chunking line without accepting EOF as a terminator."""
+    line = stream.readline(_CHUNK_LINE_MAX + 1)
+    if len(line) > _CHUNK_LINE_MAX:
+        raise IngestError("INGEST_FETCH_FAILED", "chunked response line too long")
+    if not line.endswith(b"\r\n"):
+        raise IngestError("INGEST_FETCH_FAILED", "incomplete or malformed chunked response")
+    return line[:-2]
+
+
+def _read_exact(stream: io.BufferedReader, size: int) -> bytes:
+    """Read exactly size bytes or contain the short read as a fetch failure."""
+    out = bytearray()
+    while len(out) < size:
+        piece = stream.read(size - len(out))
+        if not piece:
+            raise IngestError("INGEST_FETCH_FAILED", "truncated chunked response")
+        out += piece
+    return bytes(out)
+
+
+def _read_chunked_body(resp: http.client.HTTPResponse, limit: int) -> bytes:
+    """Decode a chunked response body with its framing strictly bounded.
+
+    The stdlib reader discards whichever two bytes follow chunk-data and treats
+    EOF inside the trailer as successful termination. Those bytes are the frame
+    itself: accepting them can turn a truncated or malformed wire body into a
+    shorter document with no error signal. Validate each CRLF boundary and the
+    final empty line while decoding, preserving valid extensions and trailers.
+    """
+    stream = resp.fp
+    out = bytearray()
+    while True:
+        line = _read_chunk_line(stream)
+        size_text = line.partition(b";")[0].rstrip(b" \t")
+        if not size_text or any(ch not in b"0123456789abcdefABCDEF" for ch in size_text):
+            raise IngestError("INGEST_FETCH_FAILED", "invalid chunk size in response")
+        size = int(size_text, 16)
+        if size == 0:
+            while _read_chunk_line(stream):
+                pass
+            return bytes(out)
+        if len(out) + size > limit:
+            # The caller only needs limit+1 bytes to apply the ordinary source
+            # size cap; the connection is closed immediately after that coded
+            # rejection, so the rest of this oversized body need not be consumed.
+            out += _read_exact(stream, limit + 1 - len(out))
+            return bytes(out)
+        out += _read_exact(stream, size)
+        if _read_exact(stream, 2) != b"\r\n":
+            raise IngestError("INGEST_FETCH_FAILED", "chunk data is not CRLF-terminated")
+
+
 def _content_type_field_values(value: str) -> list[str]:
     """Split a comma-combined Content-Type only at commas outside quoted strings."""
     parts: list[str] = []
@@ -1196,8 +1307,12 @@ def fetch_url(url: str) -> tuple[bytes, str, str]:
                     "INGEST_FETCH_FAILED",
                     f"HTTP {resp.status} for {redact_url_credentials(current)}",
                 )
+            transfer_chunked = _validate_transfer_encoding(resp)
             _validate_content_length_headers(resp)
-            body = resp.read(MAX_UPLOAD_BYTES + 1)
+            if transfer_chunked:
+                body = _read_chunked_body(resp, MAX_UPLOAD_BYTES + 1)
+            else:
+                body = resp.read(MAX_UPLOAD_BYTES + 1)
             if not body:
                 raise IngestError(
                     "INGEST_EMPTY",
