@@ -191,6 +191,7 @@ For an already indexed presentation, run `shoin source refresh <source_id> --ree
 XLSX cells using common date-only formats are indexed as calendar dates, such as `2026年6月20日`, and can be searched in that form. Existing indexes are not updated automatically; importing a changed workbook applies the conversion to the new version.
 
 EPUBs with only obfuscated embedded fonts can be imported without reading the fonts. DRM-protected text remains unsupported.
+EPUB citations show the position in the book's reading order (spine), such as `Section 2`. This is not a printed chapter or page number. For an already indexed EPUB, run `shoin source refresh <source_id> --reextract`.
 
 ### Import scans and images (optional)
 

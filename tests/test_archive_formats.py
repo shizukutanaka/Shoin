@@ -477,6 +477,32 @@ def _epub_with_chapter(chapter: bytes) -> bytes:
 
 
 class TestArchiveFormats(unittest.TestCase):
+    def test_epub_offline_citations_identify_reading_order_sections(self) -> None:
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "図書館案内.epub"
+            path.write_bytes(sample_epub())
+            db = str(Path(tmp) / "index.sqlite3")
+            with Store(db) as store:
+                nb = store.create_notebook("図書館案内").id
+            with redirect_stdout(StringIO()):
+                self.assertEqual(main(["--db", db, "add", str(nb), str(path)], _NoEmbed()), 0)
+            with Store(db) as store:
+                [source] = store.sources_for_notebook(nb)
+                for query, section, passage, other in (
+                    ("開館時刻", "Section 1", "開館時刻は午前九時です。", "蔵書"),
+                    ("和紙で修復", "Section 2", "蔵書は和紙で修復しました。", "開館時刻"),
+                ):
+                    with self.subTest(section=section):
+                        answer = ask(store, _NoEmbed(), nb, query, persist=False)
+                        self.assertTrue(answer.degraded)
+                        self.assertEqual(answer.report.get("source_contexts"), {"S1": section})
+                        excerpt = answer.report["source_excerpts"]["S1"]
+                        self.assertIn(passage, excerpt)
+                        self.assertNotIn(other, excerpt)
+                store.update_source_title(source.id, "図書館改訂版" * 50, source.origin)
+                answer = ask(store, _NoEmbed(), nb, "和紙で修復", persist=False)
+                self.assertEqual(answer.report.get("source_contexts"), {"S1": "Section 2"})
+
     def test_xlsx_offline_citations_identify_the_matched_worksheet(self) -> None:
         with TemporaryDirectory() as tmp:
             path = Path(tmp) / "備品.xlsx"
@@ -769,8 +795,10 @@ class TestArchiveFormats(unittest.TestCase):
                 self.assertEqual(main(["--db", db, "add", str(nb), str(path)], _NoEmbed()), 0)
             with Store(db) as store:
                 hits = retrieve(store, nb, "非常用発電機の鍵", k=1)
+                answer = ask(store, _NoEmbed(), nb, "非常用発電機の鍵", persist=False)
             self.assertEqual(len(hits), 1)
             self.assertIn(passage, hits[0].text)
+            self.assertEqual(answer.report.get("source_contexts"), {"S1": "Section 1"})
             self.assertEqual(extract_file(path).text, f"{passage}\n\n受付に声をかけてください。")
 
     def test_epub_indexes_manifest_svg_embedded_in_xhtml_reading_order(self) -> None:
