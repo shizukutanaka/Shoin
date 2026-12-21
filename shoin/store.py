@@ -2286,11 +2286,12 @@ class Store:
         """Full-fidelity fork of a notebook in one transaction (v0.2.645).
 
         Sources and their revisions, chunks (embedding BLOBs verbatim —
-        the same embed model produced them), notes, studio outputs and
-        messages are all copied. The FTS triggers re-index new chunks on
-        INSERT, and the questions cache is keyed on source ids so nothing
-        bleeds across the fork. Child rows keep their original timestamps
-        — they describe the copied content, not the copy event.
+        the same embed model produced them), notes, studio outputs,
+        messages and saved questions are all copied. The FTS triggers
+        re-index new chunks on INSERT, and the questions cache is keyed
+        on source ids so nothing bleeds across the fork. Child rows keep
+        their original timestamps — they describe the copied content,
+        not the copy event.
         """
         ts = _now()
         with self.conn:
@@ -2426,6 +2427,7 @@ class Store:
                         row["created_at"],
                     ),
                 )
+            self._insert_saved_question_rows(new_id, self._notebook_saved_questions(notebook_id))
         return Notebook(new_id, name, ts, ts, src.settings)
 
     # --- sources / chunks ---
