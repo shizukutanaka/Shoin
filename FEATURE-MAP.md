@@ -152,6 +152,7 @@
 | `shoin saved-questions list NB` | `_cmd_saved_questions()` | 定型質問一覧 |
 | `shoin saved-questions add NB QUESTION` | `_cmd_saved_questions()` → `Store.add_saved_question()` | 定型質問登録 |
 | `shoin saved-questions run NB QID` | `_cmd_saved_questions()` → `qa.run_saved_question()` | 履歴に残さず実行し、前回との本文/根拠差分を表示 |
+| `shoin saved-questions run-all NB` | `_cmd_saved_questions()` → `_print_saved_question_run()` | 全定型質問を ID 順に実行し、質問ごとに前回との差分を表示 |
 | `shoin saved-questions delete NB QID` | `_cmd_saved_questions()` → `Store.delete_saved_question()` | 定型質問削除 |
 | `shoin audio NB (--model PIPER.onnx \| --voicevox-speaker ID) --output OUT.wav` | `_cmd_audio()` → `audio.write_briefing_audio()` | 最新 briefing をローカル TTS で WAV 化 |
 | `shoin messages list NB` | `_cmd_messages()` | chat 履歴表示 |

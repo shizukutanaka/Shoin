@@ -417,6 +417,7 @@ _STRINGS: dict[str, dict[str, str]] = {
         "audio.no_briefing": "先に shoin studio {id} briefing でブリーフィングを生成してください。",
         "help.questions": "推奨質問の提案",
         "help.saved": "定型質問の保存・再実行",
+        "help.saved.run_all": "ノートブック内の定型質問をまとめて実行",
         "saved.deleted": "保存した質問を削除しました。",
         "saved.first": "初回の回答を比較基準にしました。",
         "saved.incomplete": "回答が不完全なため、比較基準は更新されませんでした。",
@@ -750,6 +751,7 @@ _STRINGS: dict[str, dict[str, str]] = {
         "audio.no_briefing": "Generate a briefing first with shoin studio {id} briefing.",
         "help.questions": "Suggest questions",
         "help.saved": "Save and rerun recurring questions",
+        "help.saved.run_all": "Run every saved question in the notebook",
         "saved.deleted": "Removed the saved question.",
         "saved.first": "First answer recorded for comparison.",
         "saved.incomplete": "The answer was incomplete; the comparison baseline was not updated.",
@@ -950,6 +952,8 @@ def _build_parser() -> argparse.ArgumentParser:
     saved = sub.add_parser("saved-questions", help=_t("help.saved"))
     saved_actions = saved.add_subparsers(dest="action", required=True)
     saved_actions.add_parser("list").add_argument("notebook_id", type=int)
+    run_all = saved_actions.add_parser("run-all", help=_t("help.saved.run_all"))
+    run_all.add_argument("notebook_id", type=int)
     save = saved_actions.add_parser("add")
     save.add_argument("notebook_id", type=int)
     save.add_argument("question")
@@ -2129,6 +2133,26 @@ def _cmd_questions(store: Store, llm: ChatBackend, args: argparse.Namespace) -> 
     return 0
 
 
+def _print_saved_question_run(
+    store: Store, llm: ChatBackend, notebook_id: int, question_id: int,
+) -> None:
+    answer, timestamp, changed = run_saved_question(store, llm, notebook_id, question_id)
+    print(_safe_text(answer.text))
+    if _report_has_output(answer.report):
+        _print_report(answer.report)
+    if timestamp is None:
+        print(_t("saved.incomplete"))
+    elif changed is None:
+        print(_t("saved.first"))
+    elif not any(changed.values()):
+        print(_t("saved.same"))
+    else:
+        if changed["text"]:
+            print(_t("saved.text"))
+        if changed["evidence"]:
+            print(_t("saved.evidence"))
+
+
 def _cmd_saved_questions(store: Store, llm: ChatBackend, args: argparse.Namespace) -> int:
     notebook_id = int(args.notebook_id)
     if args.action == "add":
@@ -2139,24 +2163,14 @@ def _cmd_saved_questions(store: Store, llm: ChatBackend, args: argparse.Namespac
     elif args.action == "delete":
         store.delete_saved_question(notebook_id, int(args.question_id))
         print(_t("saved.deleted"))
+    elif args.action == "run-all":
+        for index, row in enumerate(store.list_saved_questions(notebook_id)):
+            if index:
+                print()
+            print(f"[{row['id']}] {_one_line(str(row['question']))}")
+            _print_saved_question_run(store, llm, notebook_id, int(row["id"]))
     else:
-        answer, timestamp, changed = run_saved_question(
-            store, llm, notebook_id, int(args.question_id),
-        )
-        print(_safe_text(answer.text))
-        if _report_has_output(answer.report):
-            _print_report(answer.report)
-        if timestamp is None:
-            print(_t("saved.incomplete"))
-        elif changed is None:
-            print(_t("saved.first"))
-        elif not any(changed.values()):
-            print(_t("saved.same"))
-        else:
-            if changed["text"]:
-                print(_t("saved.text"))
-            if changed["evidence"]:
-                print(_t("saved.evidence"))
+        _print_saved_question_run(store, llm, notebook_id, int(args.question_id))
     return 0
 
 

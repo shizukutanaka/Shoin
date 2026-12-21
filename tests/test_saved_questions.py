@@ -3,6 +3,7 @@ import io
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from shoin.cli import main
 from shoin.llm import LLMError
@@ -186,6 +187,49 @@ class SavedQuestionTest(unittest.TestCase):
             self.assertEqual(
                 run_saved_question(store, llm, nb, restored[0]["id"])[2],
                 {"text": False, "evidence": False},
+            )
+
+    def test_run_all_reports_each_question_and_preserves_baselines_offline(self) -> None:
+        llm = LocalLLM()
+        with tempfile.TemporaryDirectory() as tmp, patch.dict("os.environ", {"SHOIN_LANG": "ja"}):
+            db = str(Path(tmp) / "test.db")
+            questions = ("出張規程の日当はいくらですか？", "出張規程を確認してください。")
+            with Store(db) as store:
+                nb = store.create_notebook("総務").id
+                src = store.add_source(nb, "txt", "出張規程", "出張規程.txt", "hash")
+                store.add_chunks(src.id, ["出張規程：日当は三千円です。"])
+                ids = [store.add_saved_question(nb, question) for question in questions]
+                other = store.create_notebook("別の台帳").id
+                store.add_saved_question(other, "別の質問")
+
+            def run_all() -> str:
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    self.assertEqual(
+                        main(["--db", db, "saved-questions", "run-all", str(nb)], llm=llm), 0,
+                    )
+                return output.getvalue()
+
+            initial = run_all()
+            headers = [f"[{qid}] {question}" for qid, question in zip(ids, questions, strict=True)]
+            self.assertEqual([line for line in initial.splitlines() if line in headers], headers)
+            self.assertNotIn("別の質問", initial)
+            self.assertEqual(initial.count("初回の回答を比較基準にしました。"), 2)
+            with Store(db) as store:
+                saved = store.list_saved_questions(nb)
+                self.assertTrue(all(row["last_run_at"] for row in saved))
+                self.assertIsNone(store.list_saved_questions(other)[0]["last_run_at"])
+            llm.offline = True
+            offline = run_all()
+            self.assertIn("日当は三千円です。", offline)
+            self.assertEqual(
+                offline.count("回答が不完全なため、比較基準は更新されませんでした。"), 2,
+            )
+            with Store(db) as store:
+                self.assertEqual(store.list_saved_questions(nb), saved)
+            llm.offline = False
+            self.assertEqual(
+                run_all().count("前回と比べて回答本文と引用根拠に変更はありません。"), 2,
             )
 
     def test_saved_question_cli_round_trip(self) -> None:

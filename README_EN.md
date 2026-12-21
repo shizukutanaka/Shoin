@@ -150,7 +150,12 @@ update independently of the original.
 shoin saved-questions add 1 "What is the travel allowance?"
 shoin saved-questions list 1
 shoin saved-questions run 1 3    # 3 is the saved question ID
+shoin saved-questions run-all 1 # every saved question in notebook 1
 ```
+
+`run-all` shows each answer, its citations, and changes since the previous
+run in question ID order. If the LLM is unavailable, it still shows retrieved
+passages without updating the comparison baselines.
 
 ### Encrypt the index (CLI)
 

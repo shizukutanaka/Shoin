@@ -139,7 +139,11 @@ Shoin の更新後に元データが同じソースを再抽出するには、
 shoin saved-questions add 1 "出張の日当はいくらですか？"
 shoin saved-questions list 1
 shoin saved-questions run 1 3    # 3 は保存した質問の ID
+shoin saved-questions run-all 1 # ノートブック 1 の全定型質問
 ```
+
+`run-all` は質問 ID 順に、回答・引用・前回からの変更を質問ごとに表示します。
+LLM が使えない場合も検索結果を表示しますが、比較基準は更新しません。
 
 ### 索引を暗号化する（CLI）
 
