@@ -220,56 +220,66 @@ def chunked_http_body(parts: tuple[bytes, ...] | list[bytes], trailer: bytes = b
     )
 
 
-def llm_with_raw_response(response: bytes, operation):
+def llm_with_raw_response(response: bytes | tuple[bytes, ...], operation):
     """Run one LLMClient operation against exact bytes from a loopback endpoint.
 
     Unlike the ingestion probes this needs no DNS/connect patching: the LLM
     endpoint is explicitly user-configured and loopback endpoints are the
     product's normal case. The server consumes the request body before closing
     so unread request bytes cannot turn a clean response EOF into ECONNRESET.
+    A tuple supplies one exact-byte response per connection, allowing redirect
+    probes to inspect the target request as well as the initial one.
     """
     listener = socket.socket()
     listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     listener.bind(("127.0.0.1", 0))
     listener.listen(1)
-    listener.settimeout(1)
+    listener.settimeout(0.05)
     port = listener.getsockname()[1]
     requests: list[bytes] = []
 
+    responses = (response,) if isinstance(response, bytes) else response
+    stop = threading.Event()
+
     def serve() -> None:
         with listener:
-            try:
-                conn, _addr = listener.accept()
-            except OSError:
-                return
-            with conn:
-                conn.settimeout(2)
-                data = b""
+            accepted = 0
+            while accepted < len(responses) and not stop.is_set():
                 try:
-                    while b"\r\n\r\n" not in data and len(data) < 65536:
-                        piece = conn.recv(4096)
-                        if not piece:
-                            break
-                        data += piece
-                    head, separator, rest = data.partition(b"\r\n\r\n")
-                    if separator:
-                        want = 0
-                        for line in head.split(b"\r\n")[1:]:
-                            if line.lower().startswith(b"content-length:"):
-                                want = int(line.split(b":", 1)[1].strip())
-                        while len(rest) < want:
+                    conn, _addr = listener.accept()
+                except TimeoutError:
+                    continue
+                except OSError:
+                    return
+                with conn:
+                    conn.settimeout(2)
+                    data = b""
+                    try:
+                        while b"\r\n\r\n" not in data and len(data) < 65536:
                             piece = conn.recv(4096)
                             if not piece:
                                 break
-                            rest += piece
-                        data = head + separator + rest
-                except OSError:
-                    pass
-                requests.append(data)
-                try:
-                    conn.sendall(response)
-                except (BrokenPipeError, ConnectionResetError):
-                    pass
+                            data += piece
+                        head, separator, rest = data.partition(b"\r\n\r\n")
+                        if separator:
+                            want = 0
+                            for line in head.split(b"\r\n")[1:]:
+                                if line.lower().startswith(b"content-length:"):
+                                    want = int(line.split(b":", 1)[1].strip())
+                            while len(rest) < want:
+                                piece = conn.recv(4096)
+                                if not piece:
+                                    break
+                                rest += piece
+                            data = head + separator + rest
+                    except OSError:
+                        pass
+                    requests.append(data)
+                    try:
+                        conn.sendall(responses[accepted])
+                    except (BrokenPipeError, ConnectionResetError):
+                        pass
+                    accepted += 1
 
     thread = threading.Thread(target=serve, daemon=True)
     thread.start()
@@ -283,6 +293,7 @@ def llm_with_raw_response(response: bytes, operation):
         except Exception as exc:  # inspect the exact product failure shape
             outcome = ("error", exc)
     finally:
+        stop.set()
         thread.join(1)
         if thread.is_alive():
             listener.close()
@@ -13201,6 +13212,371 @@ class TestLLMClient(unittest.TestCase):
         outcome, _requests = llm_with_raw_response(response, lambda client: client.available())
         self.assertEqual(outcome, ("success", False))
 
+    @staticmethod
+    def _redirect_then_success(location_lines: tuple[bytes, ...]) -> tuple[bytes, bytes]:
+        body = json.dumps(
+            {"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]},
+            separators=(",", ":"),
+        ).encode()
+        redirect = (
+            b"HTTP/1.1 303 See Other\r\n"
+            + b"".join(b"Location: " + line + b"\r\n" for line in location_lines)
+            + b"Content-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+        final = (
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+            b"Content-Length: " + str(len(body)).encode()
+            + b"\r\nConnection: close\r\n\r\n" + body
+        )
+        return redirect, final
+
+    def test_llm_redirect_positive_control_reaches_wire_target(self) -> None:
+        """A normal redirect remains a redirect: the second request is the Location target."""
+        outcome, requests = llm_with_raw_response(
+            self._redirect_then_success((b"/target",)),
+            lambda client: client.chat([{"role": "user", "content": "hi"}]),
+        )
+        self.assertEqual(outcome, ("success", "ok"))
+        self.assertEqual(len(requests), 2)
+        self.assertTrue(requests[1].startswith(b"GET /target HTTP/1.1"), requests[1])
+
+    def test_llm_redirect_identical_locations_positive_control(self) -> None:
+        """Redundant identical Location lines still denote the same one target."""
+        outcome, requests = llm_with_raw_response(
+            self._redirect_then_success((b"/same", b"/same")),
+            lambda client: client.chat([{"role": "user", "content": "hi"}]),
+        )
+        self.assertEqual(outcome, ("success", "ok"))
+        self.assertEqual(len(requests), 2)
+        self.assertTrue(requests[1].startswith(b"GET /same HTTP/1.1"), requests[1])
+
+    def test_llm_redirect_conflicting_locations_do_not_pick_one(self) -> None:
+        """Duplicate singleton Location fields have no one wire target to follow."""
+        outcome, requests = llm_with_raw_response(
+            self._redirect_then_success((b"/first", b"/second")),
+            lambda client: client.chat([{"role": "user", "content": "hi"}]),
+        )
+        kind, result = outcome
+        self.assertEqual(kind, "error")
+        self.assertIsInstance(result, LLMError)
+        self.assertEqual(result.code, "SYSTEM_LLM_BAD_RESPONSE")
+        self.assertIn("Location", str(result))
+        self.assertEqual(len(requests), 1, "no redirect target may be contacted")
+
+    def test_llm_redirect_uri_fallback_uses_same_singleton_rules(self) -> None:
+        """Legacy URI fallback is not a comma-list either: identical values pass, conflicts stop."""
+        body = json.dumps(
+            {"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]},
+            separators=(",", ":"),
+        ).encode()
+        final = (
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+            b"Content-Length: " + str(len(body)).encode()
+            + b"\r\nConnection: close\r\n\r\n" + body
+        )
+
+        def uri_redirect(lines: tuple[bytes, ...]) -> bytes:
+            return (
+                b"HTTP/1.1 303 See Other\r\n"
+                + b"".join(b"URI: " + line + b"\r\n" for line in lines)
+                + b"Content-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+
+        outcome, requests = llm_with_raw_response(
+            (uri_redirect((b"/same", b"/same")), final),
+            lambda client: client.chat([{"role": "user", "content": "hi"}]),
+        )
+        self.assertEqual(outcome, ("success", "ok"))
+        self.assertEqual(len(requests), 2)
+        self.assertTrue(requests[1].startswith(b"GET /same HTTP/1.1"), requests[1])
+
+        outcome, requests = llm_with_raw_response(
+            (uri_redirect((b"/first", b"/second")), final),
+            lambda client: client.chat([{"role": "user", "content": "hi"}]),
+        )
+        kind, result = outcome
+        self.assertEqual(kind, "error")
+        self.assertIsInstance(result, LLMError)
+        self.assertEqual(result.code, "SYSTEM_LLM_BAD_RESPONSE")
+        self.assertEqual(len(requests), 1, "no redirect target may be contacted")
+
+    def test_llm_redirect_trailing_ows_is_not_part_of_target(self) -> None:
+        """Trailing field padding is framing, not two percent-encoded spaces in the URL."""
+        outcome, requests = llm_with_raw_response(
+            self._redirect_then_success((b"/target  ",)),
+            lambda client: client.chat([{"role": "user", "content": "hi"}]),
+        )
+        self.assertEqual(outcome, ("success", "ok"))
+        self.assertEqual(len(requests), 2)
+        self.assertTrue(requests[1].startswith(b"GET /target HTTP/1.1"), requests[1])
+
+    def test_llm_redirect_empty_reference_resolves_to_same_url(self) -> None:
+        """An empty URI-reference is valid and urljoin resolves it to the request URL."""
+        outcome, requests = llm_with_raw_response(
+            self._redirect_then_success((b"",)),
+            lambda client: client.chat([{"role": "user", "content": "hi"}]),
+        )
+        self.assertEqual(outcome, ("success", "ok"))
+        self.assertEqual(len(requests), 2)
+        self.assertTrue(
+            requests[1].startswith(b"GET /v1/chat/completions HTTP/1.1"), requests[1]
+        )
+
+    def test_llm_redirect_literal_space_acceptance_is_unchanged(self) -> None:
+        """urllib's deliberate space conciliation stays: a literal space is percent-encoded."""
+        outcome, requests = llm_with_raw_response(
+            self._redirect_then_success((b"/tar get",)),
+            lambda client: client.chat([{"role": "user", "content": "hi"}]),
+        )
+        self.assertEqual(outcome, ("success", "ok"))
+        self.assertEqual(len(requests), 2)
+        self.assertTrue(requests[1].startswith(b"GET /tar%20get HTTP/1.1"), requests[1])
+
+    def test_llm_redirect_hostless_or_control_targets_are_contained(self) -> None:
+        """Hostless/empty-authority forms and line-control characters cannot be re-rooted."""
+        for location in (
+            b"http:/evil",
+            b"//",
+            b"http://",
+            b"///evil",
+            b"//@",
+            b"//:80",
+            b"http://@",
+            b"/tar\tget",
+        ):
+            with self.subTest(location=location):
+                outcome, requests = llm_with_raw_response(
+                    self._redirect_then_success((location,)),
+                    lambda client: client.chat([{"role": "user", "content": "hi"}]),
+                )
+                kind, result = outcome
+                self.assertEqual(kind, "error")
+                self.assertIsInstance(result, LLMError)
+                self.assertEqual(result.code, "SYSTEM_LLM_BAD_RESPONSE")
+                self.assertEqual(len(requests), 1, "no re-interpreted target may be contacted")
+
+    def test_llm_redirect_wellformed_chunked_body_positive_control(self) -> None:
+        """A well-formed chunked redirect body is drained and the Location target is followed."""
+        redirect = (
+            b"HTTP/1.1 303 See Other\r\nLocation: /target\r\n"
+            b"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+            b"3\r\nabc\r\n0\r\n\r\n"
+        )
+        _redirect, final = self._redirect_then_success((b"/unused",))
+        outcome, requests = llm_with_raw_response(
+            (redirect, final),
+            lambda client: client.chat([{"role": "user", "content": "hi"}]),
+        )
+        self.assertEqual(outcome, ("success", "ok"))
+        self.assertEqual(len(requests), 2)
+        self.assertTrue(requests[1].startswith(b"GET /target HTTP/1.1"), requests[1])
+
+    def test_llm_redirect_truncated_chunked_body_is_not_retried_transport(self) -> None:
+        """A malformed redirect frame is a deterministic bad response, not a retryable outage."""
+        redirect = (
+            b"HTTP/1.1 303 See Other\r\nLocation: /target\r\n"
+            b"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+            b"3\r\nabc\r\n"
+        )
+        _redirect, final = self._redirect_then_success((b"/unused",))
+        outcome, requests = llm_with_raw_response(
+            (redirect, final),
+            lambda client: client.chat([{"role": "user", "content": "hi"}]),
+        )
+        kind, result = outcome
+        self.assertEqual(kind, "error")
+        self.assertIsInstance(result, LLMError)
+        self.assertEqual(result.code, "SYSTEM_LLM_BAD_RESPONSE")
+        self.assertEqual(len(requests), 1)
+
+    def test_llm_redirect_conflicting_content_lengths_are_contained(self) -> None:
+        """Redirect body framing is ambiguous even though the body itself is discarded."""
+        body = b"abcdef"
+        redirect = (
+            b"HTTP/1.1 303 See Other\r\nLocation: /target\r\n"
+            b"Content-Length: 3\r\nContent-Length: 6\r\nConnection: close\r\n\r\n"
+            + body
+        )
+        _redirect, final = self._redirect_then_success((b"/unused",))
+        outcome, requests = llm_with_raw_response(
+            (redirect, final),
+            lambda client: client.chat([{"role": "user", "content": "hi"}]),
+        )
+        kind, result = outcome
+        self.assertEqual(kind, "error")
+        self.assertIsInstance(result, LLMError)
+        self.assertEqual(result.code, "SYSTEM_LLM_BAD_RESPONSE")
+        self.assertIn("Content-Length", str(result))
+        self.assertEqual(len(requests), 1)
+
+    def test_llm_redirect_short_content_length_body_is_contained(self) -> None:
+        """A redirect body ending before its declared length is malformed, not transport loss."""
+        redirect = (
+            b"HTTP/1.1 303 See Other\r\nLocation: /target\r\n"
+            b"Content-Length: 8\r\nConnection: close\r\n\r\nabc"
+        )
+        _redirect, final = self._redirect_then_success((b"/unused",))
+        outcome, requests = llm_with_raw_response(
+            (redirect, final),
+            lambda client: client.chat([{"role": "user", "content": "hi"}]),
+        )
+        kind, result = outcome
+        self.assertEqual(kind, "error")
+        self.assertIsInstance(result, LLMError)
+        self.assertEqual(result.code, "SYSTEM_LLM_BAD_RESPONSE")
+        self.assertIn("Content-Length", str(result))
+        self.assertEqual(len(requests), 1)
+
+    def test_llm_redirect_large_wellformed_body_positive_control(self) -> None:
+        """A well-formed redirect body over the response cap is still drained."""
+        declared = 70000
+        body = b"x" * declared
+        redirect = (
+            b"HTTP/1.1 303 See Other\r\nLocation: /target\r\n"
+            b"Content-Length: " + str(declared).encode()
+            + b"\r\nConnection: close\r\n\r\n" + body
+        )
+        _redirect, final = self._redirect_then_success((b"/unused",))
+        with patch("shoin.llm._MAX_RESPONSE", 65536):
+            outcome, requests = llm_with_raw_response(
+                (redirect, final),
+                lambda client: client.chat([{"role": "user", "content": "hi"}]),
+            )
+        self.assertEqual(outcome, ("success", "ok"))
+        self.assertEqual(len(requests), 2)
+        self.assertTrue(requests[1].startswith(b"GET /target HTTP/1.1"), requests[1])
+
+    def test_llm_redirect_large_declared_length_still_detects_short_body(self) -> None:
+        """The success-path size cap must not erase the redirect frame's real remaining length."""
+        declared = 70000
+        body = b"x" * (declared - 1)
+        redirect = (
+            b"HTTP/1.1 303 See Other\r\nLocation: /target\r\n"
+            b"Content-Length: " + str(declared).encode()
+            + b"\r\nConnection: close\r\n\r\n" + body
+        )
+        _redirect, final = self._redirect_then_success((b"/unused",))
+        with patch("shoin.llm._MAX_RESPONSE", 65536):
+            outcome, requests = llm_with_raw_response(
+                (redirect, final),
+                lambda client: client.chat([{"role": "user", "content": "hi"}]),
+            )
+        kind, result = outcome
+        self.assertEqual(kind, "error")
+        self.assertIsInstance(result, LLMError)
+        self.assertEqual(result.code, "SYSTEM_LLM_BAD_RESPONSE")
+        self.assertIn("Content-Length", str(result))
+        self.assertEqual(len(requests), 1)
+
+    def test_llm_redirect_enormous_content_length_digits_are_coded(self) -> None:
+        """A syntactically huge declared length cannot become a raw integer-parse failure."""
+        declared = b"9" * 4301
+        redirect = (
+            b"HTTP/1.1 303 See Other\r\nLocation: /target\r\n"
+            b"Content-Length: " + declared + b"\r\nConnection: close\r\n\r\n"
+        )
+        _redirect, final = self._redirect_then_success((b"/unused",))
+        outcome, requests = llm_with_raw_response(
+            (redirect, final),
+            lambda client: client.chat([{"role": "user", "content": "hi"}]),
+        )
+        kind, result = outcome
+        self.assertEqual(kind, "error")
+        self.assertIsInstance(result, LLMError)
+        self.assertEqual(result.code, "SYSTEM_LLM_BAD_RESPONSE")
+        self.assertEqual(len(requests), 1)
+
+    def test_llm_nonfollowed_redirect_status_stays_http_error(self) -> None:
+        """A POST 307 is not redirected by urllib policy; its unused Location cannot change it."""
+        body = b"not-followed"
+        response = (
+            b"HTTP/1.1 307 Temporary Redirect\r\n"
+            b"Location: /one\r\nLocation: /two\r\n"
+            b"Content-Length: " + str(len(body)).encode()
+            + b"\r\nConnection: close\r\n\r\n" + body
+        )
+        outcome, requests = llm_with_raw_response(
+            (response,),
+            lambda client: client.chat([{"role": "user", "content": "hi"}]),
+        )
+        kind, result = outcome
+        self.assertEqual(kind, "error")
+        self.assertIsInstance(result, LLMError)
+        self.assertEqual(result.code, "SYSTEM_LLM_HTTP_ERROR")
+        self.assertIn("not-followed", str(result))
+        self.assertEqual(len(requests), 1)
+
+    @staticmethod
+    def _http_error_response(headers: tuple[tuple[bytes, bytes], ...], body: bytes) -> bytes:
+        return (
+            b"HTTP/1.1 500 Internal Server Error\r\n"
+            + b"".join(name + b": " + value + b"\r\n" for name, value in headers)
+            + b"Connection: close\r\n\r\n"
+            + body
+        )
+
+    def test_llm_http_error_positive_control_stays_http_error(self) -> None:
+        """A well-formed error response keeps the existing HTTP_ERROR surface."""
+        body = b"failure-detail"
+        response = self._http_error_response(
+            ((b"Content-Length", str(len(body)).encode()),), body
+        )
+        outcome, _requests = llm_with_raw_response(
+            response,
+            lambda client: client.chat([{"role": "user", "content": "hi"}]),
+        )
+        kind, result = outcome
+        self.assertEqual(kind, "error")
+        self.assertIsInstance(result, LLMError)
+        self.assertEqual(result.code, "SYSTEM_LLM_HTTP_ERROR")
+        self.assertIn("failure-detail", str(result))
+
+    def test_llm_http_error_missing_terminal_chunk_is_coded(self) -> None:
+        """A truncated chunked error body must not escape as raw IncompleteRead."""
+        response = self._http_error_response(
+            ((b"Transfer-Encoding", b"chunked"),), b"5\r\nhello\r\n"
+        )
+        outcome, _requests = llm_with_raw_response(
+            response,
+            lambda client: client.chat([{"role": "user", "content": "hi"}]),
+        )
+        kind, result = outcome
+        self.assertEqual(kind, "error")
+        self.assertIsInstance(result, LLMError)
+        self.assertEqual(result.code, "SYSTEM_LLM_BAD_RESPONSE")
+
+    def test_llm_http_error_conflicting_content_lengths_are_contained(self) -> None:
+        """The error detail must not be cut at whichever duplicate length stdlib saw first."""
+        response = self._http_error_response(
+            ((b"Content-Length", b"3"), (b"Content-Length", b"14")),
+            b"failure-detail",
+        )
+        outcome, _requests = llm_with_raw_response(
+            response,
+            lambda client: client.chat([{"role": "user", "content": "hi"}]),
+        )
+        kind, result = outcome
+        self.assertEqual(kind, "error")
+        self.assertIsInstance(result, LLMError)
+        self.assertEqual(result.code, "SYSTEM_LLM_BAD_RESPONSE")
+        self.assertIn("Content-Length", str(result))
+
+    def test_llm_http_error_short_content_length_body_is_contained(self) -> None:
+        """A partial error body is not a complete diagnostic body when length promises more."""
+        body = b"failure-detail"
+        response = self._http_error_response(
+            ((b"Content-Length", str(len(body) + 8).encode()),), body
+        )
+        outcome, _requests = llm_with_raw_response(
+            response,
+            lambda client: client.chat([{"role": "user", "content": "hi"}]),
+        )
+        kind, result = outcome
+        self.assertEqual(kind, "error")
+        self.assertIsInstance(result, LLMError)
+        self.assertEqual(result.code, "SYSTEM_LLM_BAD_RESPONSE")
+        self.assertIn("Content-Length", str(result))
+
 
 class TestServerSSE(unittest.TestCase):
     """Server-level SSE streaming regression tests (v0.2.49)."""
@@ -23370,7 +23746,15 @@ class TestResidualGuards(unittest.TestCase):
                         # locale-codec file I/O — the encoding pin does not apply.
                         if (
                             path.name == "llm.py" and fn.attr == "open"
-                            and isinstance(fn.value, ast.Name) and fn.value.id == "_LLM_OPENER"
+                            and (
+                                (isinstance(fn.value, ast.Name) and fn.value.id == "_LLM_OPENER")
+                                or (
+                                    isinstance(fn.value, ast.Attribute)
+                                    and fn.value.attr == "parent"
+                                    and isinstance(fn.value.value, ast.Name)
+                                    and fn.value.value.id == "self"
+                                )
+                            )
                         ):
                             continue
                     else:
@@ -24033,6 +24417,12 @@ class TestResidualGuards(unittest.TestCase):
                 "(AttributeError,KeyError,OverflowError,TypeError,ValueError)",
                 "(OSError,ValueError,http.client.HTTPException)",
                 "(OSError,ValueError,http.client.HTTPException)",
+                # wave 302: reading even the bounded HTTP-error excerpt can
+                # raise transport/framing errors inside the HTTPError handler;
+                # translate them there instead of leaking a raw exception.
+                # The same pair bounds the redirect-response drain (wave 302).
+                "(OSError,http.client.HTTPException)",
+                "(OSError,http.client.HTTPException)",
                 "(AttributeError,OSError,ValueError,http.client.HTTPException)",
                 # wave 296: malformed response framing is translated to
                 # SYSTEM_LLM_BAD_RESPONSE at the chat and stream boundaries.
@@ -24398,7 +24788,15 @@ class TestResidualGuards(unittest.TestCase):
             # intermediate raises inside the header/framing validators; each is
             # translated to coded LLMError (or False in available()) before any
             # public caller can observe it.
-            "llm.py": ["LLMError"] * 22 + ["_ResponseProtocolError"] * 7 + ["RE-RAISE"] * 2,
+            # wave 302: +1 LLMError for malformed/truncated HTTP-error bodies,
+            # +2 _ResponseProtocolError for redirect target/framing containment,
+            # and +2 urllib.error.HTTPError reproducing urllib's own scheme and
+            # loop-control raises inside the redirect-policy implementation;
+            # all stay inside the coded LLMError boundary.
+            "llm.py": (
+                ["LLMError"] * 23 + ["_ResponseProtocolError"] * 9
+                + ["urllib.error.HTTPError"] * 2 + ["RE-RAISE"] * 2
+            ),
             # +1 RE-RAISE: _post retry loop re-raises the same coded error
             "pipeline.py": [
                 "IngestError", "IngestError", "IngestError", "IngestError",

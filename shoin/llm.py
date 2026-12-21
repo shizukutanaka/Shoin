@@ -12,12 +12,14 @@ import io
 import json
 import math
 import re
+import string
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Iterator
-from typing import Any, cast
+from typing import IO, Any, cast
 
 from .config import (
     embed_model,
@@ -189,7 +191,147 @@ class _LLMHTTPSHandler(urllib.request.HTTPSHandler):
         self._context = None
 
 
-_LLM_OPENER = urllib.request.build_opener(_LLMHTTPHandler(), _LLMHTTPSHandler())
+_REDIRECT_HTTP_NO_AUTHORITY_RE = re.compile(r"\Ahttps?:(?!//)", re.IGNORECASE)
+_REDIRECT_EMPTY_AUTHORITY_RE = re.compile(
+    r"\A(?:https?:)?//(?:[/?#]|\Z)", re.IGNORECASE
+)
+
+
+class _LLMHTTPRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Keep urllib's redirect policy, but refuse targets framing leaves ambiguous.
+
+    HTTPRedirectHandler intentionally reads only the first repeated Location
+    (or URI) field. Those are not comma-list fields: two wire values do not
+    denote one redirect target, and choosing the first can send the request to
+    a different authority than another standards-aware recipient would choose.
+    The stdlib also treats trailing field padding and embedded ASCII controls
+    as URL text (or deletes tabs in urlparse), and re-roots hostless authority
+    forms on the redirecting host. Normalize the one active field so urllib's
+    ordinary redirect policy operates on the target the wire field actually
+    denotes.
+    """
+
+    @staticmethod
+    def _location_problem(field: str, value: str) -> tuple[str, str]:
+        value = value.rstrip(" \t")
+        if value and any(ch in "\t\r\n" for ch in value):
+            return "", f"redirect {field} contains tab or line-break characters"
+        if _REDIRECT_HTTP_NO_AUTHORITY_RE.match(value) or _REDIRECT_EMPTY_AUTHORITY_RE.match(
+            value
+        ):
+            return "", f"redirect {field} has no host authority"
+        authority_parts = urllib.parse.urlsplit(value)
+        if (
+            authority_parts.scheme in ("", "http", "https")
+            and authority_parts.netloc
+            and not authority_parts.hostname
+        ):
+            return "", f"redirect {field} has no host authority"
+        return value, ""
+
+    def http_error_302(
+        self,
+        req: urllib.request.Request,
+        fp: IO[bytes],
+        code: int,
+        msg: str,
+        headers: http.client.HTTPMessage,
+    ) -> Any | None:
+        method = req.get_method()
+        will_redirect = (
+            code in (301, 302, 303, 307, 308) and method in ("GET", "HEAD")
+        ) or (code in (301, 302, 303) and method == "POST")
+        if not will_redirect:
+            return super().http_error_302(req, fp, code, msg, headers)
+
+        locations = _response_header_values(fp, "Location")
+        uris = _response_header_values(fp, "URI")
+        active_field = "Location" if locations else "URI"
+        active_values = locations or uris
+        normalized = ""
+        problem = ""
+        normalized_values: list[str] = []
+        for value in active_values:
+            normalized, problem = self._location_problem(active_field, value)
+            if problem:
+                break
+            normalized_values.append(normalized)
+        if not problem and len(normalized_values) > 1 and any(
+            value != normalized_values[0] for value in normalized_values[1:]
+        ):
+            problem = f"redirect response has conflicting {active_field} headers"
+        if not problem and normalized_values:
+            normalized = normalized_values[0]
+        if problem:
+            # The stdlib only closes the redirect response on its follow path;
+            # a local containment raise must not leak the accepted socket.
+            fp.close()
+            raise _ResponseProtocolError(problem)
+        if not active_values:
+            return None
+
+        # The remainder applies urllib's redirect policy with the already
+        # normalized target substituted and with the body drain streamed and
+        # framing-checked. Keep the scheme allowance, space conciliation,
+        # redirect-loop bookkeeping, and request rebuilding identical.
+        newurl = normalized
+        urlparts = urllib.parse.urlparse(newurl)
+        if urlparts.scheme not in ("http", "https", "ftp", ""):
+            raise urllib.error.HTTPError(
+                newurl,
+                code,
+                f"{msg} - Redirection to url '{newurl}' is not allowed",
+                headers,
+                fp,
+            )
+        if not urlparts.path and urlparts.netloc:
+            urlparts = urlparts._replace(path="/")
+        newurl = urllib.parse.urlunparse(urlparts)
+        newurl = urllib.parse.quote(
+            newurl, encoding="iso-8859-1", safe=string.punctuation
+        )
+        newurl = urllib.parse.urljoin(req.full_url, newurl)
+
+        new = self.redirect_request(req, fp, code, msg, headers, newurl)
+        if new is None:
+            return None
+        req_any = cast(Any, req)
+        new_any = cast(Any, new)
+        if hasattr(req_any, "redirect_dict"):
+            visited = new_any.redirect_dict = req_any.redirect_dict
+            if (
+                visited.get(newurl, 0) >= self.max_repeats
+                or len(visited) >= self.max_redirections
+            ):
+                raise urllib.error.HTTPError(
+                    req.full_url, code, self.inf_msg + msg, headers, fp
+                )
+        else:
+            visited = new_any.redirect_dict = req_any.redirect_dict = {}
+        visited[newurl] = visited.get(newurl, 0) + 1
+
+        drain_error = ""
+        try:
+            _validate_response_framing(fp, cap_length=False)
+            while True:
+                piece = fp.read(65536)
+                if not piece:
+                    if _remaining_length(fp):
+                        drain_error = "redirect response body ended before its Content-Length"
+                    break
+        except (OSError, http.client.HTTPException) as read_exc:
+            drain_error = str(read_exc)
+        fp.close()
+        if drain_error:
+            raise _ResponseProtocolError(drain_error)
+        return self.parent.open(new, timeout=req.timeout)
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
+_LLM_OPENER = urllib.request.build_opener(
+    _LLMHTTPRedirectHandler(), _LLMHTTPHandler(), _LLMHTTPSHandler()
+)
 
 
 def _urlopen(req: urllib.request.Request, timeout: int) -> http.client.HTTPResponse:
@@ -227,7 +369,7 @@ def _response_status(resp: object) -> int:
     return status if isinstance(status, int) and not isinstance(status, bool) else 200
 
 
-def _validate_content_length_headers(resp: object) -> None:
+def _validate_content_length_headers(resp: object, *, cap_length: bool = True) -> None:
     """Reject invalid/conflicting Content-Length and restore its wire meaning."""
     status = _response_status(resp)
     if 100 <= status < 200 or status in (204, 304):
@@ -249,10 +391,20 @@ def _validate_content_length_headers(resp: object) -> None:
             "response has invalid or conflicting Content-Length headers"
         )
     cap_text = str(_MAX_RESPONSE + 1)
-    if len(first) > len(cap_text) or (len(first) == len(cap_text) and first > cap_text):
+    if (
+        cap_length
+        and (len(first) > len(cap_text) or (len(first) == len(cap_text) and first > cap_text))
+    ):
         cast(Any, resp).length = _MAX_RESPONSE + 1
     else:
-        cast(Any, resp).length = int(first)
+        digit_limit = sys.get_int_max_str_digits()
+        cast(Any, resp).length = (
+            int(first)
+            if digit_limit == 0 or len(first) <= digit_limit
+            # No feasible endpoint can complete sys.maxsize bytes, so saturating
+            # still leaves every truncation check positive without a ValueError.
+            else sys.maxsize
+        )
 
 
 _TRANSFER_CODING_TOKEN_RE = re.compile(r"\A[!#$%&'*+.^_`|~0-9A-Za-z-]+\Z")
@@ -295,7 +447,7 @@ def _validate_transfer_encoding(resp: object) -> bool:
     raise _ResponseProtocolError(f"unsupported Transfer-Encoding: {names}")
 
 
-def _validate_response_framing(resp: object) -> None:
+def _validate_response_framing(resp: object, *, cap_length: bool = True) -> None:
     """Validate framing headers before any body byte is interpreted."""
     transfer_chunked = _validate_transfer_encoding(resp)
     if transfer_chunked:
@@ -304,7 +456,7 @@ def _validate_response_framing(resp: object) -> None:
         target.chunk_left = None
         target.length = None
     else:
-        _validate_content_length_headers(resp)
+        _validate_content_length_headers(resp, cap_length=cap_length)
 
 
 def _remaining_length(resp: object) -> int:
@@ -490,7 +642,34 @@ class LLMClient:
                     )
                 return json.loads(raw.decode("utf-8", errors="replace"))
         except urllib.error.HTTPError as exc:
-            detail = exc.read(300).decode("utf-8", errors="replace")
+            detail_error = ""
+            raw = b""
+            error_resp: object | None = None
+            try:
+                error_resp = exc.fp
+                if error_resp is not None:
+                    # HTTPError bypasses the success-path validation above, but
+                    # its body still has a wire frame. Interpret/confine that
+                    # frame before using even the bounded diagnostic excerpt.
+                    _validate_response_framing(error_resp, cap_length=False)
+                raw = exc.read(300)
+            except (OSError, http.client.HTTPException) as read_exc:
+                detail_error = str(read_exc)
+            truncated = (
+                not detail_error
+                and error_resp is not None
+                and len(raw) < 300
+                and bool(_remaining_length(error_resp))
+            )
+            if detail_error or truncated:
+                detail_error = (
+                    detail_error or "error response body ended before its Content-Length"
+                )
+                raise LLMError(
+                    "SYSTEM_LLM_BAD_RESPONSE",
+                    f"malformed HTTP error response from {path}: {detail_error}",
+                ) from exc
+            detail = raw.decode("utf-8", errors="replace")
             # v0.2.678 (product-review #62): the error body is server-produced —
             # see _scrub_secrets. Scrub the secrets this client sent before
             # they propagate; host and path stay visible for diagnosis.
