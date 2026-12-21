@@ -233,6 +233,12 @@ class _LLMHTTPSHandler(urllib.request.HTTPSHandler):
         urllib.request.AbstractHTTPHandler.__init__(self)
         self._context = None
 
+    def https_open(self, req: urllib.request.Request) -> http.client.HTTPResponse:
+        # HTTPSHandler.https_open hardcodes http.client.HTTPSConnection, which
+        # would bypass response_class both for the origin response and for the
+        # CONNECT answer http.client reads while establishing a proxy tunnel.
+        return self.do_open(_LLMHTTPSConnection, req, context=self._context)
+
 
 _REDIRECT_HTTP_NO_AUTHORITY_RE = re.compile(r"\Ahttps?:(?!//)", re.IGNORECASE)
 _REDIRECT_EMPTY_AUTHORITY_RE = re.compile(
