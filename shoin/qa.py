@@ -288,6 +288,26 @@ def _excerpt_terms(query: str) -> re.Pattern[str] | None:
     return re.compile("|".join(sorted(terms)), re.IGNORECASE) if terms else None
 
 
+def search_snippets(query: str, hits: list[Hit], *, limit: int = 120) -> list[str]:
+    """Build bounded search previews without altering the retrieved chunk text."""
+    terms = _excerpt_terms(query)
+    snippets: list[str] = []
+    for hit in hits:
+        text = hit.text
+        if len(text) <= limit:
+            snippets.append(text)
+            continue
+        match = terms.search(text) if terms else None
+        start = 0
+        if match:
+            start = max(0, match.start() - limit // 5)
+        end = start + limit - bool(start)
+        if end < len(text):
+            end -= 1
+        snippets.append(("…" if start else "") + text[start:end] + ("…" if end < len(text) else ""))
+    return snippets
+
+
 def _excerpt_windows(
     segments: list[str], terms: re.Pattern[str], budget: int,
 ) -> list[tuple[int, int, int]]:

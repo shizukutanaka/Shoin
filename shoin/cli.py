@@ -63,6 +63,7 @@ from .qa import (
     expand_query,
     retrieve_for_question,
     run_saved_question,
+    search_snippets,
 )
 from .search import suggest_corrections
 from .store import Source, Store, StoreError
@@ -2169,7 +2170,8 @@ def _cmd_search(store: Store, llm: ChatBackend, args: argparse.Namespace) -> int
                     terms=" ".join(_one_line(s) for s in suggestions),
                 )
             )
-    for i, h in enumerate(hits):
+    snippets = search_snippets(retrieval_q, hits, limit=80)
+    for i, (h, snippet) in enumerate(zip(hits, snippets, strict=True)):
         nb_id, nb_name, title = meta.get(h.source_id, (0, "", ""))
         print(
             _t(
@@ -2179,7 +2181,7 @@ def _cmd_search(store: Store, llm: ChatBackend, args: argparse.Namespace) -> int
                 nb=_one_line(nb_name),
                 src=_one_line(title),
                 score=f"{h.score:.2f}",
-                text=_one_line(h.text[:80]),
+                text=_one_line(snippet),
             )
         )
     return 0

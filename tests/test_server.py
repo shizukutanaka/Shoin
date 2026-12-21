@@ -587,6 +587,27 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(status, 400)
         self.assertEqual(err["error"]["code"], "VALIDATION_FIELD_FORMAT_INVALID")
 
+    def test_global_search_preview_keeps_full_chunk_for_the_viewer(self) -> None:
+        from shoin.store import Store
+
+        passage = "ﾃﾞｰﾀﾛｶﾞｰの予備機は北棟にあります。"
+        document = "当番は巡回前に受付で鍵と記録簿を受け取ってください。" * 7 + passage
+        _, nb = self._json("POST", "/api/notebooks", {"name": "夜間設備引継ぎ"})
+        with Store(str(Path(self.tmp.name) / "s.db")) as store:
+            src = store.add_source(nb["id"], "txt", "設備引継ぎ.txt", "local", "test")
+            [chunk_id] = store.add_chunks(src.id, [document])
+
+        status, out = self._json("POST", "/api/search", {"question": "データロガー"})
+        self.assertEqual(status, 200)
+        [hit] = out["hits"]
+        self.assertEqual(hit["chunk_id"], chunk_id)
+        self.assertEqual(hit["text"], document)
+        preview = hit["snippet"]
+        self.assertIn(passage, preview)
+        self.assertTrue(preview.startswith("…"))
+        self.assertLessEqual(len(preview), 120)
+        self.assertTrue(document.endswith(preview[1:]))
+
     def test_search_zero_hit_returns_suggestions(self) -> None:
         """v0.2.650 (product-review #42): a zero-hit query is no dead end —
         both search routes echo `suggestions` carrying the nearest in-corpus

@@ -88,6 +88,7 @@ from .qa import (
     prepare_retrieval,
     retrieve_prepared,
     run_saved_question,
+    search_snippets,
 )
 from .qa import (
     _t as _qa_t,
@@ -1800,6 +1801,7 @@ class _Handler(BaseHTTPRequestHandler):
                 suggestions = (
                     suggest_corrections(store, None, question) if not hits else []
                 )
+            snippets = search_snippets(retrieval_q, hits)
             self._json(
                 {
                     "question": question,
@@ -1818,8 +1820,9 @@ class _Handler(BaseHTTPRequestHandler):
                             "bm25": round(h.bm25, 6),
                             "vec": round(h.vec, 6),
                             "text": h.text,
+                            "snippet": snippet,
                         }
-                        for i, h in enumerate(hits)
+                        for i, (h, snippet) in enumerate(zip(hits, snippets, strict=True))
                     ],
                 }
             )
