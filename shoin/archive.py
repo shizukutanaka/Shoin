@@ -155,6 +155,29 @@ def _drawing_text(root: ET.Element, ns: str) -> Iterator[str]:
             yield text
 
 
+def _slide_text(root: ET.Element, ns: str) -> Iterator[str]:
+    pending: list[Iterator[ET.Element]] = [iter(root)]
+    while pending:
+        element = next(pending[-1], None)
+        if element is None:
+            pending.pop()
+        elif element.tag == ns + "p":
+            yield from _drawing_text(element, ns)
+        elif element.tag == ns + "tbl":
+            for row in element.iterfind(ns + "tr"):
+                cells = [
+                    " ".join(
+                        text for body in cell.iterfind(ns + "txBody")
+                        for text in _drawing_text(body, ns)
+                    )
+                    for cell in row.iterfind(ns + "tc")
+                ]
+                if any(cells):
+                    yield " | ".join(cells).strip()
+        elif len(element):
+            pending.append(iter(element))
+
+
 def _diagram_text(
     pkg: _Package, slide: str, root: ET.Element, links: dict[str, ET.Element], drawing: str,
 ) -> Iterator[str]:
@@ -227,7 +250,7 @@ def _slides(pkg: _Package) -> Iterator[str]:
         root = pkg.xml(slide)
         if root.tag != ns + "sld":
             raise ArchiveError("invalid slide member")
-        yield from _drawing_text(root, drawing)
+        yield from _slide_text(root, drawing)
         directory, name = posixpath.split(slide)
         if posixpath.join(directory, "_rels", name + ".rels") not in pkg.entries:
             continue

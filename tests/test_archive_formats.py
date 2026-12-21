@@ -11,6 +11,7 @@ from pypdf import PdfWriter
 from shoin.cli import main
 from shoin.ingest import IngestError, extract_file
 from shoin.pipeline import _NoEmbed
+from shoin.qa import ask
 from shoin.search import retrieve
 from shoin.store import Store
 
@@ -476,6 +477,68 @@ def _epub_with_chapter(chapter: bytes) -> bytes:
 
 
 class TestArchiveFormats(unittest.TestCase):
+    def test_pptx_table_keeps_japanese_labels_and_values_in_the_same_citation(self) -> None:
+        def paragraph(text: str) -> str:
+            return f"<a:p><a:r><a:t>{text}</a:t></a:r></a:p>"
+
+        rows = [
+            ("受付区分", "連絡先", "備考"),
+            ("夜間の設備故障", "守衛室の内線３１７", ""),
+            ("日中の設備故障", "設備管理課の内線２０１", "平日のみ"),
+        ]
+        table = (
+            "<a:tbl><a:tblPr/><a:tblGrid>"
+            + '<a:gridCol w="1200000"/>' * 3
+            + "</a:tblGrid>"
+            + "".join(
+                '<a:tr h="450000">' + "".join(
+                    "<a:tc><a:txBody><a:bodyPr/><a:lstStyle/>"
+                    + paragraph(text) + "</a:txBody><a:tcPr/></a:tc>"
+                    for text in row
+                ) + "</a:tr>"
+                for row in rows
+            )
+            + "</a:tbl>"
+        )
+        path_members = {
+            "_rels/.rels": _rels(("main", "officeDocument", "ppt/presentation.xml")),
+            "ppt/presentation.xml": (
+                f'<p:presentation xmlns:p="{_PPT}" xmlns:r="{_REL}"><p:sldIdLst>'
+                '<p:sldId id="256" r:id="slide"/></p:sldIdLst></p:presentation>'
+            ),
+            "ppt/_rels/presentation.xml.rels": _rels(("slide", "slide", "slides/slide1.xml")),
+            "ppt/slides/slide1.xml": (
+                f'<p:sld xmlns:p="{_PPT}" xmlns:a="{_DRAWING}"><p:cSld><p:spTree>'
+                f'<p:sp><p:txBody>{paragraph("連絡先一覧")}</p:txBody></p:sp>'
+                f'<p:graphicFrame><a:graphic><a:graphicData uri="{_DRAWING}/table">'
+                f'{table}</a:graphicData></a:graphic></p:graphicFrame>'
+                f'<p:sp><p:txBody>{paragraph("受付後は担当者へ共有します。")}</p:txBody></p:sp>'
+                '</p:spTree></p:cSld></p:sld>'
+            ),
+        }
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "設備引継ぎ.pptx"
+            path.write_bytes(_zip(path_members))
+            db = str(Path(tmp) / "index.sqlite3")
+            with Store(db) as store:
+                nb = store.create_notebook("設備引継ぎ").id
+            with redirect_stdout(StringIO()):
+                self.assertEqual(main(["--db", db, "add", str(nb), str(path)], _NoEmbed()), 0)
+            with Store(db) as store:
+                answer = ask(store, _NoEmbed(), nb, "夜間の設備故障 連絡先")
+            self.assertTrue(answer.degraded)
+            excerpt = answer.report["source_excerpts"]["S1"]
+            self.assertIn("夜間の設備故障 | 守衛室の内線３１７", excerpt)
+            self.assertIn(excerpt, answer.text)
+            self.assertEqual(
+                extract_file(path).text.split("\n\n"),
+                [
+                    "連絡先一覧",
+                    *(" | ".join(row).strip() for row in rows),
+                    "受付後は担当者へ共有します。",
+                ],
+            )
+
     def test_pptx_chart_only_slide_imports_saved_japanese_labels(self) -> None:
         with TemporaryDirectory() as tmp:
             path = Path(tmp) / "備蓄拠点.pptx"
