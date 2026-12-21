@@ -73,7 +73,11 @@ def section_chunk_label(context: str, title: str, kind: str) -> str:
         label = f"Sheet: {name}"
     else:
         label = context.rpartition(" > ")[2]
-        if not re.fullmatch(r"(?:Page [0-9]+(?: \(OCR\))?|Slide [0-9]+)", label):
+        pattern = (
+            r"Section [0-9]+" if kind == "epub"
+            else r"(?:Page [0-9]+(?: \(OCR\))?|Slide [0-9]+)"
+        )
+        if not re.fullmatch(pattern, label):
             return ""
     return label if context == section_chunk_context(title, label) else ""
 

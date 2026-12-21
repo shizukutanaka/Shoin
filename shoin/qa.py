@@ -487,7 +487,7 @@ def build_context(
         try:
             source = store.get_source(source_id)
             title = source.title
-            if source.kind in ("pdf", "pptx", "xlsx"):
+            if source.kind in ("pdf", "pptx", "xlsx", "epub"):
                 section_kind = source.kind
             revisions[f"S{idx}"] = source.content_rev
         except StoreError:
@@ -511,7 +511,7 @@ def build_context(
         # last, stably) also merges pairs that arrived reversed (rank k+1 above
         # rank k) — the excerpt for a source is document-ordered text, while
         # grouped[] itself keeps relevance order for contexts[0] and snums.
-        # Pages, slides and sheets are split independently; don't merge across boundaries.
+        # Don't merge across independently chunked sections.
         # Ordering the budget consumption by document position rather than hit
         # rank is deliberate: a coherent excerpt beats a more-relevant fragment.
         seg_parts: list[list[tuple[int, str]]] = []  # (chunk_id, contributed text)

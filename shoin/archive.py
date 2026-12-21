@@ -561,7 +561,7 @@ def _epub_svg_image(pkg: _Package, chapter: str, svg_paths: set[str], source: st
     return "\n".join(_svg_page_text(pkg.xml(path)))
 
 
-def _chapters(pkg: _Package, chapter_text: _ChapterText) -> Iterator[str]:
+def _chapters(pkg: _Package, chapter_text: _ChapterText) -> Iterator[tuple[str, Iterator[str]]]:
     container = pkg.xml("META-INF/container.xml")
     ref = container.find(f"{_CONTAINER}rootfiles/{_CONTAINER}rootfile")
     if container.tag != _CONTAINER + "container" or ref is None:
@@ -583,18 +583,21 @@ def _chapters(pkg: _Package, chapter_text: _ChapterText) -> Iterator[str]:
         path for item in manifest if item.get("media-type") in _EPUB_SVG_TYPES
         if (path := _epub_local_path(part, item.get("href", ""))) is not None
     }
-    for entry in spine.findall(_OPF + "itemref"):
+    for number, entry in enumerate(spine.iterfind(_OPF + "itemref"), 1):
         item_id = entry.get("idref", "")
         if item_id not in items:
             raise ArchiveError("missing EPUB spine item")
         chapter = _epub_spine_item(items, item_id, html_items, _EPUB_HTML_TYPES)
         if chapter is not None:
             path = _target(part, chapter.get("href", ""))
-            yield chapter_text(pkg.read(path), partial(_epub_svg_image, pkg, path, svg_paths))
+            text = chapter_text(pkg.read(path), partial(_epub_svg_image, pkg, path, svg_paths))
+            yield f"Section {number}", iter((text,))
             continue
         svg = _epub_spine_item(items, item_id, svg_items, _EPUB_SVG_TYPES)
         if svg is not None:
-            yield from _svg_page_text(pkg.xml(_target(part, svg.get("href", ""))))
+            yield f"Section {number}", _svg_page_text(
+                pkg.xml(_target(part, svg.get("href", ""))),
+            )
 
 
 def extract_archive(
@@ -612,7 +615,7 @@ def extract_archive(
             elif kind == "xlsx":
                 sections = _sheets(pkg)
             else:
-                sections = iter((("", _chapters(pkg, chapter_text)),))
+                sections = _chapters(pkg, chapter_text)
             extracted: list[tuple[str, str]] = []
             remaining = MAX_UPLOAD_BYTES
             for label, blocks in sections:
