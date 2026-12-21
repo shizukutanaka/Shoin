@@ -29,6 +29,7 @@ from .config import (
     llm_retries,
     llm_url,
     redact_url_credentials,
+    url_has_userinfo,
     url_userinfo,
 )
 
@@ -353,6 +354,20 @@ class _LLMHTTPRedirectHandler(urllib.request.HTTPRedirectHandler):
         )
         newurl = urllib.parse.urljoin(req.full_url, newurl)
 
+        # A userinfo-bearing redirect target is refused like a userinfo-bearing
+        # configured endpoint: the configured endpoint can never carry userinfo
+        # (construction rejects it), so userinfo in the joined target was
+        # introduced by the redirect itself. Following it would put the
+        # credentials on the wire in the request-target authority (proxy form)
+        # or die as an opaque DNS failure (direct form) — and the userinfo
+        # shape defeats loopback proxy-bypass matching, turning a local-looking
+        # target into a proxied one.
+        if url_has_userinfo(newurl):
+            fp.close()
+            raise _ResponseProtocolError(
+                "redirect target carries URL userinfo credentials"
+            )
+
         new = self.redirect_request(req, fp, code, msg, headers, newurl)
         if new is None:
             return None
@@ -586,6 +601,23 @@ class LLMClient:
         embedding_model: str | None = None,
     ) -> None:
         self.base_url = (base_url or llm_url()).rstrip("/")
+        # URL userinfo (user:pass@) is refused outright rather than
+        # silently mishandled: urllib resolves the whole userinfo@host
+        # authority as the hostname on a direct connection (the request
+        # dies as an opaque DNS failure), while through a proxy the
+        # credentials ride the request-target authority onto the wire —
+        # and the userinfo shape breaks loopback proxy-bypass matching,
+        # so even a local-looking endpoint can leave the machine. Basic
+        # auth translation is deliberately NOT offered: SHOIN_LLM_API_KEY
+        # is the supported credential channel. The message shows the
+        # redacted endpoint only — never the secret.
+        if url_has_userinfo(self.base_url):
+            raise LLMError(
+                "VALIDATION_URL_USERINFO",
+                "LLM endpoint URL must not embed credentials (user:pass@)"
+                f" — remove them from {redact_url_credentials(self.base_url)}"
+                " and use SHOIN_LLM_API_KEY for auth-gated endpoints",
+            )
         # v0.2.674 (product-review #58): the product promise is that
         # document text and questions never leave this machine — a
         # non-loopback endpoint silently breaks it. Warn once at client

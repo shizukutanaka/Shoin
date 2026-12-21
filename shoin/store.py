@@ -39,6 +39,7 @@ from .config import (
     SOURCE_WEIGHT_MAX,
     data_dir,
     is_http_url,
+    redact_url_credentials,
 )
 
 _T = TypeVar("_T")
@@ -65,6 +66,11 @@ def page_chunk_context(title: str, page: str) -> str:
 # the prefix is what usage_metrics scans for, and it keeps product counters
 # out of any future user-facing settings namespace.
 _METRIC_PREFIX = "metric."
+
+# Settings flag marking the one-time legacy userinfo scrub as done — see
+# Store._scrub_url_userinfo_once. Content-free metadata, same privacy
+# boundary as the metric counters.
+_USERINFO_SCRUB_KEY = "userinfo_origin_scrub_v1"
 
 
 def _retry_on_lock(fn: Callable[[], _T], attempts: int = 5) -> _T:
@@ -733,6 +739,36 @@ def _import_source_history(
 _IMPORTED_ORIGIN_PREFIX = "imported:"
 
 
+def _redact_origin_userinfo(origin: str) -> str:
+    """The origin with any URL userinfo (user:pass@) stripped.
+
+    userinfo is a dead weight in this product: URL fetches never send it
+    on the wire (no Authorization translation), so persisting it only
+    propagates a credential into the DB, exports, backups and trash
+    archives. redact_url_credentials is purely lexical — a bare file
+    path has no scheme://authority, so the '@' a filename legitimately
+    carries is never touched."""
+    return redact_url_credentials(origin)
+
+
+def count_userinfo_origins(doc: Any) -> int:
+    """How many source origins in an export document carry URL userinfo.
+
+    Exactly the count import_notebook redacts on the way in — callers
+    (CLI/API) use it BEFORE importing so the removal is reported in the
+    result instead of silently dropped. Shares its predicate with the
+    redaction itself (redact_url_credentials changes the string), so the
+    count cannot drift from what the sink actually strips."""
+    sources = doc.get("sources") if isinstance(doc, dict) else None
+    n = 0
+    if isinstance(sources, list):
+        for s in sources:
+            origin = s.get("origin") if isinstance(s, dict) else None
+            if isinstance(origin, str) and _redact_origin_userinfo(origin) != origin:
+                n += 1
+    return n
+
+
 def _neutralize_import_origins(doc: dict[str, Any]) -> dict[str, Any]:
     """File-path origins in an untrusted export must not become
     refreshable: refresh re-reads file origins from disk, so a shared
@@ -743,13 +779,23 @@ def _neutralize_import_origins(doc: dict[str, Any]) -> dict[str, Any]:
     `shoin import` entry shares the guard _h_nb_import used to apply
     alone (v0.2.705 — the store is the sink every caller funnels
     through; merge/trash-restore skip it because their rows come from
-    the user's own archives, not a foreign document)."""
+    the user's own archives, not a foreign document).
+
+    URL userinfo is stripped before anything else reads the origin: a
+    crafted export must not smuggle credentials into the DB and every
+    artifact derived from it (the userinfo shape is never functional —
+    fetch never sends it — so nothing legitimate is lost, and the rest
+    of the URL keeps its meaning). The removal is reported through
+    count_userinfo_origins at the CLI/API surface, never silent."""
     sources = doc.get("sources") if isinstance(doc, dict) else None
     if isinstance(sources, list):
         for s in sources:
             origin = s.get("origin") if isinstance(s, dict) else None
-            if isinstance(origin, str) and not is_http_url(origin):
-                s["origin"] = _IMPORTED_ORIGIN_PREFIX + origin
+            if isinstance(origin, str):
+                origin = _redact_origin_userinfo(origin)
+                if not is_http_url(origin):
+                    origin = _IMPORTED_ORIGIN_PREFIX + origin
+                s["origin"] = origin
     return doc
 
 
@@ -905,6 +951,12 @@ class Notebook:
     # settings column on read. Only NB_SETTING_KEYS act; {} = global
     # defaults.
     settings: dict[str, Any] = field(default_factory=dict)
+    # Import-result metadata, not a row column: how many source origins
+    # import_notebook stripped of URL userinfo on the way in. Zero for
+    # every row read — the count only means something on the object
+    # import_notebook itself returns, so the CLI/API can report the
+    # removal instead of dropping it silently.
+    userinfo_redacted: int = 0
 
 
 @dataclass(frozen=True)
@@ -1000,6 +1052,7 @@ class Store:
         # that residual race; PRAGMA journal_mode is idempotent to re-run.
         _retry_on_lock(lambda: self.conn.execute("PRAGMA journal_mode = WAL"))
         self.migrate()
+        _retry_on_lock(self._scrub_url_userinfo_once)
         if path != ":memory:":
             # Repair permissions on existing installs too: the data dir itself
             # is tightened only when it is the app's own (a --db path inside a
@@ -1116,6 +1169,82 @@ class Store:
                     raise
             current = version
         return current
+
+    def _scrub_url_userinfo_once(self) -> None:
+        """One-time lazy scrub of URL userinfo persisted before the
+        containment fix (legacy crafted imports).
+
+        New writes can never carry userinfo — import neutralizes it on the
+        way in and the tree writers strip it at INSERT — but a DB written
+        by an older version can still hold it in sources.origin rows and
+        inside serialized trash payloads, where it would keep propagating
+        to exports/backups/refresh forever. Migrations are DDL-only, so
+        this lexical rewrite runs once per database at open, flagged in
+        the settings table; the row scan is cheap (origins are short) and
+        trash payloads are parsed only on that first pass. Redacting —
+        never erroring — is deliberate: a legacy row must not make the
+        database unusable, only clean. Unparseable trash payloads are
+        left untouched: they are unrestorable regardless, and rewriting
+        bytes the product cannot interpret would be guessing."""
+        if self.get_setting(_USERINFO_SCRUB_KEY) == "1":
+            return
+        with self.conn:
+            # Re-check under the write lock: server handlers open one Store
+            # per request, so the first burst of opens can race past the
+            # unlocked probe — the work itself is idempotent, but skipping
+            # it entirely when a winner already committed is cheaper.
+            row = self.conn.execute(
+                "SELECT value FROM settings WHERE key=?", (_USERINFO_SCRUB_KEY,)
+            ).fetchone()
+            if row is not None and str(row["value"]) == "1":
+                return
+            for r in self.conn.execute("SELECT id, origin FROM sources").fetchall():
+                origin = str(r["origin"])
+                redacted = _redact_origin_userinfo(origin)
+                if redacted != origin:
+                    self.conn.execute(
+                        "UPDATE sources SET origin=? WHERE id=?",
+                        (redacted, r["id"]),
+                    )
+            has_trash = self.conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='trash_items'"
+            ).fetchone()
+            trash_rows = (
+                self.conn.execute("SELECT id, payload FROM trash_items").fetchall()
+                if has_trash is not None
+                else []
+            )
+            for r in trash_rows:
+                try:
+                    doc = json.loads(str(r["payload"]))
+                except ValueError:
+                    continue
+                if not isinstance(doc, dict):
+                    continue
+                changed = False
+                entries: list[Any] = []
+                if isinstance(doc.get("sources"), list):
+                    entries.extend(doc["sources"])
+                if isinstance(doc.get("source"), dict):
+                    entries.append(doc["source"])
+                for entry in entries:
+                    if not isinstance(entry, dict):
+                        continue
+                    entry_origin = entry.get("origin")
+                    if isinstance(entry_origin, str):
+                        redacted = _redact_origin_userinfo(entry_origin)
+                        if redacted != entry_origin:
+                            entry["origin"] = redacted
+                            changed = True
+                if changed:
+                    self.conn.execute(
+                        "UPDATE trash_items SET payload=? WHERE id=?",
+                        (json.dumps(doc, ensure_ascii=False), r["id"]),
+                    )
+            self.conn.execute(
+                "INSERT OR REPLACE INTO settings(key, value) VALUES(?,?)",
+                (_USERINFO_SCRUB_KEY, "1"),
+            )
 
     # --- notebooks ---  (REQ-001: CRUD; delete cascades sources/notes/messages)
 
@@ -1526,6 +1655,10 @@ class Store:
         so an id-only probe would mis-parent the source into whatever
         notebook later reoccupied the id. Archives predating the key fall
         back to the id-only check."""
+        if isinstance(src.get("origin"), str):
+            # Same sink-side net as _insert_tree_rows: URL userinfo never
+            # re-enters live rows, even from a pre-scrub archive.
+            src["origin"] = _redact_origin_userinfo(src["origin"])
         with self.conn:
             # BEGIN IMMEDIATE (v0.2.685): both probes run under the write
             # lock — a concurrent delete/create in the gap used to surface
@@ -1672,6 +1805,7 @@ class Store:
         NOTEBOOK_IMPORT_INVALID rather than a raw AttributeError.
         """
         try:
+            redacted_count = count_userinfo_origins(payload)
             _neutralize_import_origins(payload)
             nb = payload["notebook"]
             name = nb["name"]
@@ -1838,7 +1972,9 @@ class Store:
             raise StoreError(
                 "NOTEBOOK_IMPORT_INVALID", "export rows failed type checks"
             ) from exc
-        return Notebook(new_id, name, ts, ts, json.loads(nb_settings_text))
+        return Notebook(
+            new_id, name, ts, ts, json.loads(nb_settings_text), redacted_count
+        )
 
     def _insert_tree_rows(
         self,
@@ -1881,6 +2017,17 @@ class Store:
             src_chunks.setdefault(c["source_id"], []).append(
                 (c["seq"], c["text"])
             )
+        # URL userinfo never persists, whichever producer serialized this
+        # tree (trash archive, merge snapshot, or a document that reached
+        # here without import's neutralize). import already reports the
+        # removal to the user; this is the sink-side containment net, so
+        # a legacy archive restoring pre-scrub bytes cannot re-seed
+        # credentials into live rows.
+        for s in sources:
+            if isinstance(s, dict) and isinstance(s.get("origin"), str):
+                redacted_origin = _redact_origin_userinfo(s["origin"])
+                if redacted_origin != s["origin"]:
+                    s["origin"] = redacted_origin
         # sha -> owner: an existing sources.id (int) or the dict of a doc
         # source still waiting for its INSERT (in-document collisions).
         seen_sha: dict[str, Any] = {

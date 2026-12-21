@@ -1190,7 +1190,13 @@ class _Handler(BaseHTTPRequestHandler):
     def _h_nb_import(self) -> None:
         with Store(self.db) as store:
             nb = store.import_notebook(self._read_json())
-            self._json({"id": nb.id, "name": nb.name}, status=201)
+            # userinfo_redacted rides the response (additive field — the
+            # documented non-breaking change) so the removal is part of the
+            # import result, never a silent drop.
+            self._json(
+                {"id": nb.id, "name": nb.name, "userinfo_redacted": nb.userinfo_redacted},
+                status=201,
+            )
 
     def _h_nb_duplicate(self, nb_id: int) -> None:
         # Optional {"name": "..."} — absent/empty body forks as "<name> (copy)".

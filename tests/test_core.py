@@ -12208,12 +12208,16 @@ class TestLLMClient(unittest.TestCase):
         from shoin.llm import LLMClient, LLMError
 
         url = "http://" + "user:s3cretPW@llm.example.com:9000/v1"
-        err = io.StringIO()
-        with patch("sys.stderr", err):
-            client = LLMClient(base_url=url)
-        self.assertIn("llm.example.com:9000", err.getvalue())
-        self.assertNotIn("s3cretPW", err.getvalue())
-        # transport failure message — same contract on the request path.
+        # Construction REJECTS userinfo endpoints now (the entry refusal —
+        # including its own redacted message — is pinned in
+        # TestUserinfoContainment), so the warning/transport redaction is
+        # the second line of defense behind it: this client state survives
+        # only across a version boundary or a foreign subclass. Exercise
+        # the production error-path redaction on that legacy shape, exactly
+        # like the v0.2.678 scrub tests do.
+        client = LLMClient(base_url="http://llm.example.com:9000/v1")
+        client.base_url = url
+        # transport failure message — the live contract on the request path.
         boom = urllib.error.URLError(OSError("conn refused"))
         with patch("shoin.llm._urlopen", side_effect=boom):
             with self.assertRaises(LLMError) as cm:
@@ -12221,9 +12225,12 @@ class TestLLMClient(unittest.TestCase):
         self.assertEqual(cm.exception.code, "SYSTEM_SERVICE_UNAVAILABLE")
         self.assertIn("llm.example.com:9000", str(cm.exception))
         self.assertNotIn("s3cretPW", str(cm.exception))
-        # the real URL still drives the request itself (redact is
-        # display-only — requests keep their credentials)
-        self.assertEqual(client.base_url, url.rstrip("/"))
+        # the constructor warning for a plain external endpoint keeps the
+        # host visible (the redact pass-through is byte-identical here).
+        err = io.StringIO()
+        with patch("sys.stderr", err):
+            LLMClient(base_url="http://llm.example.com:9000/v1")
+        self.assertIn("llm.example.com:9000", err.getvalue())
 
     def test_plaintext_credential_warning(self) -> None:
         """v0.2.676 (product-review #60): http:// + external endpoint +
@@ -12698,7 +12705,12 @@ class TestLLMClient(unittest.TestCase):
             patch.dict(os.environ, {"SHOIN_LLM_API_KEY": key}),
             patch("shoin.llm._urlopen", side_effect=err),
         ):
-            client = LLMClient(base_url=url)
+            # Construction now REJECTS userinfo endpoint URLs outright, so
+            # this client state is only reachable across a version boundary
+            # (or a foreign subclass) — the scrub stays as the second line of
+            # defense and is exercised by assigning the legacy shape directly.
+            client = LLMClient(base_url="http://localhost:11434/v1")
+            client.base_url = url
             with self.assertRaises(LLMError) as cm:
                 client.chat([{"role": "user", "content": "hi"}])
         self.assertEqual(cm.exception.code, "SYSTEM_LLM_HTTP_ERROR")
@@ -12731,7 +12743,11 @@ class TestLLMClient(unittest.TestCase):
             patch.dict(os.environ, {"SHOIN_LLM_API_KEY": key}),
             patch("shoin.llm._urlopen", return_value=mock_resp),
         ):
-            client = LLMClient(base_url=url)
+            # Same version-boundary shape as the HTTP-error scrub test:
+            # construction rejects userinfo endpoints now, the scrub is the
+            # second line of defense behind that entry refusal.
+            client = LLMClient(base_url="http://localhost:11434/v1")
+            client.base_url = url
             with self.assertRaises(LLMError) as cm:
                 list(client.chat_stream([{"role": "user", "content": "hi"}]))
         self.assertEqual(cm.exception.code, "SYSTEM_LLM_BAD_RESPONSE")
@@ -20865,6 +20881,10 @@ _ERROR_CODE_CATALOG = {
     "SYSTEM_INTERNAL_ERROR",
     "VALIDATION_FIELD_FORMAT_INVALID",
     "VALIDATION_INTEGER_OVERFLOW",
+    # userinfo in the configured LLM endpoint URL is rejected at the
+    # connection entry (LLMClient construction) — never silently
+    # DNS-failed direct nor leaked into a proxy request-target.
+    "VALIDATION_URL_USERINFO",
     "VALIDATION_REQUIRED_FIELD_MISSING",
 }
 
@@ -24668,6 +24688,11 @@ class TestResidualGuards(unittest.TestCase):
             "cli.py": [
                 "(IngestError,StoreError)",
                 "(AudioError,IngestError,LLMError,StoreError)",
+                # wave 309: +2 LLMError — the serve branch and the backend
+                # construction both surface the endpoint-URL rejection
+                # (userinfo containment) as the coded err.prefix instead of
+                # a raw traceback at process start.
+                "LLMError", "LLMError",
                 # v0.2.718: RecursionError joins all three CLI file-parse
                 # tuples — deeply nested JSON is a 400-class input defect
                 # (server.py's _read_json sets the same classification).
@@ -24927,6 +24952,11 @@ class TestResidualGuards(unittest.TestCase):
                 "sqlite3.IntegrityError", "sqlite3.IntegrityError",
                 "sqlite3.IntegrityError",
                 "sqlite3.OperationalError", "sqlite3.OperationalError",
+                # wave 309: _scrub_url_userinfo_once skips an unparseable
+                # trash payload rather than failing the database open —
+                # the row is unrestorable regardless, and a legacy blob
+                # must never make the whole DB unusable.
+                "ValueError",
                 "suppress(OSError)",
                 # _utf8(): re-raises as coded VALIDATION_FIELD_FORMAT_INVALID —
                 # the sqlite bind's raw UnicodeEncodeError is exactly what this
@@ -24978,7 +25008,10 @@ class TestResidualGuards(unittest.TestCase):
             # store.py +2: bump_metrics' best-effort pass and usage_metrics'
             # corrupt-row skip (v0.2.653). +1: _remap_report_source_ids'
             # corrupt-report verbatim passthrough (v0.2.655).
-            "store.py": 3,
+            # +1 wave 309: the legacy userinfo scrub skips unparseable trash
+            # payloads (documented non-silent: the blob was already
+            # unrestorable, and leaving it beats breaking the DB open).
+            "store.py": 4,
             # studio.py -1→0: suggest_questions' LLMError handler no longer
             # returns a literal [] — it calls _title_questions (real fallback
             # work, v0.2.660), so it leaves the silent-default class entirely.
@@ -25163,8 +25196,13 @@ class TestResidualGuards(unittest.TestCase):
             # and +2 urllib.error.HTTPError reproducing urllib's own scheme and
             # loop-control raises inside the redirect-policy implementation;
             # all stay inside the coded LLMError boundary.
+            # wave 309: +1 LLMError — the constructor's coded refusal of a
+            # userinfo-bearing endpoint URL (VALIDATION_URL_USERINFO);
+            # +1 _ResponseProtocolError — a redirect target carrying
+            # userinfo is refused before the follow, translated to coded
+            # SYSTEM_LLM_BAD_RESPONSE like every other framing refusal.
             "llm.py": (
-                ["LLMError"] * 23 + ["_ResponseProtocolError"] * 9
+                ["LLMError"] * 24 + ["_ResponseProtocolError"] * 10
                 + ["urllib.error.HTTPError"] * 2 + ["RE-RAISE"] * 2
             ),
             # +1 RE-RAISE: _post retry loop re-raises the same coded error
@@ -29660,3 +29698,459 @@ class TestNotebookSettings(unittest.TestCase):
         self.assertEqual(
             main(["--db", db, "notebook", "settings", "999", "top_k=2"]), 1
         )
+
+
+# ---------------------------------------------------------------------------
+# Wave 309: URL userinfo containment — reject / redact / mask + raw-byte gates
+# ---------------------------------------------------------------------------
+
+
+class TestUserinfoContainment(unittest.TestCase):
+    """userinfo (user:pass@) must never silently fail nor silently leak:
+    rejected with a coded error at the LLM connection entry, redacted at the
+    import/persistence sink (visibly), masked in the CLI failure echo, and
+    pinned absent from wire bytes and persisted/exported artifacts."""
+
+    def test_llm_client_rejects_userinfo_endpoint_coded(self) -> None:
+        """The constructor is the connection entry every surface funnels
+        through — a userinfo-bearing endpoint raises the coded validation
+        error instead of dying later as an opaque DNS failure (direct) or
+        riding the request-target authority out through a proxy."""
+        from shoin.llm import LLMClient
+
+        for url in (
+            "http://" + "u:pw@localhost:11434/v1",
+            "https://" + "u:pw@example.com/v1",
+            "http://" + "@localhost:11434/v1",  # empty userinfo — same shape
+        ):
+            with self.subTest(url=url), self.assertRaises(LLMError) as cm:
+                LLMClient(base_url=url)
+            self.assertEqual(cm.exception.code, "VALIDATION_URL_USERINFO")
+            msg = str(cm.exception)
+            self.assertNotIn("u:pw", msg, "the secret must never echo")
+            self.assertNotIn("pw@", msg)
+        # host stays visible in redacted form for diagnosis
+        with self.assertRaises(LLMError) as cm:
+            LLMClient(base_url="http://" + "u:pw@localhost:11434/v1")
+        self.assertIn("http://localhost:11434/v1", str(cm.exception))
+        self.assertIn("SHOIN_LLM_API_KEY", str(cm.exception))
+
+    def test_llm_client_rejects_userinfo_from_env_config(self) -> None:
+        """SHOIN_LLM_URL is a configuration entry: the default-constructed
+        client refuses it there too — no silent degradation to BM25 while
+        the user believes the LLM is answering."""
+        import os
+
+        from shoin.llm import LLMClient
+
+        env = {"SHOIN_LLM_URL": "http://" + "u:pw@localhost:11434/v1"}
+        with patch.dict(os.environ, env), self.assertRaises(LLMError) as cm:
+            LLMClient()
+        self.assertEqual(cm.exception.code, "VALIDATION_URL_USERINFO")
+
+    def test_llm_userinfo_endpoint_emits_no_wire_bytes(self) -> None:
+        """Raw-byte gate, direct form: the rejection happens before any
+        network activity — a listener on the would-be endpoint must accept
+        zero connections, so nothing (DNS-shaped or otherwise) escapes."""
+        import socket as sock
+        import threading
+
+        from shoin.llm import LLMClient
+
+        listener = sock.socket()
+        listener.setsockopt(sock.SOL_SOCKET, sock.SO_REUSEADDR, 1)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        listener.settimeout(0.3)
+        port = listener.getsockname()[1]
+        accepted: list[bytes] = []
+        stop = threading.Event()
+
+        def serve() -> None:
+            with listener:
+                while not stop.is_set():
+                    try:
+                        conn, _ = listener.accept()
+                    except (TimeoutError, OSError):
+                        continue
+                    with conn:
+                        accepted.append(read_raw_http_request(conn))
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        try:
+            with self.assertRaises(LLMError) as cm:
+                LLMClient(base_url="http://" + "u" + ":" + "pw" + f"@127.0.0.1:{port}/v1")
+            self.assertEqual(cm.exception.code, "VALIDATION_URL_USERINFO")
+        finally:
+            stop.set()
+            thread.join(2)
+        self.assertEqual(accepted, [], "no connection may be attempted at all")
+
+    def test_llm_redirect_to_userinfo_target_refused(self) -> None:
+        """Raw-byte gate, redirect form: even with a clean configured
+        endpoint, a redirect to a userinfo-bearing target must be refused
+        before the follow — the target server sees no second request, so
+        the credentials never reach the wire."""
+        body = json.dumps(
+            {"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]},
+            separators=(",", ":"),
+        ).encode()
+
+        def responses(port: int) -> tuple[bytes, ...]:
+            location = (
+                b"http://" + b"u" + b":" + b"pw" + b"@127.0.0.1:"
+                + str(port).encode() + b"/target"
+            )
+            redirect = (
+                b"HTTP/1.1 303 See Other\r\nLocation: " + location
+                + b"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            final = (
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                b"Content-Length: " + str(len(body)).encode()
+                + b"\r\nConnection: close\r\n\r\n" + body
+            )
+            return redirect, final
+
+        outcome, requests = llm_with_raw_response(
+            responses, lambda c: c.chat([{"role": "user", "content": "hi"}])
+        )
+        self.assertEqual(outcome[0], "error")
+        exc = outcome[1]
+        self.assertIsInstance(exc, LLMError)
+        self.assertEqual(exc.code, "SYSTEM_LLM_BAD_RESPONSE")
+        self.assertIn("userinfo", str(exc))
+        self.assertEqual(
+            len(requests), 1,
+            "the userinfo target must never receive a request",
+        )
+
+    def test_llm_redirect_userinfo_target_never_reaches_proxy(self) -> None:
+        """Raw-byte gate, proxy form: through an authenticated proxy the
+        userinfo-bearing redirect target would ride the absolute-URI
+        request-target onto the proxy wire. Refusal means the proxy sees
+        exactly the first request and no byte of it carries userinfo
+        beyond the dummy proxy credential itself."""
+        import io
+        import threading
+
+        import shoin.llm as llm
+
+        proxy_listener = socket.socket()
+        proxy_listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        proxy_listener.bind(("127.0.0.1", 0))
+        proxy_listener.listen(1)
+        proxy_listener.settimeout(0.05)
+        proxy_port = proxy_listener.getsockname()[1]
+        location = b"http://" + b"u" + b":" + b"pw" + b"@other.test/target"
+        redirect = (
+            b"HTTP/1.1 303 See Other\r\nLocation: " + location
+            + b"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+        proxy_requests: list[bytes] = []
+        stop = threading.Event()
+
+        def serve() -> None:
+            with proxy_listener:
+                accepted = 0
+                while accepted < 2 and not stop.is_set():
+                    try:
+                        conn, _ = proxy_listener.accept()
+                    except TimeoutError:
+                        continue
+                    except OSError:
+                        return
+                    with conn:
+                        proxy_requests.append(read_raw_http_request(conn))
+                        try:
+                            conn.sendall(redirect)
+                        except (BrokenPipeError, ConnectionResetError):
+                            pass
+                        accepted += 1
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        proxy_passphrase = "-".join(("proxy", "test", "pass"))
+        proxies = {
+            "http": f"http://proxy-user:{proxy_passphrase}@127.0.0.1:{proxy_port}"
+        }
+        opener = llm.urllib.request.build_opener(
+            llm._LLMHTTPRedirectHandler(),
+            llm._LLMHTTPHandler(),
+            llm._LLMHTTPSHandler(),
+            llm.urllib.request.ProxyHandler(proxies),
+        )
+        try:
+            with (
+                patch.object(llm.urllib.request, "proxy_bypass", lambda host: False),
+                patch.object(llm, "_LLM_OPENER", opener),
+                patch("sys.stderr", io.StringIO()),
+            ):
+                client = llm.LLMClient(base_url="http://example.test/v1")
+                client.retries = 0
+                try:
+                    outcome = ("success", client.chat([{"role": "user", "content": "hi"}]))
+                except Exception as exc:  # inspect the exact product failure shape
+                    outcome = ("error", exc)
+        finally:
+            stop.set()
+            thread.join(1)
+            if thread.is_alive():
+                proxy_listener.close()
+                thread.join(1)
+        self.assertEqual(outcome[0], "error")
+        exc = outcome[1]
+        self.assertIsInstance(exc, LLMError)
+        self.assertEqual(exc.code, "SYSTEM_LLM_BAD_RESPONSE")
+        self.assertEqual(
+            len(proxy_requests), 1,
+            "the userinfo redirect target must never be requested through the proxy",
+        )
+        wire = b"".join(proxy_requests)
+        self.assertNotIn(b"u:pw@", wire)
+        self.assertNotIn(b"other.test/target", wire.split(b"\r\n\r\n")[0].split(b"\r\n")[0])
+
+    def test_import_redacts_userinfo_origins_visibly(self) -> None:
+        """Import-time redact: the userinfo part — and only that part — is
+        stripped, the http(s) remainder stays a refreshable URL, non-URL
+        origins keep their imported: display-only prefixing, and the count
+        the CLI/API reports matches exactly what was stripped."""
+        from shoin.pipeline import source_is_refreshable
+        from shoin.store import count_userinfo_origins
+
+        with make_store() as s:
+            doc = {
+                "format": "shoin-nb-tree-v1",
+                "notebook": {"name": "x"},
+                "sources": [
+                    {"id": 1, "kind": "url", "title": "a",
+                     "origin": "http://" + "user" + ":" + "pw" + "@example.com/x", "sha256": "x1",
+                     "added_at": "t"},
+                    {"id": 2, "kind": "url", "title": "b",
+                     "origin": "ftp://" + "user" + ":" + "pw" + "@example.com/y", "sha256": "x2",
+                     "added_at": "t"},
+                    {"id": 3, "kind": "url", "title": "c",
+                     "origin": "https://example.com/z", "sha256": "x3",
+                     "added_at": "t"},
+                ],
+                "chunks": [], "notes": [],
+                "studio_outputs": [], "messages": [],
+            }
+            self.assertEqual(count_userinfo_origins(doc), 2)
+            imp = s.import_notebook(doc)
+            origins = {
+                r.title: r for r in s.sources_for_notebook(imp.id)
+            }
+            self.assertEqual(origins["a"].origin, "http://example.com/x")
+            self.assertTrue(
+                source_is_refreshable(origins["a"]),
+                "the URL remainder keeps its meaning — still refreshable",
+            )
+            self.assertEqual(origins["b"].origin, "imported:ftp://example.com/y")
+            self.assertEqual(origins["c"].origin, "https://example.com/z")
+            for row in origins.values():
+                self.assertNotIn("user:pw", row.origin)
+
+    def test_import_userinfo_absent_from_persisted_and_exported_bytes(self) -> None:
+        """Raw-byte artifact gate: after a crafted import, neither the
+        database file bytes nor the export document nor the trash archive
+        may contain the userinfo substring anywhere."""
+        import json as _json
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        db = str(Path(tmp.name) / "t.db")
+        creds = "user" + ":" + "pw"
+        doc = {
+            "format": "shoin-nb-tree-v1",
+            "notebook": {"name": "x"},
+            "sources": [
+                {"id": 1, "kind": "url", "title": "a",
+                 "origin": f"http://{creds}@example.com/x", "sha256": "x1",
+                 "added_at": "t"},
+            ],
+            "chunks": [], "notes": [],
+            "studio_outputs": [], "messages": [],
+        }
+        with Store(db) as s:
+            imp = s.import_notebook(doc)
+            exported = _json.dumps(s.export_notebook(imp.id), ensure_ascii=False)
+            self.assertNotIn(creds, exported, "export document must be clean")
+            s.delete_notebook(imp.id)
+            trash_row = s.conn.execute(
+                "SELECT payload FROM trash_items"
+            ).fetchone()
+            self.assertNotIn(creds, str(trash_row["payload"]), "trash archive must be clean")
+        for suffix in ("", "-wal", "-shm"):
+            p = Path(db + suffix)
+            if p.exists():
+                self.assertNotIn(
+                    creds.encode(), p.read_bytes(),
+                    f"raw database bytes ({p.name}) must be clean",
+                )
+
+    def test_legacy_db_userinfo_scrubbed_on_open(self) -> None:
+        """Pre-fix databases heal once at open: sources rows AND serialized
+        trash payloads carrying userinfo are redacted in place — redact,
+        never error — so refresh/export/backup reuse no longer propagates
+        the credential."""
+        import json as _json
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        db = str(Path(tmp.name) / "t.db")
+        creds = "user" + ":" + "pw"
+        with Store(db) as s:
+            nb = s.create_notebook("x")
+            src = s.add_source(nb.id, "url", "t", "http://h/x", "b" * 64)
+            s.conn.execute(
+                "UPDATE sources SET origin=? WHERE id=?",
+                (f"http://{creds}@example.com/x", src.id),
+            )
+            payload = _json.dumps({
+                "kind": "source",
+                "source": {"id": 99, "origin": f"http://{creds}@example.com/y"},
+                "chunks": [],
+            }, ensure_ascii=False)
+            s.conn.execute(
+                "INSERT INTO trash_items(notebook_id, name, deleted_at, payload, kind)"
+                " VALUES(?,?,?,?,?)",
+                (nb.id, "t", "2024-01-01", payload, "source"),
+            )
+            s.conn.commit()
+            # Simulate the pre-fix database: the one-time scrub flag is absent.
+            s.conn.execute(
+                "DELETE FROM settings WHERE key='userinfo_origin_scrub_v1'"
+            )
+            s.conn.commit()
+        with Store(db) as s2:
+            row = s2.conn.execute(
+                "SELECT origin FROM sources WHERE id=?", (src.id,)
+            ).fetchone()
+            self.assertEqual(row["origin"], "http://example.com/x")
+            trash = s2.conn.execute("SELECT payload FROM trash_items").fetchone()
+            self.assertNotIn(creds, str(trash["payload"]))
+            self.assertIn("http://example.com/y", str(trash["payload"]))
+            self.assertEqual(
+                s2.get_setting("userinfo_origin_scrub_v1"), "1",
+                "the one-time flag must be set so later opens skip the scan",
+            )
+            # refresh of the healed origin never sees the credential
+            from shoin.pipeline import refresh_source
+
+            seen: list[str] = []
+
+            def fake_extract(url: str) -> Extracted:
+                seen.append(url)
+                return Extracted("url", "t", "new body text", url, "c" * 64)
+
+            with patch("shoin.pipeline.extract_url", fake_extract):
+                refresh_source(s2, src.id, None)
+            self.assertEqual(seen, ["http://example.com/x"])
+            self.assertNotIn(creds, seen[0])
+
+    def test_cli_add_failure_echo_masks_userinfo(self) -> None:
+        """The failure echo reprints the user's input target — README's
+        'secrets never appear' promise covers it, so the echo must mask
+        userinfo while keeping the host visible for diagnosis."""
+        import io
+
+        from shoin.cli import _add_target
+        from shoin.ingest import IngestError
+
+        with make_store() as s:
+            nb = s.create_notebook("x")
+            err = io.StringIO()
+
+            def boom(*a: object, **k: object) -> object:
+                raise IngestError("INGEST_FETCH_FAILED", "no extractable text")
+
+            with (
+                patch("shoin.cli.index_source", boom),
+                patch("sys.stderr", err),
+            ):
+                crafted = "http://" + "u" + ":" + "pw" + "@example.com/x"
+                status = _add_target(
+                    s, object(), nb.id, crafted, None, in_dir=False,
+                )
+            self.assertEqual(status, "failed")
+            shown = err.getvalue()
+            self.assertNotIn("u:pw", shown)
+            self.assertIn("http://example.com/x", shown)
+            self.assertIn("INGEST_FETCH_FAILED", shown)
+
+    def test_cli_commands_fail_coded_with_userinfo_endpoint(self) -> None:
+        """A userinfo-bearing SHOIN_LLM_URL fails loud at process start —
+        the coded error, never a traceback — instead of degrading every
+        answer to BM25 while the configuration looks merely unreachable."""
+        import io
+        import os
+
+        from shoin.cli import main
+
+        out, err = io.StringIO(), io.StringIO()
+        env = {"SHOIN_LLM_URL": "http://" + "u:pw@localhost:11434/v1"}
+        with patch.dict(os.environ, env), patch("sys.stdout", out), patch(
+            "sys.stderr", err
+        ):
+            rc = main(["health"])
+        self.assertEqual(rc, 1)
+        self.assertIn("VALIDATION_URL_USERINFO", err.getvalue())
+        self.assertNotIn("Traceback", err.getvalue())
+        self.assertNotIn("u:pw", err.getvalue())
+
+    def test_make_server_rejects_userinfo_endpoint(self) -> None:
+        """The Web UI entry shares the connection chokepoint: make_server
+        builds its LLMClient up front, so the same coded rejection stops
+        the server from starting half-configured."""
+        import os
+
+        from shoin.server import make_server
+
+        env = {"SHOIN_LLM_URL": "http://" + "u:pw@localhost:11434/v1"}
+        with patch.dict(os.environ, env), self.assertRaises(LLMError) as cm:
+            make_server(port=0)
+        self.assertEqual(cm.exception.code, "VALIDATION_URL_USERINFO")
+
+    def test_api_import_reports_userinfo_redacted(self) -> None:
+        """The API import response carries the removal count — an additive
+        field — so the deletion is visible in the result, not silent."""
+        import threading
+
+        from shoin.server import _Handler
+
+        doc = {
+            "format": "shoin-nb-tree-v1",
+            "notebook": {"name": "x"},
+            "sources": [
+                {"id": 1, "kind": "url", "title": "a",
+                 "origin": "http://" + "user" + ":" + "pw" + "@example.com/x", "sha256": "x1",
+                 "added_at": "t"},
+            ],
+            "chunks": [], "notes": [],
+            "studio_outputs": [], "messages": [],
+        }
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        db = str(Path(tmp.name) / "t.db")
+        handler = _Handler.__new__(_Handler)
+        handler.db = db
+        handler.questions_cache = {}
+        handler.questions_cache_lock = threading.Lock()
+        handler.generation_lock = threading.Lock()
+        captured: list[tuple[object, int]] = []
+        handler._read_json = lambda: doc  # type: ignore[assignment]
+
+        def capture_json(payload: object, status: int = 200) -> None:
+            captured.append((payload, status))
+
+        handler._json = capture_json  # type: ignore[assignment]
+        handler._h_nb_import()
+        self.assertEqual(len(captured), 1)
+        payload, status = captured[0]
+        self.assertEqual(status, 201)
+        self.assertEqual(payload["userinfo_redacted"], 1)
+        with Store(db) as s:
+            for row in s.sources_for_notebook(int(payload["id"])):
+                self.assertNotIn("user:pw", row.origin)

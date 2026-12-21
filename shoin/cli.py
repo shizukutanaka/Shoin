@@ -124,6 +124,10 @@ _STRINGS: dict[str, dict[str, str]] = {
         "nb.duplicated": "複製完了: [{id}] {name}",
         "nb.merged": "統合完了: [{id}] {name} (nb{src} を吸収・ゴミ箱へアーカイブ)",
         "nb.imported": "インポート完了: [{id}] {name}",
+        "nb.import_userinfo_redacted": (
+            "⚠ {n}件のソースURLから埋め込み資格情報(user:pass@)を除去しました——"
+            "ワイヤでは使われず保存・エクスポートに残るだけのためです"
+        ),
         "trash.empty": "ゴミ箱は空です。",
         "trash.item": "[{id}] {kind} {name}  (nb_id {nb_id}・削除 {ts})",
         "trash.restored": "復元完了: [{id}] {name}",
@@ -451,6 +455,10 @@ _STRINGS: dict[str, dict[str, str]] = {
         "nb.duplicated": "Duplicated: [{id}] {name}",
         "nb.merged": "Merged: [{id}] {name} (absorbed nb{src}, archived to trash)",
         "nb.imported": "Imported: [{id}] {name}",
+        "nb.import_userinfo_redacted": (
+            "⚠ stripped embedded credentials (user:pass@) from {n} source URL(s) — "
+            "they are never sent on the wire and would only persist in storage/exports"
+        ),
         "trash.empty": "Trash is empty.",
         "trash.item": "[{id}] {kind} {name}  (nb_id {nb_id}, deleted {ts})",
         "trash.restored": "Restored: [{id}] {name}",
@@ -1540,6 +1548,14 @@ def _cmd_import(store: Store, args: argparse.Namespace) -> int:
         ) from exc
     nb = store.import_notebook(raw)
     print(_t("nb.imported", id=str(nb.id), name=_one_line(nb.name)))
+    if nb.userinfo_redacted:
+        # The removal must be visible in the result — silently dropping
+        # the credentials would leave the user believing the import kept
+        # them (and the doc they came from still carries them).
+        print(
+            _t("nb.import_userinfo_redacted", n=str(nb.userinfo_redacted)),
+            file=sys.stderr,
+        )
     return 0
 
 
@@ -1930,12 +1946,18 @@ def _add_target(
             print(_t("src.pages_failed", n=str(result.pages_failed)), file=sys.stderr)
     except (IngestError, StoreError) as exc:
         if in_dir and exc.code == "SOURCE_ALREADY_EXISTS":
-            print(_t("add.duplicate", path=_one_line(target)))
+            print(_t("add.duplicate", path=_one_line(redact_url_credentials(target))))
             return "duplicate"
-        print(f"✗ {_one_line(target)}: [{exc.code}] {exc}", file=sys.stderr)
+        print(
+            f"✗ {_one_line(redact_url_credentials(target))}: [{exc.code}] {exc}",
+            file=sys.stderr,
+        )
         return "failed"
     except sqlite3.OperationalError as exc:
-        print(f"✗ {_one_line(target)}: [SYSTEM_DB_LOCKED] {exc}", file=sys.stderr)
+        print(
+            f"✗ {_one_line(redact_url_credentials(target))}: [SYSTEM_DB_LOCKED] {exc}",
+            file=sys.stderr,
+        )
         return "failed"
     return "added" if src is None else "refreshed"
 
@@ -2395,11 +2417,26 @@ def main(argv: Sequence[str] | None = None, llm: ChatBackend | None = None) -> i
                 return 1
             voice = args.voicevox_speaker if args.piper_model is None else args.piper_model
             serve(int(args.port), _db_arg(args), audio_voice=voice)
+        except LLMError as exc:
+            # make_server() builds its LLMClient up front — an endpoint URL
+            # the client rejects (e.g. embedded userinfo) must surface as the
+            # same coded error the other commands print, never a traceback.
+            print(_t("err.prefix", code=exc.code, msg=str(exc)), file=sys.stderr)
+            return 1
         except OSError as exc:
             print(_t("err.prefix", code="SYSTEM_PORT_IN_USE", msg=str(exc)), file=sys.stderr)
             return 1
         return 0
-    backend: ChatBackend = llm if llm is not None else LLMClient()
+    try:
+        backend: ChatBackend = llm if llm is not None else LLMClient()
+    except LLMError as exc:
+        # The client is the connection entry for the LLM endpoint: when it
+        # rejects the configured URL the failure is loud and coded here, at
+        # process start, instead of a silent DNS failure or a proxied leak
+        # later. Never echo the raw configured URL — the error message
+        # already carries only its redacted form.
+        print(_t("err.prefix", code=exc.code, msg=str(exc)), file=sys.stderr)
+        return 1
     if str(args.command) == "health":
         # No Store needed: health is a diagnostic of config/LLM reachability,
         # useful precisely when the data directory itself might be the problem
