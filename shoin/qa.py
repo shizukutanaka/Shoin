@@ -484,9 +484,11 @@ def build_context(
             else budget_tokens // n_src
         )
         section_kind = ""
+        separate_headings = False
         try:
             source = store.get_source(source_id)
             title = source.title
+            separate_headings = source.kind in ("docx", "md")
             if source.kind in ("pdf", "pptx", "xlsx", "epub"):
                 section_kind = source.kind
             revisions[f"S{idx}"] = source.content_rev
@@ -522,7 +524,7 @@ def build_context(
             piece = h.text
             if (
                 seg_parts and h.seq >= 0 and h.seq == prev_seq + 1
-                and (not section_kind or h.context == prev_context)
+                and (not (section_kind or separate_headings) or h.context == prev_context)
             ):
                 prev_text = "".join(p for _, p in seg_parts[-1])
                 ov = _boundary_overlap(prev_text, h.text)

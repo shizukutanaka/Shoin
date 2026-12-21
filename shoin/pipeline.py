@@ -220,7 +220,10 @@ def _rollback_index_source(store: Store, source: Source | None) -> None:
 def _source_chunks(extracted: Extracted) -> list[tuple[str, str]]:
     tokens, overlap = chunk_tokens(), chunk_overlap()
     if not extracted.sections:
-        return split_text_with_context(extracted.text, chunk_tokens=tokens, overlap_tokens=overlap)
+        return split_text_with_context(
+            extracted.text, chunk_tokens=tokens, overlap_tokens=overlap,
+            respect_headings=extracted.kind in ("docx", "md"),
+        )
     return [
         (label, text)
         for label, body in extracted.sections

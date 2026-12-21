@@ -9,7 +9,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 from shoin.cli import main
 from shoin.ingest import IngestError, extract_file
 from shoin.pipeline import _NoEmbed, index_source
-from shoin.qa import ask
+from shoin.qa import ask, build_context
 from shoin.search import retrieve
 from shoin.store import Store
 from shoin.studio import suggest_questions
@@ -102,6 +102,39 @@ class CitationReplay(_NoEmbed):
 
 
 class TestDocx(unittest.TestCase):
+    def test_offline_citations_keep_word_and_markdown_headings_separate(self) -> None:
+        sections = (
+            ("日中の手順", "受付窓口は管理課です。"),
+            ("夜間の手順", "受付窓口は守衛室です。"),
+        )
+        word = "".join(
+            '<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr>'
+            f'<w:r><w:t>{heading}</w:t></w:r></w:p>'
+            f'<w:p><w:r><w:t>{body}</w:t></w:r></w:p>'
+            for heading, body in sections
+        )
+        markdown = "\n\n".join(f"# {heading}\n\n{body}" for heading, body in sections)
+        for suffix, data in (
+            ("docx", make_docx(
+                document=f'<w:document xmlns:w="{NS}"><w:body>{word}</w:body></w:document>',
+            )),
+            ("md", markdown.encode("utf-8")),
+        ):
+            with self.subTest(suffix=suffix), TemporaryDirectory() as tmp:
+                path = Path(tmp) / f"引継ぎ資料.{suffix}"
+                path.write_bytes(data)
+                with Store(":memory:") as store:
+                    nb = store.create_notebook("施設管理")
+                    index_source(store, nb.id, str(path))
+                    llm = _NoEmbed()
+                    answer = ask(store, llm, nb.id, "守衛室", k=1, persist=False)
+                    self.assertEqual(answer.report["source_contexts"], {"S1": "夜間の手順"})
+                    self.assertNotIn("管理課", answer.report["source_excerpts"]["S1"])
+                    hits = retrieve(store, nb.id, "受付窓口", k=2)
+                    excerpt = build_context(store, hits).source_bodies[0]
+                    for heading, body in sections:
+                        self.assertIn(f"§ {heading}\n# {heading}\n\n{body}", excerpt)
+
     def test_offline_questions_use_word_headings_and_return_evidence(self) -> None:
         contact = "夜間の緊急連絡先は守衛室の内線３１７です。"
         intro = "指定された経路を回り、点検結果を記録簿に記入してください。" * 8
