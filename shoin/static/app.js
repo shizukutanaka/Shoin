@@ -59,6 +59,7 @@ const I18N = {
     "err.upload.ingest_empty":"ファイルからテキストを抽出できませんでした。",
     "search.open":"横断検索","search.title":"すべての書院を検索","search.placeholder":"資料のキーワード…",
     "search.submit":"検索","search.loading":"検索中…","search.empty":"一致する資料がありません。",
+    "search.suggest":"もしかして：",
     "search.error":"検索できませんでした。もう一度お試しください。","search.notebook":"書院を開く",
     "err.upload.ingest_ocr_failed":"ローカル OCR で読み取れませんでした。",
     "err.upload.ingest_ocr_setup":"Tesseract と jpn・eng 学習データをローカルに入れ、PATH に追加するか SHOIN_TESSERACT を設定してください。PDF には Poppler の pdftoppm も PATH に追加してください。",
@@ -142,6 +143,7 @@ const I18N = {
     "err.upload.ingest_empty":"No text could be extracted from this file.",
     "search.open":"Search","search.title":"Search all notebooks","search.placeholder":"Keywords in sources…",
     "search.submit":"Search","search.loading":"Searching…","search.empty":"No matching sources.",
+    "search.suggest":"Did you mean:",
     "search.error":"Could not search. Please try again.","search.notebook":"Open notebook",
     "err.upload.ingest_ocr_failed":"Local OCR could not read this document.",
     "err.upload.ingest_ocr_setup":"Install Tesseract with jpn and eng data and add it to PATH or set SHOIN_TESSERACT. For PDFs, also add Poppler's pdftoppm to PATH.",
@@ -989,6 +991,23 @@ function wireGlobalSearch(dialog, trigger, closeButton, form, input, status, res
       if (pending !== request || !dialog.open) return;
       const hits = j.hits || [];
       renderGlobalSearchHits(results, hits, close);
+      if (!hits.length && j.suggestions?.length){
+        const row = el("li", "search-hit");
+        const label = el("span", "muted", t("search.suggest"));
+        label.dataset.i18n = "search.suggest";
+        row.append(label);
+        for (const suggestion of j.suggestions){
+          const button = el("button", "btn", suggestion);
+          button.type = "button";
+          button.onclick = () => {
+            input.value = suggestion;
+            input.focus();
+            return form.requestSubmit();
+          };
+          row.append(button);
+        }
+        results.append(row);
+      }
       setStatus(hits.length ? "" : "search.empty");
     }catch(_e){
       if (pending === request && dialog.open) setStatus("search.error");
