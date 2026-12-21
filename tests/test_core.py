@@ -5452,6 +5452,75 @@ class TestIngest(unittest.TestCase):
                 self.assertIn("bare CR", str(result))
                 self.assertEqual(len(requests), 1)
 
+    def test_fetch_url_eof_before_header_end_is_contained(self) -> None:
+        """EOF inside the status/header block is not its terminating empty line."""
+        import shoin.ingest as ing
+
+        status = b"HTTP/1.1 200 OK\r\n"
+        shapes = (
+            ("empty", b""),
+            ("mid-status", b"HTTP/1.1 200 O"),
+            ("status-only", status),
+            ("mid-header", status + b"Content-Type: text/pla"),
+            ("after-header-line", status + b"Content-Type: text/plain\r\n"),
+        )
+        for label, response in shapes:
+            with self.subTest(label=label):
+                outcome, requests, _validated, _port = fetch_with_raw_responses(
+                    lambda _port, response=response: (response,), ing.fetch_url
+                )
+                kind, result = outcome
+                self.assertEqual(kind, "error")
+                self.assertIsInstance(result, IngestError)
+                self.assertEqual(result.code, "INGEST_FETCH_FAILED")
+                if label != "empty":
+                    self.assertIn("truncated response header", str(result))
+                self.assertEqual(len(requests), 1)
+
+    def test_fetch_url_close_delimited_body_after_complete_header_positive_control(self) -> None:
+        """EOF after the complete empty line remains the valid close-delimited body end."""
+        import shoin.ingest as ing
+
+        body = b"close-delimited plaintext body long enough"
+        response = raw_http_response(
+            ((b"Content-Type", b"text/plain"),), body, declare_length=False
+        )
+        outcome, requests, _validated, _port = fetch_with_raw_responses(
+            lambda _port: (response,), ing.fetch_url
+        )
+        kind, result = outcome
+        self.assertEqual(kind, "success")
+        self.assertEqual(result[0], body)
+        self.assertEqual(len(requests), 1)
+
+    def test_fetch_url_eof_before_redirect_header_end_is_not_followed(self) -> None:
+        """A truncated redirect head cannot select a target for the next request."""
+        import shoin.ingest as ing
+
+        target = raw_http_response(((b"Content-Type", b"text/plain"),), b"ok")
+        shapes = (
+            ("location-line-no-blank", b"HTTP/1.1 302 Found\r\nLocation: /target\r\n"),
+            ("mid-location", b"HTTP/1.1 302 Found\r\nLocation: /tar"),
+        )
+        for label, redirect in shapes:
+            with self.subTest(label=label):
+                outcome, requests, _validated, _port = fetch_with_raw_responses(
+                    lambda _port, redirect=redirect: (redirect, target), ing.fetch_url
+                )
+                kind, result = outcome
+                self.assertEqual(kind, "error")
+                self.assertIsInstance(result, IngestError)
+                self.assertEqual(result.code, "INGEST_FETCH_FAILED")
+                self.assertIn("truncated response header", str(result))
+                self.assertEqual(len(requests), 1)
+
+        complete = b"HTTP/1.1 302 Found\r\nLocation: /target\r\n\r\n"
+        outcome, requests, _validated, _port = fetch_with_raw_responses(
+            lambda _port: (complete, target), ing.fetch_url
+        )
+        self.assertEqual(outcome[0], "success")
+        self.assertEqual(len(requests), 2)
+
     def test_fetch_url_bare_cr_redirect_location_is_contained(self) -> None:
         """A bare CR must not turn a malformed Location into a clean redirect."""
         import shoin.ingest as ing
@@ -13196,6 +13265,81 @@ class TestLLMClient(unittest.TestCase):
             "off-by-one on exact-limit responses",
         )
 
+
+    def test_llm_eof_before_header_end_is_contained(self) -> None:
+        """EOF inside the status/header block is not its terminating empty line."""
+        status = b"HTTP/1.1 200 OK\r\n"
+        json_type = b"Content-Type: application/json"
+        shapes = (
+            ("mid-status", b"HTTP/1.1 200 O"),
+            ("status-only", status),
+            ("mid-header", status + json_type[:-4]),
+            ("after-header-line", status + json_type + b"\r\n"),
+        )
+        operations = (
+            ("chat", lambda client: client.chat([{"role": "user", "content": "hi"}])),
+            (
+                "stream",
+                lambda client: list(client.chat_stream([{"role": "user", "content": "hi"}])),
+            ),
+            ("embed", lambda client: client.embed(["x"])),
+            ("available", lambda client: client.available()),
+        )
+        for operation_name, operation in operations:
+            for label, response in shapes:
+                with self.subTest(operation=operation_name, label=label):
+                    outcome, requests = llm_with_raw_response(response, operation)
+                    kind, result = outcome
+                    self.assertEqual(len(requests), 1)
+                    if operation_name == "available":
+                        self.assertEqual(outcome, ("success", False))
+                    else:
+                        self.assertEqual(kind, "error")
+                        self.assertIsInstance(result, LLMError)
+                        self.assertEqual(result.code, "SYSTEM_LLM_BAD_RESPONSE")
+                        self.assertIn("truncated response header", str(result))
+
+    def test_chat_stream_close_delimited_empty_body_positive_control(self) -> None:
+        """EOF after the complete empty line remains the stream transport end."""
+        response = raw_http_response((), b"", declare_length=False)
+        outcome, requests = llm_with_raw_response(
+            response,
+            lambda client: list(client.chat_stream([{"role": "user", "content": "hi"}])),
+        )
+        self.assertEqual(outcome, ("success", []))
+        self.assertEqual(len(requests), 1)
+
+    def test_llm_eof_before_redirect_header_end_is_not_followed(self) -> None:
+        """A truncated redirect head cannot select a target for the user's prompt."""
+        body = json.dumps(
+            {"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]},
+            separators=(",", ":"),
+        ).encode()
+        target = raw_http_response(((b"Content-Type", b"application/json"),), body)
+        shapes = (
+            ("location-line-no-blank", b"HTTP/1.1 303 See Other\r\nLocation: /target\r\n"),
+            ("mid-location", b"HTTP/1.1 303 See Other\r\nLocation: /tar"),
+        )
+        for label, redirect in shapes:
+            with self.subTest(label=label):
+                outcome, requests = llm_with_raw_response(
+                    (redirect, target),
+                    lambda client: client.chat([{"role": "user", "content": "hi"}]),
+                )
+                kind, result = outcome
+                self.assertEqual(kind, "error")
+                self.assertIsInstance(result, LLMError)
+                self.assertEqual(result.code, "SYSTEM_LLM_BAD_RESPONSE")
+                self.assertIn("truncated response header", str(result))
+                self.assertEqual(len(requests), 1)
+
+        complete = b"HTTP/1.1 303 See Other\r\nLocation: /target\r\n\r\n"
+        outcome, requests = llm_with_raw_response(
+            (complete, target),
+            lambda client: client.chat([{"role": "user", "content": "hi"}]),
+        )
+        self.assertEqual(outcome, ("success", "ok"))
+        self.assertEqual(len(requests), 2)
 
     def test_chat_bare_cr_injected_content_length_is_contained(self) -> None:
         """A bare CR in a response header must not become a framing field.
@@ -25234,7 +25378,8 @@ class TestResidualGuards(unittest.TestCase):
         shoin_dir = Path(__file__).resolve().parent.parent / "shoin"
         baseline: dict[str, list[str]] = {
             # +14 wave 298: VOICEVOX response framing/chunk-boundary containment raises.
-            "audio.py": ["AudioError"] * 29,
+            # +1 wave 312: truncated response header containment.
+            "audio.py": ["AudioError"] * 30,
             "citation.py": [
                 "ValueError", "ValueError", "ValueError",
                 "ValueError", "ValueError",
@@ -25288,7 +25433,8 @@ class TestResidualGuards(unittest.TestCase):
             #     become the stored document.
             # +1: a bare CR inside response protocol elements is rejected before
             #     email.parser can reinterpret the physical line structure.
-            "ingest.py": ["IngestError"] * 65 + ["zlib.error", "RE-RAISE", "RE-RAISE"],
+            # +1 wave 312: truncated response header containment.
+            "ingest.py": ["IngestError"] * 66 + ["zlib.error", "RE-RAISE", "RE-RAISE"],
             "archive.py": ["ArchiveError"] * 33,  # Includes the worksheet notes root guard.
             "ocr.py": ["OCRError"] * 10 + ["first_error(ref)"],
              # +2: pdf_to_text's page-count + extracted-text bounds —
@@ -25315,8 +25461,10 @@ class TestResidualGuards(unittest.TestCase):
             # wave 310: +3 _ResponseProtocolError inside the chunked-trailer
             # scanner (unavailable/long/truncated trailer); every caller still
             # translates it to coded LLMError before a public boundary.
+            # wave 312: +1 _ResponseProtocolError for truncated response
+            # header containment inside the same private boundary.
             "llm.py": (
-                ["LLMError"] * 24 + ["_ResponseProtocolError"] * 13
+                ["LLMError"] * 24 + ["_ResponseProtocolError"] * 14
                 + ["urllib.error.HTTPError"] * 2 + ["RE-RAISE"] * 2
             ),
             # +1 RE-RAISE: _post retry loop re-raises the same coded error
