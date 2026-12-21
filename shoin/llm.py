@@ -53,6 +53,7 @@ HEALTH_TIMEOUT_SEC = 3
 # v0.2.85 — chat_stream() had no cap at all despite handling the identical
 # threat model _post() was fixed for in v0.2.37).
 _MAX_RESPONSE = 32 * 1024 * 1024
+_TRAILER_LINE_MAX = 65536
 
 # Retry budget for _post (v0.2.639): only transport-level codes — a refused
 # connection or socket timeout from a local runtime that is restarting or
@@ -139,6 +140,19 @@ class _LLMHTTPResponse(http.client.HTTPResponse):
             super().begin()
         finally:
             self._bare_cr_reader.active = False
+
+    def _read_and_discard_trailer(self) -> None:
+        """Discard a trailer only after its CRLF/LF terminator actually arrives."""
+        while True:
+            if self.fp is None:
+                raise _ResponseProtocolError("chunked trailer is unavailable")
+            line = self.fp.readline(_TRAILER_LINE_MAX + 1)
+            if len(line) > _TRAILER_LINE_MAX:
+                raise _ResponseProtocolError("chunked trailer line too long")
+            if not line:
+                raise _ResponseProtocolError("truncated chunked trailer")
+            if line in (b"\r\n", b"\n"):
+                return
 
     def _read_line_byte(self) -> bytes:
         if self._line_pushback:

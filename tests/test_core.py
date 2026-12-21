@@ -13289,6 +13289,82 @@ class TestLLMClient(unittest.TestCase):
         self.assertEqual(result.code, "SYSTEM_LLM_BAD_RESPONSE")
         self.assertIn("Content-Length", str(result))
 
+    def test_chat_chunked_obs_folded_trailer_positive_control(self) -> None:
+        """A complete folded trailer is discarded without changing body framing."""
+        body = json.dumps(
+            {"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]},
+            separators=(",", ":"),
+        ).encode()
+        wire_body = chunked_http_body(
+            (body,), trailer=b"X-Probe: alpha\r\n beta\r\n"
+        )
+        response = raw_http_response(
+            ((b"Transfer-Encoding", b"chunked"),), wire_body, declare_length=False
+        )
+        outcome, _requests = llm_with_raw_response(
+            response,
+            lambda client: client.chat([{"role": "user", "content": "hi"}]),
+        )
+        self.assertEqual(outcome, ("success", "ok"))
+
+    def test_chat_chunked_eof_in_obs_folded_trailer_is_contained(self) -> None:
+        """EOF inside a folded trailer line is not a message terminator."""
+        body = json.dumps(
+            {"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]},
+            separators=(",", ":"),
+        ).encode()
+        wire_body = (
+            format(len(body), "x").encode() + b"\r\n" + body + b"\r\n"
+            b"0\r\nX-Probe: alpha\r\n "
+        )
+        response = raw_http_response(
+            ((b"Transfer-Encoding", b"chunked"),), wire_body, declare_length=False
+        )
+        outcome, _requests = llm_with_raw_response(
+            response,
+            lambda client: client.chat([{"role": "user", "content": "hi"}]),
+        )
+        kind, result = outcome
+        self.assertEqual(kind, "error")
+        self.assertIsInstance(result, LLMError)
+        self.assertEqual(result.code, "SYSTEM_LLM_BAD_RESPONSE")
+        self.assertIn("trailer", str(result))
+
+    def test_chat_stream_obs_folded_trailer_positive_control(self) -> None:
+        """A complete folded trailer stays valid when transport ends the SSE stream."""
+        events = b'data: {"choices":[{"delta":{"content":"x"},"finish_reason":"stop"}]}\n'
+        wire_body = chunked_http_body(
+            (events,), trailer=b"X-Probe: alpha\r\n beta\r\n"
+        )
+        response = raw_http_response(
+            ((b"Transfer-Encoding", b"chunked"),), wire_body, declare_length=False
+        )
+        outcome, _requests = llm_with_raw_response(
+            response,
+            lambda client: list(client.chat_stream([{"role": "user", "content": "hi"}])),
+        )
+        self.assertEqual(outcome, ("success", ["x"]))
+
+    def test_chat_stream_eof_in_obs_folded_trailer_is_contained(self) -> None:
+        """Without data: [DONE], a truncated folded trailer cannot end the stream cleanly."""
+        events = b'data: {"choices":[{"delta":{"content":"x"},"finish_reason":"stop"}]}\n'
+        wire_body = (
+            format(len(events), "x").encode() + b"\r\n" + events + b"\r\n"
+            b"0\r\nX-Probe: alpha\r\n "
+        )
+        response = raw_http_response(
+            ((b"Transfer-Encoding", b"chunked"),), wire_body, declare_length=False
+        )
+        outcome, _requests = llm_with_raw_response(
+            response,
+            lambda client: list(client.chat_stream([{"role": "user", "content": "hi"}])),
+        )
+        kind, result = outcome
+        self.assertEqual(kind, "error")
+        self.assertIsInstance(result, LLMError)
+        self.assertEqual(result.code, "SYSTEM_LLM_BAD_RESPONSE")
+        self.assertIn("trailer", str(result))
+
     def test_chat_stream_transfer_encoding_surface_forms_keep_chunk_boundaries(self) -> None:
         """Wire-equivalent chunked spellings must not split SSE JSON frames."""
         events = (
@@ -13735,6 +13811,25 @@ class TestLLMClient(unittest.TestCase):
         self.assertEqual(len(requests), 2)
         self.assertTrue(requests[1].startswith(b"GET /target HTTP/1.1"), requests[1])
 
+    def test_llm_redirect_eof_in_obs_folded_trailer_is_contained(self) -> None:
+        """A redirect body is drained only inside a complete chunked frame."""
+        redirect = (
+            b"HTTP/1.1 303 See Other\r\nLocation: /target\r\n"
+            b"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+            b"3\r\nabc\r\n0\r\nX-Probe: alpha\r\n "
+        )
+        _redirect, final = self._redirect_then_success((b"/unused",))
+        outcome, requests = llm_with_raw_response(
+            (redirect, final),
+            lambda client: client.chat([{"role": "user", "content": "hi"}]),
+        )
+        kind, result = outcome
+        self.assertEqual(kind, "error")
+        self.assertIsInstance(result, LLMError)
+        self.assertEqual(result.code, "SYSTEM_LLM_BAD_RESPONSE")
+        self.assertIn("trailer", str(result))
+        self.assertEqual(len(requests), 1)
+
     def test_llm_redirect_truncated_chunked_body_is_not_retried_transport(self) -> None:
         """A malformed redirect frame is a deterministic bad response, not a retryable outage."""
         redirect = (
@@ -13894,6 +13989,22 @@ class TestLLMClient(unittest.TestCase):
         self.assertIsInstance(result, LLMError)
         self.assertEqual(result.code, "SYSTEM_LLM_HTTP_ERROR")
         self.assertIn("failure-detail", str(result))
+
+    def test_llm_http_error_eof_in_obs_folded_trailer_is_coded(self) -> None:
+        """A truncated folded trailer makes even the bounded error detail malformed."""
+        response = self._http_error_response(
+            ((b"Transfer-Encoding", b"chunked"),),
+            b"5\r\nhello\r\n0\r\nX-Probe: alpha\r\n ",
+        )
+        outcome, _requests = llm_with_raw_response(
+            response,
+            lambda client: client.chat([{"role": "user", "content": "hi"}]),
+        )
+        kind, result = outcome
+        self.assertEqual(kind, "error")
+        self.assertIsInstance(result, LLMError)
+        self.assertEqual(result.code, "SYSTEM_LLM_BAD_RESPONSE")
+        self.assertIn("trailer", str(result))
 
     def test_llm_http_error_missing_terminal_chunk_is_coded(self) -> None:
         """A truncated chunked error body must not escape as raw IncompleteRead."""
@@ -25201,8 +25312,11 @@ class TestResidualGuards(unittest.TestCase):
             # +1 _ResponseProtocolError — a redirect target carrying
             # userinfo is refused before the follow, translated to coded
             # SYSTEM_LLM_BAD_RESPONSE like every other framing refusal.
+            # wave 310: +3 _ResponseProtocolError inside the chunked-trailer
+            # scanner (unavailable/long/truncated trailer); every caller still
+            # translates it to coded LLMError before a public boundary.
             "llm.py": (
-                ["LLMError"] * 24 + ["_ResponseProtocolError"] * 10
+                ["LLMError"] * 24 + ["_ResponseProtocolError"] * 13
                 + ["urllib.error.HTTPError"] * 2 + ["RE-RAISE"] * 2
             ),
             # +1 RE-RAISE: _post retry loop re-raises the same coded error
