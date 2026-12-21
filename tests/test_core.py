@@ -13386,7 +13386,7 @@ class TestServerSSE(unittest.TestCase):
         handler = _Handler.__new__(_Handler)
         handler.path = "/api/health"
         handler._query = {}
-        handler._reject_cross_site = lambda method: False  # type: ignore[assignment]
+        handler._reject_cross_site = lambda method, parsed: False  # type: ignore[assignment]
 
         def _raise_generic(*a, **kw):
             raise RuntimeError("handler blew up")
@@ -13410,7 +13410,11 @@ class TestServerSSE(unittest.TestCase):
         handler = _Handler.__new__(_Handler)
         handler.path = "/api/health"
         handler._query = {}
-        handler.headers = {"Host": "evil.example"}
+        import email.message
+
+        headers = email.message.Message()
+        headers["Host"] = "evil.example"
+        handler.headers = headers
 
         def _raise_dead_connection(*a, **kw):
             raise BrokenPipeError("client already disconnected before response could be sent")
@@ -24073,12 +24077,19 @@ class TestResidualGuards(unittest.TestCase):
                 "Exception", "Exception", "Exception",
                 "IngestError", "IngestError", "KeyboardInterrupt",
                 "LLMError", "LLMError", "StoreError",
+                # +1 wave 300: _reject_cross_site classifies conflicting
+                #     Host/Origin repetitions as the same coded 400 boundary.
+                "StoreError",
                 "UnicodeEncodeError",
                 # v0.2.614: _json() falls back to ensure_ascii escapes when a
                 # payload field carries a lone surrogate — without it the
                 # error-envelope path itself would emit zero HTTP response.
                 "UnicodeEncodeError",
                 "ValueError", "ValueError",
+                # +1 wave 300: _dispatch contains malformed absolute-form
+                #     request-target syntax (notably bad IPv6 literals) as a
+                #     protocol-level 400 instead of an uncaught urlsplit error.
+                "ValueError",
                 # -2: request-framing validation no longer catches int()
                 #     ValueError separately in the JSON/upload readers; the
                 #     shared framing parser classifies those wires before
@@ -24424,6 +24435,10 @@ class TestResidualGuards(unittest.TestCase):
                 #     validation is centralized in _request_content_length;
                 #     malformed upload framing is no longer misclassified as
                 #     an empty ingestible file.
+                "StoreError",
+                # +1: _unambiguous_header rejects contradictory singleton
+                #     request-header repetitions before first-value-wins can
+                #     alter a security decision or persisted filename (wave 300).
                 "StoreError",
                 # -2: the two per-handler scope-validation raises folded
                 #     into qa.check_source_scope inside the snapshot

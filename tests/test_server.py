@@ -5441,6 +5441,308 @@ class InputValidationSecurityTest(unittest.TestCase):
             detail = json.loads(resp.read())
         self.assertEqual(detail["counts"]["sources"], 0)
 
+    def test_malformed_header_line_cannot_hide_content_length(self) -> None:
+        """A malformed field line must not make later framing headers vanish.
+
+        http.client.parse_headers delegates field-line structure to
+        email.parser. Before containment, one line without a colon made the
+        parser stop there: Content-Length after it disappeared, the JSON body
+        was read as zero-length {}, and the duplicate endpoint committed that
+        meaningful empty object. The malformed wire must be a protocol-level
+        400 before body framing is interpreted.
+        """
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=self._CONN_TIMEOUT)
+        conn.request(
+            "POST", "/api/notebooks", body=b'{"name":"malformed-header-base"}',
+            headers={"Content-Type": "application/json"},
+        )
+        nb_id = json.loads(conn.getresponse().read())["id"]
+        conn.close()
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/api/notebooks") as resp:
+            before = json.loads(resp.read())["total"]
+
+        body = b"{}"
+        wire = (
+            f"POST /api/notebooks/{nb_id}/duplicate HTTP/1.1\r\n".encode()
+            + b"Host: 127.0.0.1\r\n"
+            + b"BrokenLine\r\n"
+            + b"Content-Type: application/json\r\n"
+            + b"Content-Length: " + str(len(body)).encode() + b"\r\n\r\n"
+            + body
+        )
+        status, payload = self._wire_exchange(wire)
+        self.assertEqual(status, 400)
+        self.assertEqual(payload["error"]["code"], "HTTP_400")
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/api/notebooks") as resp:
+            after = json.loads(resp.read())["total"]
+        self.assertEqual(after, before)
+
+    def test_bare_cr_cannot_split_one_physical_header_line(self) -> None:
+        """A bare CR inside a header line must not become a second header.
+
+        rfile.readline() correctly treats only LF as the physical line end,
+        but email.parser then applies universal-newline splitting. Before
+        containment, the single wire line ``Content-Length: 2`` + bare CR +
+        ``X-Injected: yes`` became two well-formed internal headers. The
+        framing guard therefore saw a clean length 2 and duplicate committed,
+        although replacing the bare CR as HTTP requires would have made the
+        length invalid. Reject the wire before email.parser can reinterpret
+        its line structure.
+        """
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=self._CONN_TIMEOUT)
+        conn.request(
+            "POST", "/api/notebooks", body=b'{"name":"bare-cr-header-base"}',
+            headers={"Content-Type": "application/json"},
+        )
+        nb_id = json.loads(conn.getresponse().read())["id"]
+        conn.close()
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/api/notebooks") as resp:
+            before = json.loads(resp.read())["total"]
+
+        wire = (
+            f"POST /api/notebooks/{nb_id}/duplicate HTTP/1.1\r\n".encode()
+            + b"Host: 127.0.0.1\r\n"
+            + b"Content-Type: application/json\r\n"
+            + b"Content-Length: 2\rX-Injected: yes\r\n"
+            + b"\r\n{}"
+        )
+        status, payload = self._wire_exchange(wire)
+        self.assertEqual(status, 400)
+        self.assertEqual(payload["error"]["code"], "HTTP_400")
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/api/notebooks") as resp:
+            after = json.loads(resp.read())["total"]
+        self.assertEqual(after, before)
+
+    def test_conflicting_duplicate_host_is_rejected(self) -> None:
+        """Host is a singleton authority input; first-value-wins is ambiguous.
+
+        Identical repetitions are redundant and remain accepted, but two
+        different authorities have no single wire meaning. The server must not
+        silently choose whichever line email.message happens to return first.
+        """
+        identical = (
+            b"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+            b"Host: 127.0.0.1\r\n\r\n"
+        )
+        status, payload = self._wire_exchange(identical)
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["status"], "ok")
+
+        conflicting = (
+            b"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+            b"Host: evil.example\r\n\r\n"
+        )
+        status, payload = self._wire_exchange(conflicting)
+        self.assertEqual(status, 400)
+        self.assertEqual(payload["error"]["code"], "VALIDATION_FIELD_FORMAT_INVALID")
+        self.assertIn("Host", payload["error"]["message"])
+
+    def test_conflicting_duplicate_origin_is_rejected(self) -> None:
+        """The CSRF guard must not pick one line from contradictory Origins."""
+        body = json.dumps({"name": "origin-ambiguous"}).encode()
+        wire = self._wire_post(
+            "/api/notebooks",
+            (
+                (b"Content-Type", b"application/json"),
+                (b"Origin", b"http://127.0.0.1"),
+                (b"Origin", b"https://evil.example"),
+                (b"Content-Length", str(len(body)).encode()),
+            ),
+            body,
+        )
+        status, payload = self._wire_exchange(wire)
+        self.assertEqual(status, 400)
+        self.assertEqual(payload["error"]["code"], "VALIDATION_FIELD_FORMAT_INVALID")
+        self.assertIn("Origin", payload["error"]["message"])
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/api/notebooks") as resp:
+            listing = json.loads(resp.read())
+        self.assertNotIn("origin-ambiguous", [n["name"] for n in listing["notebooks"]])
+
+        redundant_body = json.dumps({"name": "origin-redundant"}).encode()
+        redundant = self._wire_post(
+            "/api/notebooks",
+            (
+                (b"Content-Type", b"application/json"),
+                (b"Origin", b"http://127.0.0.1"),
+                (b"Origin", b"http://127.0.0.1"),
+                (b"Content-Length", str(len(redundant_body)).encode()),
+            ),
+            redundant_body,
+        )
+        status, payload = self._wire_exchange(redundant)
+        self.assertEqual(status, 201)
+        self.assertEqual(payload["name"], "origin-redundant")
+
+    def test_conflicting_duplicate_x_filename_is_rejected(self) -> None:
+        """A stored filename must not be the first of contradictory wire values."""
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=self._CONN_TIMEOUT)
+        conn.request(
+            "POST", "/api/notebooks", body=b'{"name":"xf-ambiguous"}',
+            headers={"Content-Type": "application/json"},
+        )
+        nb_id = json.loads(conn.getresponse().read())["id"]
+        conn.close()
+
+        body = ("競合するファイル名の probe 文書。" * 10).encode()
+        wire = self._wire_post(
+            f"/api/notebooks/{nb_id}/upload",
+            (
+                (b"X-Filename", b"first.txt"),
+                (b"X-Filename", b"second.txt"),
+                (b"Content-Length", str(len(body)).encode()),
+            ),
+            body,
+        )
+        status, payload = self._wire_exchange(wire)
+        self.assertEqual(status, 400)
+        self.assertEqual(payload["error"]["code"], "VALIDATION_FIELD_FORMAT_INVALID")
+        self.assertIn("X-Filename", payload["error"]["message"])
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/api/notebooks/{nb_id}") as resp:
+            detail = json.loads(resp.read())
+        self.assertEqual(detail["counts"]["sources"], 0)
+
+        redundant_body = ("冗長だが同一のファイル名 probe 文書。" * 10).encode()
+        redundant = self._wire_post(
+            f"/api/notebooks/{nb_id}/upload",
+            (
+                (b"X-Filename", b"same.txt"),
+                (b"X-Filename", b"same.txt"),
+                (b"Content-Length", str(len(redundant_body)).encode()),
+            ),
+            redundant_body,
+        )
+        status, payload = self._wire_exchange(redundant)
+        self.assertEqual(status, 201)
+        self.assertEqual(payload["source"]["title"], "same.txt")
+
+    def test_absolute_form_invalid_or_conflicting_authority_is_contained(self) -> None:
+        """Absolute-form request targets must not crash or bypass Host meaning."""
+        valid = (
+            f"GET http://127.0.0.1:{self.port}/api/health HTTP/1.1\r\n"
+            "Host: 127.0.0.1\r\n\r\n"
+        ).encode()
+        status, payload = self._wire_exchange(valid)
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["status"], "ok")
+
+        conflicting = (
+            b"GET http://evil.example/api/health HTTP/1.1\r\n"
+            b"Host: 127.0.0.1\r\n\r\n"
+        )
+        status, payload = self._wire_exchange(conflicting)
+        self.assertEqual(status, 400)
+        self.assertEqual(payload["error"]["code"], "VALIDATION_FIELD_FORMAT_INVALID")
+        self.assertIn("authority", payload["error"]["message"])
+
+        for target in (b"http:///api/health", b"http://@/api/health", b"http://:80/api/health"):
+            with self.subTest(target=target):
+                empty_authority = (
+                    b"GET " + target + b" HTTP/1.1\r\n"
+                    b"Host: 127.0.0.1\r\n\r\n"
+                )
+                status, payload = self._wire_exchange(empty_authority)
+                self.assertEqual(status, 400)
+                self.assertEqual(payload["error"]["code"], "HTTP_400")
+
+        invalid_ipv6 = (
+            b"GET http://[::1/api/health HTTP/1.1\r\n"
+            b"Host: 127.0.0.1\r\n\r\n"
+        )
+        status, payload = self._wire_exchange(invalid_ipv6)
+        self.assertEqual(status, 400)
+        self.assertEqual(payload["error"]["code"], "HTTP_400")
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/api/health") as resp:
+            self.assertEqual(resp.status, 200)
+
+    def test_non_space_request_line_whitespace_is_not_a_delimiter(self) -> None:
+        """Only SP separates request-line tokens on the wire.
+
+        Python's str.split() treats TAB, VT, FF, bare CR, and even Latin-1
+        NBSP as whitespace. Before containment each malformed request line
+        below was internally rewritten into a normal GET /api/health and
+        returned 200, although those bytes are not HTTP token delimiters.
+        """
+        for sep in (b"\t", b"\x0b", b"\x0c", b"\r", b"\xa0"):
+            with self.subTest(sep=sep):
+                wire = (
+                    b"GET" + sep + b"/api/health" + sep + b"HTTP/1.1\r\n"
+                    b"Host: 127.0.0.1\r\n\r\n"
+                )
+                status, payload = self._wire_exchange(wire)
+                self.assertEqual(status, 400)
+                self.assertEqual(payload["error"]["code"], "HTTP_400")
+
+    def test_bad_http_version_error_is_http_framed(self) -> None:
+        """A malformed version token must still receive an HTTP response.
+
+        BaseHTTPRequestHandler leaves request_version at HTTP/0.9 when version
+        parsing fails, so send_error() used to write only the JSON body with
+        no status line or headers — an HTTP client sees that as no response.
+        """
+        for version, expected, code in (
+            (b"HTTP/x", 400, "HTTP_400"),
+            (b"HTTP/2.0", 505, "HTTP_505"),
+        ):
+            with self.subTest(version=version):
+                wire = (
+                    b"GET /api/health " + version + b"\r\n"
+                    b"Host: 127.0.0.1\r\n\r\n"
+                )
+                status, payload = self._wire_exchange(wire)
+                self.assertEqual(status, expected)
+                self.assertEqual(payload["error"]["code"], code)
+
+    def test_blank_query_parameter_is_not_dropped_before_validation(self) -> None:
+        """parse_qs drops blank values unless asked not to.
+
+        ``limit=`` used to vanish before _q_int saw it, so the malformed
+        parameter silently became the large default page size instead of the
+        same coded 400 that ``limit=abc`` already receives.
+        """
+        status, payload = self._wire_exchange(
+            b"GET /api/notebooks?limit= HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+        )
+        self.assertEqual(status, 400)
+        self.assertEqual(payload["error"]["code"], "VALIDATION_FIELD_FORMAT_INVALID")
+        self.assertIn("limit", payload["error"]["message"])
+
+    def test_conflicting_duplicate_query_parameter_is_rejected(self) -> None:
+        """Singleton query parameters must not be first-value-wins."""
+        conflicting = (
+            b"GET /api/notebooks?limit=1&limit=2 HTTP/1.1\r\n"
+            b"Host: 127.0.0.1\r\n\r\n"
+        )
+        status, payload = self._wire_exchange(conflicting)
+        self.assertEqual(status, 400)
+        self.assertEqual(payload["error"]["code"], "VALIDATION_FIELD_FORMAT_INVALID")
+        self.assertIn("limit", payload["error"]["message"])
+
+        redundant = (
+            b"GET /api/notebooks?limit=1&limit=1 HTTP/1.1\r\n"
+            b"Host: 127.0.0.1\r\n\r\n"
+        )
+        status, payload = self._wire_exchange(redundant)
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["limit"], 1)
+
+    def test_conflicting_duplicate_export_format_is_rejected(self) -> None:
+        """The format query parameter uses the same singleton boundary."""
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=self._CONN_TIMEOUT)
+        conn.request(
+            "POST", "/api/notebooks", body=b'{"name":"format-ambiguous"}',
+            headers={"Content-Type": "application/json"},
+        )
+        nb_id = json.loads(conn.getresponse().read())["id"]
+        conn.close()
+        wire = (
+            f"GET /api/notebooks/{nb_id}/export?format=md&format=bibtex HTTP/1.1\r\n".encode()
+            + b"Host: 127.0.0.1\r\n\r\n"
+        )
+        status, payload = self._wire_exchange(wire)
+        self.assertEqual(status, 400)
+        self.assertEqual(payload["error"]["code"], "VALIDATION_FIELD_FORMAT_INVALID")
+        self.assertIn("format", payload["error"]["message"])
+
     def test_overlong_question_returns_400(self) -> None:
         """A question exceeding MAX_QUESTION_LEN must be rejected before FTS evaluation."""
         import json as _json

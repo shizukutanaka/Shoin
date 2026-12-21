@@ -712,6 +712,7 @@ console.log("ok");
         # client's business; custom X-* ones are the contract.
         sent_headers = set(re.findall(r'"(X-[A-Za-z-]+)"\s*:', script))
         read_headers = set(re.findall(r'self\.headers\.get\("([^"]+)"', server))
+        read_headers |= set(re.findall(r'self\._unambiguous_header\("([^"]+)"', server))
         self.assertEqual(
             sent_headers - read_headers, set(),
             f"X-* headers the UI sends but the server never reads: "
@@ -719,6 +720,7 @@ console.log("ok");
         )
         sent_params = set(re.findall(r"/api/[^`\"?\s]*\?(\w+)=", script))
         read_params = set(re.findall(r'self\._query\.get\("([^"]+)"', server))
+        read_params |= set(re.findall(r'self\._unambiguous_query\("([^"]+)"', server))
         # Typed accessors (_q_int et al) resolve the same _query dict — a
         # literal-key scan alone would miss every param read through them.
         read_params |= set(re.findall(r'self\._q_int\("([^"]+)"', server))

@@ -8,6 +8,7 @@ literal routes only (index.html + app.js + style.css) — no path traversal.
 
 from __future__ import annotations
 
+import io
 import json
 import math
 import pkgutil
@@ -21,7 +22,7 @@ import urllib.parse
 from collections.abc import Callable, Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from .audio import (
     MAX_AUDIO_WAV_BYTES,
@@ -308,13 +309,78 @@ def _notebook_json(store: Store, nb_id: int) -> Json:
     }
 
 
+class _BareCRDetectingReader:
+    """Detect bare CR while the stdlib reads request protocol elements.
+
+    rfile.readline() treats only LF as the physical line end, but the email
+    parser later applies universal-newline splitting. One physical header line
+    can thereby become several well-formed internal fields with no defect
+    marker at all — for example a bare CR inside Content-Length can synthesize
+    a separate X-* line and leave a clean length behind. Record the invalid
+    byte while returning the line unchanged, so parse_request can reject the
+    complete wire before routing. Request bodies are read with read(), not
+    readline(), so document bytes containing CR remain opaque content.
+    """
+
+    def __init__(self, stream: io.BufferedIOBase) -> None:
+        self._stream = stream
+        self.bare_cr_seen = False
+
+    def readline(self, size: int = -1) -> bytes:
+        line = self._stream.readline(size)
+        for index, byte in enumerate(line):
+            if byte == 0x0D and (index + 1 == len(line) or line[index + 1] != 0x0A):
+                self.bare_cr_seen = True
+        return line
+
+    def read(self, size: int | None = -1) -> bytes:
+        return self._stream.read(size)
+
+    def close(self) -> None:
+        self._stream.close()
+
+    def fileno(self) -> int:
+        return self._stream.fileno()
+
+
 class _Handler(BaseHTTPRequestHandler):
     server_version = f"shoin/{VERSION}"
     sys_version = ""  # keep the Python runtime version out of every Server header
 
     def setup(self) -> None:
         super().setup()
+        self._bare_cr_reader = _BareCRDetectingReader(self.rfile)
+        self.rfile = cast(io.BufferedReader, self._bare_cr_reader)
         self.request.settimeout(REQUEST_SOCKET_SEC)
+
+    def parse_request(self) -> bool:
+        """Contain malformed field lines that email.parser would silently drop.
+
+        BaseHTTPRequestHandler delegates the header block to
+        http.client.parse_headers(), but never inspects email.parser's defects.
+        One malformed line can stop the email parse there, making every later
+        valid-looking field line vanish from self.headers — including the
+        Content-Length that the wave-287 framing guard is supposed to enforce.
+        Reject that wire before routing; well-formed requests are unchanged.
+        """
+        if not super().parse_request():
+            return False
+        if self._bare_cr_reader.bare_cr_seen:
+            self.send_error(400, "Bare CR in request protocol element")
+            return False
+        # Base parse_request tokenizes with str.split(), whose whitespace
+        # alphabet is far wider than HTTP's single-SP delimiter: TAB, VT, FF,
+        # bare CR, and Latin-1 NBSP all become accidental token separators.
+        # Without this check those malformed bytes are internally rewritten
+        # into a normal routed request. Multiple ordinary SP separators keep
+        # their existing tolerance; only non-SP whitespace is rejected.
+        if any(ch in "\t\n\v\f\r\x1c\x1d\x1e\x1f\x85\xa0" for ch in self.requestline):
+            self.send_error(400, "Bad request syntax")
+            return False
+        if self.headers.defects:
+            self.send_error(400, "Malformed request header")
+            return False
+        return True
 
     llm: ChatBackend  # set by make_server
     db: str
@@ -374,6 +440,17 @@ class _Handler(BaseHTTPRequestHandler):
         # error (bad request line, unimplemented method, oversized headers)
         # through the shared JSON envelope so the baseline headers always apply.
         self.close_connection = True
+        # When version parsing fails, BaseHTTPRequestHandler has not yet
+        # replaced the HTTP/0.9 default. Its send_response_only/send_header
+        # gates then suppress the status line and every header, leaving only
+        # the JSON body on the wire — which an HTTP client correctly reports
+        # as no response. A three-part request line is not an HTTP/0.9
+        # simple-request, so the protocol error itself must be HTTP-framed.
+        if (
+            getattr(self, "request_version", "") == "HTTP/0.9"
+            and len(getattr(self, "raw_requestline", b"").split()) >= 3
+        ):
+            self.request_version = "HTTP/1.0"
         try:
             self._error(
                 code, f"HTTP_{code}", message or self.responses.get(code, ("Error",))[0]
@@ -486,6 +563,44 @@ class _Handler(BaseHTTPRequestHandler):
             remaining -= len(chunk)
         if n > MAX_UPLOAD_BYTES + 65536:
             self.close_connection = True
+
+    @staticmethod
+    def _unambiguous_values(values: list[str], label: str) -> str | None:
+        if not values:
+            return None
+        first = values[0]
+        if any(value != first for value in values[1:]):
+            raise StoreError(
+                "VALIDATION_FIELD_FORMAT_INVALID",
+                f"conflicting {label}",
+            )
+        return first
+
+    def _unambiguous_header(self, name: str) -> str | None:
+        """Return a singleton header's one repeated value, or reject conflicts.
+
+        email.message.get() silently selects the first repetition. For header
+        fields whose value feeds a security decision or a persisted filename,
+        contradictory repetitions have no single wire meaning. Identical
+        repetitions remain redundant-but-accepted (the same acceptance policy
+        as repeated identical Content-Length lines); only a conflict is a
+        coded input error.
+        """
+        return self._unambiguous_values(
+            self.headers.get_all(name) or [], f"{name} headers"
+        )
+
+    def _unambiguous_query(self, key: str) -> str | None:
+        """Return a singleton query parameter's one repeated value.
+
+        parse_qs always represents values as lists, and the previous readers
+        silently took element zero. Offset/limit/rev/format are not multi-value
+        parameters in this API, so contradictory repetitions have no one wire
+        meaning; redundant identical repetitions stay accepted.
+        """
+        return self._unambiguous_values(
+            self._query.get(key) or [], f"{key} query parameters"
+        )
 
     def _require(self, data: Json, key: str) -> str:
         raw = data.get(key)
@@ -692,15 +807,31 @@ class _Handler(BaseHTTPRequestHandler):
         ("POST", r"^/api/notebooks/(\d+)/reindex$", "nb_reindex"),
     )
 
-    def _reject_cross_site(self, method: str) -> bool:
+    def _reject_cross_site(self, method: str, parsed: urllib.parse.SplitResult) -> bool:
         """DNS-rebinding / CSRF guard. True when the request was rejected.
 
         The Host header must name this loopback server, and any Origin on a
         state-changing request must be a local one (browsers attach Origin to
-        cross-site POSTs even in no-cors mode, so this blocks them).
+        cross-site POSTs even in no-cors mode, so this blocks them). An
+        absolute-form target's authority must agree with that Host rather
+        than being silently ignored.
         """
-        host = self.headers.get("Host") or ""
-        if _hostname_of(host) not in _ALLOWED_HOSTNAMES:
+        try:
+            host = self._unambiguous_header("Host") or ""
+            origin = self._unambiguous_header("Origin") if method != "GET" else None
+        except StoreError as exc:
+            self._safe_error(400, exc.code, str(exc))
+            return True
+        host_name = _hostname_of(host)
+        target_host = _hostname_of(parsed.netloc) if parsed.scheme and parsed.netloc else ""
+        if target_host and host_name and target_host != host_name:
+            self._safe_error(
+                400,
+                "VALIDATION_FIELD_FORMAT_INVALID",
+                "conflicting request-target authority and Host header",
+            )
+            return True
+        if host_name not in _ALLOWED_HOSTNAMES:
             # _safe_error, not _error: this runs before _dispatch()'s try/except
             # even begins, so a dead-connection failure here (e.g. a rebinding
             # probe that closed its socket before the response arrived) would
@@ -708,17 +839,31 @@ class _Handler(BaseHTTPRequestHandler):
             # single fault, not even the double-fault v0.2.89 fixed downstream.
             self._safe_error(403, "SECURITY_HOST_NOT_ALLOWED", f"unexpected Host: {host!r}")
             return True
-        origin = self.headers.get("Origin")
         if origin and method != "GET" and _hostname_of(origin) not in _ALLOWED_HOSTNAMES:
             self._safe_error(403, "SECURITY_CROSS_ORIGIN_BLOCKED", f"cross-site origin: {origin!r}")
             return True
         return False
 
     def _dispatch(self, method: str) -> None:
-        if self._reject_cross_site(method):
+        try:
+            parsed = urllib.parse.urlsplit(self.path)
+        except ValueError:
+            # Absolute-form targets reach urlsplit with their authority intact.
+            # A malformed IPv6 literal raises before routing; without this
+            # boundary the exception escaped handle_one_request and closed the
+            # connection with no HTTP response at all.
+            self.send_error(400, "Malformed request target")
             return
-        parsed = urllib.parse.urlsplit(self.path)
-        self._query = urllib.parse.parse_qs(parsed.query)
+        if parsed.scheme in {"http", "https"} and not _hostname_of(parsed.netloc):
+            # An HTTP absolute URI without a host is not the origin-form path
+            # it merely resembles after urlsplit(); routing it would use the
+            # unrelated Host header to invent the missing authority. This also
+            # covers authorities carrying only userinfo or a port ("@", ":80").
+            self.send_error(400, "Malformed request target")
+            return
+        if self._reject_cross_site(method, parsed):
+            return
+        self._query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
         for verb, pattern, name in self._ROUTES:
             if verb != method:
                 continue
@@ -1066,8 +1211,7 @@ class _Handler(BaseHTTPRequestHandler):
         out-of-range -> coded 400. The _optional_* siblings read JSON
         bodies; URL params need the same typed boundary so 'limit=abc' is
         a 400, not a ValueError 500 (v0.2.646)."""
-        raw_list = self._query.get(key)
-        raw = raw_list[0] if raw_list else None
+        raw = self._unambiguous_query(key)
         if raw is None:
             return default
         try:
@@ -1177,7 +1321,7 @@ class _Handler(BaseHTTPRequestHandler):
         self._receive_source_file(src_id, replace=True)
 
     def _receive_source_file(self, target_id: int, *, replace: bool = False) -> None:
-        header_name = self.headers.get("X-Filename") or "upload.txt"
+        header_name = self._unambiguous_header("X-Filename") or "upload.txt"
         # http.server/email.parser decode header bytes as Latin-1, not UTF-8. The
         # only client in this repo (index.html) works around this by always
         # percent-encoding via encodeURIComponent() before sending, but that
@@ -1612,7 +1756,7 @@ class _Handler(BaseHTTPRequestHandler):
         self._json({"deleted": note_id})
 
     def _h_answer_export(self, nb_id: int, message_id: int) -> None:
-        fmt = (self._query.get("format") or ["md"])[0]
+        fmt = self._unambiguous_query("format") or "md"
         with Store(self.db) as store:
             body = export_answer(store, nb_id, message_id, fmt)
         self._headers(
@@ -1628,7 +1772,7 @@ class _Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _h_export(self, nb_id: int) -> None:
-        fmt = (self._query.get("format") or ["md"])[0]
+        fmt = self._unambiguous_query("format") or "md"
         if fmt == "tree":
             # Machine-transfer document (v0.2.655): the trash undo-log's
             # envelope — pairs with POST /api/notebooks/import. Kept OUT
