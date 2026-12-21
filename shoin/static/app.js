@@ -662,8 +662,7 @@ async function openSeal(n, srcMap, idMap, excerpts, contexts, chunkIds, details,
   // Title collision (only reachable on pre-source_id_map reports): the first
   // match is not necessarily the cited source, and opening the wrong one is
   // silent misattribution on the surface built to prevent it.  When the stored
-  // excerpt is available, pick the candidate whose chunks actually contain it —
-  // the same provable check renderFullSource applies to chunk ids (v0.2.230).
+  // excerpt is available, look for a candidate whose chunk head appears in it.
   // _sealSeq guards the async probes against a second seal click racing in.
   if (excerpt){
     for (const id of candidates){
@@ -694,8 +693,10 @@ function appendSourceChunks(container, chunks, citedIds, excerpt, continuing, se
   // chunks can REUSE the ids an old report stored, so an id match alone can
   // pin the "cited here" mark on text the citation never saw (silent
   // misattribution). When the report's stored excerpt is available, only mark
-  // a chunk whose head actually appears in it (v0.2.230); without an excerpt
-  // there is nothing to verify against, so the old id-only behavior stays.
+  // a chunk whose head appears in it or that contains the whole saved passage
+  // (model-free answers can cite a window from the middle of a chunk).
+  // Without an excerpt there is nothing to verify, so keep id-only marking.
+  const proofLength = 24;
   const provable = typeof excerpt === "string" && excerpt.length > 0;
   let first = null;
   (chunks || []).forEach((c, i) => {
@@ -703,8 +704,10 @@ function appendSourceChunks(container, chunks, citedIds, excerpt, continuing, se
     // call appends a fetched page onto an already-rendered window
     // (continuing=true from the pager, v0.2.695).
     if (i || continuing) container.append(el("div","chunk-sep","⋯"));
-    const isCited = marked.has(c.id) &&
-      (!provable || excerpt.includes(String(c.text).slice(0, 24)));
+    const text = String(c.text);
+    const isCited = marked.has(c.id) && (!provable ||
+      excerpt.includes(text.slice(0, proofLength)) ||
+      (excerpt.length >= proofLength && text.includes(excerpt)));
     const isSearchHit = searchHitId != null && c.id === searchHitId && c.text === excerpt;
     const isMarked = isCited || isSearchHit;
     const block = el("div", isMarked ? "src-chunk cited-chunk" : "src-chunk", c.text);
