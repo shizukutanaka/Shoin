@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import json
+import socket
 import subprocess
 import tempfile
 import threading
@@ -15,6 +16,28 @@ from unittest.mock import patch
 
 from shoin.cli import main
 from shoin.store import Store
+
+
+def raw_audio_response(
+    headers: tuple[tuple[bytes, bytes], ...], body: bytes, *, declare_length: bool = False
+) -> bytes:
+    lines = [b"HTTP/1.1 200 OK"]
+    lines.extend(name + b": " + value for name, value in headers)
+    if declare_length:
+        lines.append(b"Content-Length: " + str(len(body)).encode())
+    lines.append(b"Connection: close")
+    return b"\r\n".join(lines) + b"\r\n\r\n" + body
+
+
+def chunked_audio_body(parts: tuple[bytes, ...], *, final: bytes = b"\r\n") -> bytes:
+    return (
+        b"".join(
+            format(len(part), "x").encode() + b"\r\n" + part + b"\r\n"
+            for part in parts
+        )
+        + b"0\r\n"
+        + final
+    )
 
 
 class TestAudioCLI(unittest.TestCase):
@@ -43,6 +66,75 @@ class TestAudioCLI(unittest.TestCase):
         ):
             rc = main(args)
         return rc, out.getvalue(), err.getvalue()
+
+    def invoke_raw_voicevox(self, responses: list[bytes]) -> tuple[int, str, str, list[bytes]]:
+        """Invoke the CLI against exact-byte responses from a loopback listener."""
+        listener = socket.socket()
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(len(responses))
+        listener.settimeout(0.2)
+        port = listener.getsockname()[1]
+        requests: list[bytes] = []
+
+        def serve() -> None:
+            accepted = 0
+            with listener:
+                while accepted < len(responses):
+                    try:
+                        conn, _addr = listener.accept()
+                    except TimeoutError:
+                        if accepted:
+                            break
+                        continue
+                    except OSError:
+                        break
+                    with conn:
+                        conn.settimeout(1)
+                        data = b""
+                        try:
+                            while b"\r\n\r\n" not in data and len(data) < 65536:
+                                piece = conn.recv(4096)
+                                if not piece:
+                                    break
+                                data += piece
+                            head, separator, rest = data.partition(b"\r\n\r\n")
+                            if separator:
+                                want = 0
+                                for line in head.split(b"\r\n")[1:]:
+                                    if line.lower().startswith(b"content-length:"):
+                                        want = int(line.split(b":", 1)[1].strip())
+                                while len(rest) < want:
+                                    piece = conn.recv(4096)
+                                    if not piece:
+                                        break
+                                    rest += piece
+                                data = head + separator + rest
+                        except OSError:
+                            pass
+                        requests.append(data)
+                        try:
+                            conn.sendall(responses[accepted])
+                        except (BrokenPipeError, ConnectionResetError):
+                            pass
+                        accepted += 1
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+
+        def connection(host: str, port_arg: int, *, timeout: float) -> HTTPConnection:
+            self.assertEqual((host, port_arg), ("127.0.0.1", 50021))
+            return HTTPConnection(host, port, timeout=timeout)
+
+        try:
+            with patch("shoin.audio.http.client.HTTPConnection", side_effect=connection):
+                rc, out, err = self.invoke(voice=["--voicevox-speaker", "0"])
+        finally:
+            thread.join(1)
+            if thread.is_alive():
+                listener.close()
+                thread.join(1)
+        return rc, out, err, requests
 
     def save_briefing(self, body: str) -> None:
         with Store(self.db) as store:
@@ -235,6 +327,194 @@ class TestAudioCLI(unittest.TestCase):
                     self.assertEqual((rc, err), (0, ""))
                     self.assertEqual(self.output.read_bytes(), wav)
                     self.output.unlink()
+
+    def test_voicevox_raw_valid_framing_forms_publish_audio(self) -> None:
+        self.save_briefing("テスト。")
+        wav = self.voicevox_wav()
+        query = json.dumps({"accent_phrases": [], "kana": "カナ"}).encode()
+
+        def framed(header_value: bytes | None, body: bytes) -> bytes:
+            if header_value is None:
+                return raw_audio_response((), body)
+            wire = chunked_audio_body((body[:5], body[5:]))
+            return raw_audio_response(((b"Transfer-Encoding", header_value),), wire)
+
+        shapes = []
+        exact = tuple(
+            raw_audio_response(((b"Content-Length", str(len(body)).encode()),), body)
+            for body in (query, wav)
+        )
+        shapes.append(("exact Content-Length", exact))
+        shapes.append(("close-delimited", tuple(framed(None, body) for body in (query, wav))))
+        for label, lines in (
+            ("equal duplicate Content-Length", lambda body: (
+                (b"Content-Length", str(len(body)).encode()),
+                (b"Content-Length", str(len(body)).encode()),
+            )),
+            ("equal comma-combined Content-Length", lambda body: (
+                (
+                    b"Content-Length",
+                    str(len(body)).encode() + b", " + str(len(body)).encode(),
+                ),
+            )),
+        ):
+            shapes.append((
+                label,
+                tuple(raw_audio_response(lines(body), body) for body in (query, wav)),
+            ))
+        for coding in (
+            b"chunked", b"Chunked", b"chunked ", b"chunked,", b"chunked\r\n ,", b"chunked\n ,",
+        ):
+            shapes.append((
+                f"Transfer-Encoding {coding!r}",
+                tuple(framed(coding, body) for body in (query, wav)),
+            ))
+        for label, responses in shapes:
+            with self.subTest(label=label):
+                rc, out, err, requests = self.invoke_raw_voicevox(list(responses))
+                self.assertEqual((rc, err), (0, ""))
+                self.assertIn(str(self.output), out)
+                self.assertEqual(self.output.read_bytes(), wav)
+                self.assertEqual(len(requests), 2)
+                self.output.unlink()
+
+    def test_voicevox_raw_malformed_query_framing_is_coded(self) -> None:
+        self.save_briefing("private text")
+        query = json.dumps({"accent_phrases": [], "kana": "カナ"}).encode()
+        length = str(len(query)).encode()
+        shapes = (
+            (
+                "conflicting duplicate Content-Length",
+                raw_audio_response(
+                    (
+                        (b"Content-Length", length),
+                        (b"Content-Length", str(len(query) + 10).encode()),
+                    ),
+                    query + b" trailing",
+                ),
+            ),
+            (
+                "conflicting comma-combined Content-Length",
+                raw_audio_response(
+                    ((b"Content-Length", length + b", " + str(len(query) + 10).encode()),),
+                    query,
+                ),
+            ),
+            (
+                "Content-Length short read",
+                raw_audio_response(
+                    ((b"Content-Length", str(len(query) + 10).encode()),), query
+                ),
+            ),
+            (
+                "single invalid Content-Length",
+                raw_audio_response(((b"Content-Length", b"invalid"),), query),
+            ),
+            (
+                "bare CR injected Content-Length",
+                b"HTTP/1.1 200 OK\r\n"
+                b"X-Prologue: alpha\rContent-Length: " + length + b"\r\n"
+                b"Connection: close\r\n\r\n" + query + b'{"trailing":true}',
+            ),
+            (
+                "unsupported transfer coding",
+                raw_audio_response(
+                    ((b"Transfer-Encoding", b"x-coding"), (b"Content-Length", length)), query
+                ),
+            ),
+            (
+                "repeated chunked coding",
+                raw_audio_response(
+                    (
+                        (b"Transfer-Encoding", b"chunked"),
+                        (b"Transfer-Encoding", b"chunked"),
+                    ),
+                    chunked_audio_body((query,)),
+                ),
+            ),
+            (
+                "missing chunked final blank line",
+                raw_audio_response(
+                    ((b"Transfer-Encoding", b"chunked"),),
+                    chunked_audio_body((query,), final=b""),
+                ),
+            ),
+        )
+        for label, response in shapes:
+            with self.subTest(label=label):
+                rc, out, err, requests = self.invoke_raw_voicevox([response])
+                self.assertEqual((rc, out), (1, ""))
+                self.assertIn("AUDIO_VOICEVOX_FAILED", err)
+                self.assertNotIn("private text", err)
+                self.assertFalse(self.output.exists())
+                self.assertEqual(len(requests), 1)
+
+    def test_voicevox_raw_malformed_synthesis_framing_is_coded(self) -> None:
+        self.save_briefing("private text")
+        query = json.dumps({"accent_phrases": [], "kana": "カナ"}).encode()
+        wav = self.voicevox_wav()
+        query_response = raw_audio_response(
+            ((b"Content-Length", str(len(query)).encode()),), query
+        )
+        wav_length = str(len(wav)).encode()
+        wrong_terminator = (
+            format(len(wav), "x").encode() + b"\r\n" + wav + b"XX0\r\n\r\n"
+        )
+        shapes = (
+            (
+                "Content-Length short read",
+                raw_audio_response(
+                    ((b"Content-Length", str(len(wav) + 10).encode()),), wav
+                ),
+            ),
+            (
+                "conflicting duplicate Content-Length",
+                raw_audio_response(
+                    (
+                        (b"Content-Length", wav_length),
+                        (b"Content-Length", str(len(wav) + 10).encode()),
+                    ),
+                    wav + b" trailing",
+                ),
+            ),
+            (
+                "missing chunked final blank line",
+                raw_audio_response(
+                    ((b"Transfer-Encoding", b"chunked"),),
+                    chunked_audio_body((wav,), final=b""),
+                ),
+            ),
+            (
+                "chunk data wrong terminator",
+                raw_audio_response(
+                    ((b"Transfer-Encoding", b"chunked"),), wrong_terminator
+                ),
+            ),
+            (
+                "repeated chunked coding",
+                raw_audio_response(
+                    (
+                        (b"Transfer-Encoding", b"chunked"),
+                        (b"Transfer-Encoding", b"chunked"),
+                    ),
+                    chunked_audio_body((wav,)),
+                ),
+            ),
+            (
+                "unsupported transfer coding",
+                raw_audio_response(
+                    ((b"Transfer-Encoding", b"x-coding"), (b"Content-Length", wav_length)), wav
+                ),
+            ),
+        )
+        for label, response in shapes:
+            with self.subTest(label=label):
+                rc, out, err, requests = self.invoke_raw_voicevox([query_response, response])
+                self.assertEqual((rc, out), (1, ""))
+                self.assertIn("AUDIO_VOICEVOX_FAILED", err)
+                self.assertNotIn("private text", err)
+                self.assertFalse(self.output.exists())
+                self.assertEqual(len(requests), 2)
 
     def test_voicevox_errors_do_not_publish_audio_or_disclose_text(self) -> None:
         self.save_briefing("private text")
