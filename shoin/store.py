@@ -58,9 +58,18 @@ SOURCE_KINDS = (
 )
 
 
-def page_chunk_context(title: str, page: str) -> str:
-    title = title.strip()[:_MAX_CONTEXT_CHARS - len(page) - len(" > ")].rstrip()
-    return f"{title} > {page}" if title else page
+def numbered_chunk_context(title: str, label: str) -> str:
+    title = title.strip()[:_MAX_CONTEXT_CHARS - len(label) - len(" > ")].rstrip()
+    return f"{title} > {label}" if title else label
+
+
+def numbered_chunk_label(context: str, title: str) -> str:
+    label = context.rpartition(" > ")[2]
+    if re.fullmatch(r"(?:Page [0-9]+(?: \(OCR\))?|Slide [0-9]+)", label) and (
+        context == numbered_chunk_context(title, label)
+    ):
+        return label
+    return ""
 
 # Settings-table key prefix for the usage counters written by bump_metrics —
 # the prefix is what usage_metrics scans for, and it keeps product counters
@@ -2563,13 +2572,8 @@ class Store:
         ).fetchall()
         for r in rows:
             ctx = str(r["context"])
-            page = ctx.rpartition(" > ")[2]
-            number = page[5:].removesuffix(" (OCR)")
-            if (
-                page.startswith("Page ") and number and all("0" <= c <= "9" for c in number)
-                and ctx == page_chunk_context(old_title, page)
-            ):
-                new_ctx = page_chunk_context(new_title, page)
+            if label := numbered_chunk_label(ctx, old_title):
+                new_ctx = numbered_chunk_context(new_title, label)
             elif ctx == old_title:
                 new_ctx = new_title
             elif ctx.startswith(prefix):

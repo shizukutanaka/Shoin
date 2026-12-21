@@ -183,6 +183,7 @@ Tracked table-row deletions are excluded; inserted rows are included.
 The same offline import handles PPTX slide text and speaker notes, XLSX sheet names and cell values, and EPUB chapter text. XLSX formulas are never evaluated; only saved results are indexed. EPUB follows reading order and keeps ruby base text without pronunciation annotations. Images and DRM- or password-protected documents are not supported.
 
 PPTX slide tables are extracted row by row, with cells separated by ` | `.
+PPTX citations, including speaker notes, show slide numbers in presentation order.
 For an already indexed presentation, run `shoin source refresh <source_id> --reextract`.
 
 XLSX cells using common date-only formats are indexed as calendar dates, such as `2026年6月20日`, and can be searched in that form. Existing indexes are not updated automatically; importing a changed workbook applies the conversion to the new version.
