@@ -378,6 +378,28 @@ class TestAudioCLI(unittest.TestCase):
                 self.assertEqual(len(requests), 2)
                 self.output.unlink()
 
+    def test_voicevox_connection_nominated_content_length_is_contained(self) -> None:
+        """A connection-local Content-Length cannot frame bytes that become the WAV."""
+        self.save_briefing("テスト。")
+        wav = self.voicevox_wav()
+        query = json.dumps({"accent_phrases": [], "kana": "カナ"}).encode()
+        query_response = raw_audio_response(
+            ((b"Content-Length", str(len(query)).encode()),), query
+        )
+        wav_response = raw_audio_response(
+            (
+                (b"Connection", b"content-length"),
+                (b"Content-Length", str(len(wav)).encode()),
+            ),
+            wav,
+        )
+        rc, out, err, requests = self.invoke_raw_voicevox([query_response, wav_response])
+        self.assertEqual((rc, out), (1, ""))
+        self.assertIn("AUDIO_VOICEVOX_FAILED", err)
+        self.assertIn("hop-by-hop", err)
+        self.assertFalse(self.output.exists())
+        self.assertEqual(len(requests), 2)
+
     def test_voicevox_eof_before_query_header_end_is_contained(self) -> None:
         """EOF inside the audio-query response head is not its empty-line end."""
         self.save_briefing("private text")
