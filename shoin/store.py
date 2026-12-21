@@ -58,18 +58,24 @@ SOURCE_KINDS = (
 )
 
 
-def numbered_chunk_context(title: str, label: str) -> str:
-    title = title.strip()[:_MAX_CONTEXT_CHARS - len(label) - len(" > ")].rstrip()
+def section_chunk_context(title: str, label: str) -> str:
+    label = label[:_MAX_CONTEXT_CHARS - len(" > ") - 1]
+    room = _MAX_CONTEXT_CHARS - len(label) - len(" > ")
+    title = title.strip()[:room].rstrip()
     return f"{title} > {label}" if title else label
 
 
-def numbered_chunk_label(context: str, title: str) -> str:
-    label = context.rpartition(" > ")[2]
-    if re.fullmatch(r"(?:Page [0-9]+(?: \(OCR\))?|Slide [0-9]+)", label) and (
-        context == numbered_chunk_context(title, label)
-    ):
-        return label
-    return ""
+def section_chunk_label(context: str, title: str, kind: str) -> str:
+    if kind == "xlsx":
+        _, marker, name = context.rpartition(" > Sheet: ")
+        if not marker or not name:
+            return ""
+        label = f"Sheet: {name}"
+    else:
+        label = context.rpartition(" > ")[2]
+        if not re.fullmatch(r"(?:Page [0-9]+(?: \(OCR\))?|Slide [0-9]+)", label):
+            return ""
+    return label if context == section_chunk_context(title, label) else ""
 
 # Settings-table key prefix for the usage counters written by bump_metrics —
 # the prefix is what usage_metrics scans for, and it keeps product counters
@@ -2549,11 +2555,11 @@ class Store:
             if cur.rowcount == 0:
                 raise StoreError("SOURCE_NOT_FOUND", f"source {source_id} was concurrently deleted")
             if title != old_title:
-                self._rewrite_chunk_context_titles(source_id, old_title, title)
+                self._rewrite_chunk_context_titles(source_id, old_title, title, src.kind)
             self.touch_notebook(src.notebook_id)
 
     def _rewrite_chunk_context_titles(
-        self, source_id: int, old_title: str, new_title: str
+        self, source_id: int, old_title: str, new_title: str, kind: str,
     ) -> None:
         """Refresh the title prefix in each chunk's context after a source rename.
 
@@ -2572,8 +2578,8 @@ class Store:
         ).fetchall()
         for r in rows:
             ctx = str(r["context"])
-            if label := numbered_chunk_label(ctx, old_title):
-                new_ctx = numbered_chunk_context(new_title, label)
+            if label := section_chunk_label(ctx, old_title, kind):
+                new_ctx = section_chunk_context(new_title, label)
             elif ctx == old_title:
                 new_ctx = new_title
             elif ctx.startswith(prefix):
@@ -2877,7 +2883,7 @@ class Store:
                         f"source {source_id} was concurrently deleted",
                     )
                 if title != old_title:
-                    self._rewrite_chunk_context_titles(source_id, old_title, title)
+                    self._rewrite_chunk_context_titles(source_id, old_title, title, src.kind)
                 self.touch_notebook(src.notebook_id)
         except sqlite3.IntegrityError as e:
             if "UNIQUE" in str(e):

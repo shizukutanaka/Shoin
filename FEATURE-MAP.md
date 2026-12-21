@@ -293,7 +293,7 @@ URL は `extract_url()` → `fetch_url()` → `validate_public_url()` → `_vali
 
 `pipeline.index_source()` の順序は、抽出（`extract_file()`/`extract_url()`）→ chunking（`_source_chunks()`）→ notebook chunk 上限確認（`MAX_CHUNKS_PER_NOTEBOOK=50_000`）→ `Store.add_source()` → `Store.add_chunks()` → `_embed_chunks()`。途中失敗では source 行を best-effort rollback し、0-chunk orphan を残さない。embedding 失敗は致命的ではなく BM25-only で利用できる。
 
-chunking は `chunk.split_text_with_context()`。既定は `SHOIN_CHUNK_TOKENS=512` / `SHOIN_CHUNK_OVERLAP=64`。context は `_chunk_context()`、PDF/OCR のページや PPTX のスライドは `numbered_chunk_context()`。rename では `pipeline.rename_source()` が context と embedding を更新する。refresh/replace は `_replace_source()` が sha256 変化時だけ chunks を置き換え、revision 履歴を残す。例外は CLI `source refresh --reextract`（`pipeline.refresh_source()` の `reextract=True`）で、元データが同一でも再抽出して索引側の手動編集を置き換える（再抽出結果が既存 chunk と完全一致なら置き換えはしない）。
+chunking は `chunk.split_text_with_context()`。既定は `SHOIN_CHUNK_TOKENS=512` / `SHOIN_CHUNK_OVERLAP=64`。context は `_chunk_context()`、PDF/OCR のページ、PPTX のスライド、XLSX のシートは `section_chunk_context()`。rename では `pipeline.rename_source()` が context と embedding を更新する。refresh/replace は `_replace_source()` が sha256 変化時だけ chunks を置き換え、revision 履歴を残す。例外は CLI `source refresh --reextract`（`pipeline.refresh_source()` の `reextract=True`）で、元データが同一でも再抽出して索引側の手動編集を置き換える（再抽出結果が既存 chunk と完全一致なら置き換えはしない）。
 
 ---
 

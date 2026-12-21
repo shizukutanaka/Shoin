@@ -182,7 +182,7 @@ Tracked table-row deletions are excluded; inserted rows are included.
 
 The same offline import handles PPTX slide text and speaker notes, XLSX sheet names and cell values, and EPUB chapter text. XLSX formulas are never evaluated; only saved results are indexed. EPUB follows reading order and keeps ruby base text without pronunciation annotations. Images and DRM- or password-protected documents are not supported.
 
-XLSX import joins cells from the same row with ` | ` and retains their addresses, as in `A1: Backup power supply | C1: 9`. To update an existing index, run `shoin source refresh <source_id> --reextract`.
+XLSX import joins cells from the same row with ` | ` and retains their addresses, as in `A1: Backup power supply | C1: 9`. Citations identify the worksheet, for example `Sheet: Inventory`. To update an existing index, run `shoin source refresh <source_id> --reextract`.
 
 PPTX slide tables are extracted row by row, with cells separated by ` | `.
 PPTX citations, including speaker notes, show slide numbers in presentation order.

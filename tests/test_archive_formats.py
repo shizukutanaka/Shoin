@@ -477,6 +477,39 @@ def _epub_with_chapter(chapter: bytes) -> bytes:
 
 
 class TestArchiveFormats(unittest.TestCase):
+    def test_xlsx_offline_citations_identify_the_matched_worksheet(self) -> None:
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "備品.xlsx"
+            path.write_bytes(sample_xlsx())
+            db = str(Path(tmp) / "index.sqlite3")
+            with Store(db) as store:
+                nb = store.create_notebook("備品").id
+            with redirect_stdout(StringIO()):
+                self.assertEqual(main(["--db", db, "add", str(nb), str(path)], _NoEmbed()), 0)
+            with Store(db) as store:
+                [source] = store.sources_for_notebook(nb)
+                for query, sheet, expected, unexpected in (
+                    (
+                        "予備電源", "備品台帳",
+                        "A1: 予備電源 | C1: 9", "B1: 中央倉庫",
+                    ),
+                    ("中央倉庫", "保管場所", "B1: 中央倉庫", "A1: 予備電源"),
+                ):
+                    with self.subTest(sheet=sheet):
+                        answer = ask(store, _NoEmbed(), nb, query, persist=False)
+                        self.assertTrue(answer.degraded)
+                        self.assertEqual(
+                            answer.report.get("source_contexts"), {"S1": f"Sheet: {sheet}"},
+                        )
+                        excerpt = answer.report["source_excerpts"]["S1"]
+                        self.assertIn(expected, excerpt)
+                        self.assertNotIn(unexpected, excerpt)
+                store.update_source_title(source.id, "備品改訂版" * 60, source.origin)
+                answer = ask(store, _NoEmbed(), nb, "中央倉庫", persist=False)
+                self.assertEqual(
+                    answer.report.get("source_contexts"), {"S1": "Sheet: 保管場所"},
+                )
+
     def test_xlsx_offline_citation_keeps_same_row_cells_together(self) -> None:
         with TemporaryDirectory() as tmp:
             path = Path(tmp) / "備品.xlsx"
