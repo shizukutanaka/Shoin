@@ -243,7 +243,7 @@ Environment variables, or `~/.config/shoin/config.json` (environment variables w
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `SHOIN_LLM_URL` | `http://localhost:11434/v1` | OpenAI-compatible endpoint. When a non-local endpoint is set, a warning is shown at startup / in `shoin health` / in `/api/health` (`llm_external`) — your documents will be sent externally. Credentials embedded in the URL (user:pass@) are stripped when displayed, so secrets never appear |
+| `SHOIN_LLM_URL` | `http://localhost:11434/v1` | OpenAI-compatible endpoint. When a non-local endpoint is set, a warning is shown at startup / in `shoin health` / in `/api/health` (`llm_external`) — your documents will be sent externally. Credentials embedded in the URL (user:pass@) are rejected with a coded error (they are never sent on the wire and could leak through a proxy) — use SHOIN_LLM_API_KEY instead. They are also stripped on every display path, so secrets never appear |
 | `SHOIN_LLM_MODEL` | `qwen3:4b` | Generation model |
 | `SHOIN_LLM_API_KEY` | (disabled) | When set, adds `Authorization: Bearer <key>` to every LLM request. For gateways that require authentication (vLLM + proxy, hosted OpenAI-compatible endpoints). When unset, the header itself is not sent. Combined with an `http://` external endpoint, a plaintext-transfer warning is shown at startup (https:// recommended) |
 | `SHOIN_EMBED_MODEL` | `nomic-embed-text` | Embedding model (empty = BM25 only) |
