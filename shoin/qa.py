@@ -16,7 +16,7 @@ import sys
 import threading
 import time
 import unicodedata
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from typing import Protocol
@@ -968,6 +968,35 @@ def retrieve_for_question(
     return retrieve_prepared(store, notebook_id, queries, vecs, k=k, source_ids=source_ids)
 
 
+def _fallback_excerpt(text: str, terms: re.Pattern[str] | None, limit: int) -> str:
+    if terms is None or len(text) <= limit:
+        return text[:limit]
+    matches = [
+        (m.start(), m.end(), normalize_search(m[0]).casefold()) for m in terms.finditer(text)
+    ]
+    lead_in = limit // 5
+    counts: Counter[str] = Counter()
+    left = right = best_start = 0
+    best_score = last_start = -1
+    for pos, _, _ in matches:
+        start = pos - lead_in if pos > limit - lead_in else 0
+        if start == last_start:
+            continue
+        last_start = start
+        while right < len(matches) and matches[right][1] <= start + limit:
+            counts[matches[right][2]] += 1
+            right += 1
+        while left < right and matches[left][0] < start:
+            term = matches[left][2]
+            counts[term] -= 1
+            if not counts[term]:
+                counts.pop(term)
+            left += 1
+        if len(counts) > best_score:
+            best_start, best_score = start, len(counts)
+    return text[best_start:best_start + limit]
+
+
 def degraded_context(
     context: GroundedContext, *, query: str, keep_prompt_evidence: bool = False,
 ) -> tuple[str, GroundedContext]:
@@ -977,19 +1006,11 @@ def degraded_context(
     bodies = context.source_bodies.copy()
     chunk_ids = context.source_chunk_ids.copy()
     terms = _excerpt_terms(query)
-    excerpt_chars = 120
-    lead_in = excerpt_chars // 5
     for h in context.hits:
         if h.source_id in seen:
             continue
         seen.add(h.source_id)
-        match = terms.search(h.text) if terms else None
-        start = (
-            match.start() - lead_in
-            if match is not None and match.start() > excerpt_chars - lead_in
-            else 0
-        )
-        snippet = h.text[start:start + excerpt_chars]
+        snippet = _fallback_excerpt(h.text, terms, 120)
         number = context.snumber_by_source[h.source_id]
         lines.append(f"[S{number}] …{snippet}")
         index = number - 1
