@@ -39,7 +39,7 @@ from .config import (
     VERSION,
     redact_url_credentials,
 )
-from .httpwire import connection_options
+from .httpwire import connection_field_is_malformed, connection_options
 from .ocr import OCRError, scan
 
 _EXT_KIND = {
@@ -1109,16 +1109,20 @@ def _validate_connection_header(resp: http.client.HTTPResponse) -> None:
     bytes decide the stored document or the next origin, so the malformed
     combination has no safe product interpretation.
     """
-    nominated = connection_options(_response_header_values(resp, "Connection"))
+    values = _response_header_values(resp, "Connection")
+    malformed = connection_field_is_malformed(values)
+    nominated = connection_options(values)
     conflicts = [
         name
         for name in sorted(_CONNECTION_END_TO_END_FIELDS & nominated)
         if _response_header_values(resp, name)
     ]
-    if conflicts:
+    if malformed or conflicts:
         raise IngestError(
             "INGEST_FETCH_FAILED",
-            "response marks end-to-end header as hop-by-hop: " + ", ".join(conflicts),
+            "response has a malformed Connection field"
+            if malformed
+            else "response marks end-to-end header as hop-by-hop: " + ", ".join(conflicts),
         )
 
 

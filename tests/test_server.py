@@ -5577,6 +5577,58 @@ class InputValidationSecurityTest(unittest.TestCase):
             listing = json.loads(resp.read())
         self.assertNotIn("connection-hop-framing", [n["name"] for n in listing["notebooks"]])
 
+    def test_malformed_connection_field_is_refused_before_mutation(self) -> None:
+        """A non-token Connection surface cannot bypass hop-by-hop containment."""
+        shapes = (
+            b"Content Length",
+            b"Content\tLength",
+            b'"Content-Length"',
+            b"Content=Length",
+            "Content-Lenぐth".encode(),
+            b"Content-\x00Length",
+            b"X-Debug, Content Length",
+        )
+        for index, connection_value in enumerate(shapes):
+            with self.subTest(connection_value=connection_value):
+                body = json.dumps({"name": f"malformed-connection-{index}"}).encode()
+                wire = self._wire_post(
+                    "/api/notebooks",
+                    (
+                        (b"Content-Type", b"application/json"),
+                        (b"Connection", connection_value),
+                        (b"Content-Length", str(len(body)).encode()),
+                    ),
+                    body,
+                )
+                status, payload = self._wire_exchange(wire)
+                self.assertEqual(status, 400)
+                self.assertEqual(payload["error"]["code"], "VALIDATION_FIELD_FORMAT_INVALID")
+                self.assertIn("malformed Connection field", payload["error"]["message"])
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/api/notebooks") as resp:
+            listing = json.loads(resp.read())
+        self.assertFalse(
+            any(
+                str(n["name"]).startswith("malformed-connection-")
+                for n in listing["notebooks"]
+            )
+        )
+
+    def test_connection_empty_list_surface_positive_control(self) -> None:
+        """Empty comma-list elements carry no option and are not malformed surface."""
+        body = json.dumps({"name": "connection-empty-elements"}).encode()
+        wire = self._wire_post(
+            "/api/notebooks",
+            (
+                (b"Content-Type", b"application/json"),
+                (b"Connection", b",,,"),
+                (b"Content-Length", str(len(body)).encode()),
+            ),
+            body,
+        )
+        status, payload = self._wire_exchange(wire)
+        self.assertEqual(status, 201)
+        self.assertEqual(payload["name"], "connection-empty-elements")
+
     def test_connection_nominated_x_filename_cannot_become_upload_title(self) -> None:
         """A filename marked hop-by-hop must not persist as end-to-end document metadata."""
         nb_body = json.dumps({"name": "connection-hop-upload"}).encode()

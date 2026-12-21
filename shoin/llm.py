@@ -32,7 +32,7 @@ from .config import (
     url_has_userinfo,
     url_userinfo,
 )
-from .httpwire import connection_options
+from .httpwire import connection_field_is_malformed, connection_options
 
 CHAT_TIMEOUT_SEC = 180
 
@@ -582,8 +582,11 @@ _CONNECTION_END_TO_END_FIELDS = frozenset({
 
 
 def _connection_header_problem(resp: object) -> str:
-    """Describe end-to-end response data the wire marks as connection-local."""
-    nominated = connection_options(_response_header_values(resp, "Connection"))
+    """Describe malformed or connection-local end-to-end response metadata."""
+    values = _response_header_values(resp, "Connection")
+    if connection_field_is_malformed(values):
+        return "response has a malformed Connection field"
+    nominated = connection_options(values)
     conflicts = [
         name
         for name in sorted(_CONNECTION_END_TO_END_FIELDS & nominated)
