@@ -274,6 +274,17 @@ def url_userinfo(url: str) -> str:
     return authority.rsplit("@", 1)[0]
 
 
+def url_has_userinfo(url: str) -> bool:
+    """True when the URL authority carries a userinfo part — even an empty
+    one (`http://@host`). The empty form embeds no secret, but it is the
+    same userinfo shape: it breaks loopback proxy-bypass matching (the
+    host key becomes `@host`) and confuses authority parsing downstream,
+    so the reject/redact paths treat every '@' in the authority alike.
+    Purely lexical like _split_authority — never raises on malformed input."""
+    prefix, authority, _tail = _split_authority(url)
+    return bool(prefix) and "@" in authority
+
+
 def redact_url_credentials(url: str) -> str:
     """Strip userinfo (user:pass@) from a URL for display (v0.2.675).
 
