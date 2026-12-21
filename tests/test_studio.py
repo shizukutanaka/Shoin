@@ -16,8 +16,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from shoin import cli  # noqa: E402
 from shoin.export import export  # noqa: E402
+from shoin.ingest import extract_file  # noqa: E402
 from shoin.llm import LLMError  # noqa: E402
-from shoin.pipeline import _embed_chunks, index_source, reindex_notebook  # noqa: E402
+from shoin.pipeline import _embed_chunks, _NoEmbed, index_source, reindex_notebook  # noqa: E402
+from shoin.qa import ask  # noqa: E402
 from shoin.store import Store, StoreError  # noqa: E402
 from shoin.studio import KINDS, generate, overview_hits, suggest_questions  # noqa: E402
 
@@ -1147,6 +1149,28 @@ class CliTest(unittest.TestCase):
                 source, = store.sources_for_notebook(restored.id)
                 self.assertEqual(source.kind, "csv")
                 self.assertIn('"ボルト,大",17', store.chunks_for_source(source.id)[0].text)
+
+    def test_offline_csv_citation_keeps_a_multiline_record_together(self) -> None:
+        with tempfile.TemporaryDirectory() as td, Store(":memory:") as store:
+            path = Path(td) / "備品.csv"
+            path.write_bytes(
+                '品目,保管場所,個数\r\n予備電源,"第8保管庫,\r\n北側",9\r\n'
+                '携帯無線,南事務所,4\r\n'.encode("cp932")
+            )
+            nb = store.create_notebook("設備台帳")
+            index_source(store, nb.id, str(path))
+            answer = ask(store, _NoEmbed(), nb.id, "予備電源", k=1, persist=False)
+            self.assertTrue(answer.degraded)
+            excerpt = answer.report["source_excerpts"]["S1"]
+            self.assertIn('予備電源,"第8保管庫, 北側",9', excerpt.splitlines())
+            self.assertIn("携帯無線,南事務所,4", excerpt.splitlines())
+
+    def test_csv_with_unclosed_quote_keeps_original_text(self) -> None:
+        text = '品目,保管場所\n予備電源,"第8保管庫\n北側"\n携帯無線,"南事務所'
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "備品.csv"
+            path.write_text(text, encoding="utf-8")
+            self.assertEqual(extract_file(path).text, text)
 
     def test_add_directory_expands_and_resyncs(self) -> None:
         """v0.2.748: `add <nb> <dir>` ingests every supported file under the

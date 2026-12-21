@@ -6,6 +6,7 @@ to public http(s) hosts.
 
 from __future__ import annotations
 
+import csv
 import hashlib
 import html
 import http.client
@@ -1557,6 +1558,27 @@ def _vtt_to_text(data: bytes) -> str:
     return "\n".join(captions)
 
 
+def _csv_record_text(text: str) -> str:
+    source = io.StringIO(text, newline="")
+    output: list[str] = []
+    start = copied = 0
+    try:
+        for fields in csv.reader(source, strict=True):
+            end = source.tell()
+            if any("\n" in field or "\r" in field for field in fields):
+                body = text[start:end].rstrip("\r\n")
+                output.append(text[copied:start])
+                output.append(body.replace("\r\n", " ").replace("\r", " ").replace("\n", " "))
+                copied = start + len(body)
+            start = end
+    except csv.Error:
+        return text
+    if not output:
+        return text
+    output.append(text[copied:])
+    return "".join(output)
+
+
 def extract_file(path: Path | str) -> Extracted:
     """Extract text from a local file (kind inferred from extension)."""
     p = Path(path)
@@ -1621,6 +1643,8 @@ def extract_file(path: Path | str) -> Extracted:
             and data.isascii() and b"\x00" not in data
         )
         text = _decode(data, "iso2022_jp" if jis else None)
+        if kind == "csv":
+            text = _csv_record_text(text)
     # Strip null bytes (U+0000): str.strip() skips them (category Cc, not whitespace),
     # so a file containing only \x00 bytes would pass the `not text` guard without this.
     text = text.replace("\x00", "").strip()
