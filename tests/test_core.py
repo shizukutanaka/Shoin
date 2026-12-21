@@ -6650,6 +6650,87 @@ class TestIngest(unittest.TestCase):
             "IPv6 literal with default port must be bracketed in the Host header",
         )
 
+    def test_fetch_url_explicit_zero_port_is_not_rewritten_to_default(self) -> None:
+        """Port 0 is an explicit authority port, not an absent port.
+
+        The parser reports it as integer zero; treating that integer as false
+        silently rewrites the fetch to the scheme default (80/443). A redirect
+        to :0 would then fetch a different authority than the redirect named.
+        """
+        import shoin.ingest as ing
+
+        captured_ports: list[int] = []
+        captured_headers: dict[str, str] = {}
+
+        def fake_getaddrinfo(host: str, *a: object, **k: object) -> list[object]:
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))]
+
+        class FakeConn:
+            def __init__(self, host: str, port: int, *a: object) -> None:
+                captured_ports.append(port)
+
+            def request(self, method: str, path: str, headers: dict[str, str]) -> None:
+                captured_headers.update(headers)
+                raise OSError("short-circuit")
+
+            def close(self) -> None:
+                pass
+
+        with (
+            patch.object(ing.socket, "getaddrinfo", fake_getaddrinfo),
+            patch.object(ing, "_PinnedHTTPConnection", FakeConn),
+            self.assertRaises(IngestError),
+        ):
+            ing.fetch_url("http://example.com:0/path")
+
+        self.assertEqual(captured_ports, [0])
+        self.assertEqual(captured_headers.get("Host"), "example.com:0")
+
+    def test_fetch_url_redirect_explicit_zero_port_is_not_rewritten(self) -> None:
+        """A redirect target's explicit :0 must survive the next hop unchanged."""
+        import shoin.ingest as ing
+
+        captured_ports: list[int] = []
+        captured_hosts: list[str] = []
+
+        def fake_getaddrinfo(host: str, *a: object, **k: object) -> list[object]:
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))]
+
+        class Resp:
+            def __init__(self, status: int) -> None:
+                self.status = status
+
+            def getheader(self, name: str) -> str | None:
+                if name == "Location" and self.status == 302:
+                    return "http://example.com:0/final"
+                return "text/plain" if name == "Content-Type" else None
+
+            def read(self, n: int = -1) -> bytes:
+                return b"hello"
+
+        class FakeConn:
+            def __init__(self, host: str, port: int, *a: object) -> None:
+                captured_ports.append(port)
+
+            def request(self, method: str, path: str, headers: dict[str, str]) -> None:
+                captured_hosts.append(headers.get("Host", ""))
+
+            def getresponse(self) -> Resp:
+                return Resp(302 if len(captured_hosts) == 1 else 200)
+
+            def close(self) -> None:
+                pass
+
+        with (
+            patch.object(ing.socket, "getaddrinfo", fake_getaddrinfo),
+            patch.object(ing, "_PinnedHTTPConnection", FakeConn),
+        ):
+            _body, _ctype, final = ing.fetch_url("http://example.com/start")
+
+        self.assertEqual(captured_ports, [80, 0])
+        self.assertEqual(captured_hosts, ["example.com", "example.com:0"])
+        self.assertEqual(final, "http://example.com:0/final")
+
     def test_fetch_url_strips_userinfo_from_final_url_and_errors(self) -> None:
         """v0.2.677 (product-review #61): the URL fetch_url returns
         becomes sources.origin — persisted in the DB and propagated to
@@ -6701,6 +6782,50 @@ class TestIngest(unittest.TestCase):
             ing.fetch_url(uurl)
         self.assertEqual(cm.exception.code, "INGEST_FETCH_FAILED")
         self.assertNotIn("pw", str(cm.exception))
+
+    def test_fetch_url_error_redacts_userinfo_after_parser_control_stripping(self) -> None:
+        """urlparse removes ASCII tab/newline/carriage-return before authority parsing.
+
+        The lexical redactor must recognize the same authority the parser fetched;
+        otherwise a control character inside the scheme delimiter makes an error
+        echo replay the very userinfo secret it exists to hide.
+        """
+        import shoin.ingest as ing
+
+        def fake_getaddrinfo(host: str, *a: object, **k: object) -> list[object]:
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))]
+
+        class Resp:
+            status = 500
+
+            def getheader(self, name: str) -> str | None:
+                return None
+
+            def read(self, n: int = -1) -> bytes:
+                return b""
+
+        class FakeConn:
+            def request(self, *a: object, **k: object) -> None:
+                pass
+
+            def getresponse(self) -> Resp:
+                return Resp()
+
+            def close(self) -> None:
+                pass
+
+        for delimiter in ("http:/\t/", "http:\t//", "http:/\n/", "http:/\r/"):
+            url = delimiter + "user:pw@example.com/page"
+            with self.subTest(delimiter=repr(delimiter)):
+                with (
+                    patch.object(ing.socket, "getaddrinfo", fake_getaddrinfo),
+                    patch.object(ing, "_PinnedHTTPConnection", lambda *a, **k: FakeConn()),
+                    self.assertRaises(IngestError) as cm,
+                ):
+                    ing.fetch_url(url)
+                self.assertEqual(cm.exception.code, "INGEST_FETCH_FAILED")
+                self.assertNotIn("user:pw", str(cm.exception))
+                self.assertNotIn("pw@", str(cm.exception))
 
     def test_fetch_url_final_url_uses_parser_representation(self) -> None:
         """The persisted final URL must be the URL the parser actually fetched.

@@ -1451,7 +1451,7 @@ def fetch_url(url: str) -> tuple[bytes, str, str]:
         parsed, pinned = validate_public_url(current)
         host = parsed.hostname or ""
         default_port = 443 if parsed.scheme == "https" else 80
-        port = parsed.port or default_port
+        port = parsed.port if parsed.port is not None else default_port
         # RFC 7230 §5.4: Host header must include port when non-default.
         header_host = f"[{host}]" if ":" in host else host
         host_header = header_host if port == default_port else f"{header_host}:{port}"
