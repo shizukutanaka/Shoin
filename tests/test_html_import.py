@@ -14,6 +14,40 @@ from shoin.store import Store
 
 
 class TestHtmlImport(unittest.TestCase):
+    def test_local_html_table_row_keeps_label_and_value_together_in_citation(self) -> None:
+        html = (
+            "<title>設備連絡網</title><h1>夜間対応</h1>"
+            "<table><tr><th>設備故障<td><strong>守衛室</strong><br>内線３１７<td> "
+            "<tr><th>入館手続<td>正面受付</table>"
+        )
+        with TemporaryDirectory() as tmp, Store() as store:
+            path = Path(tmp) / "設備連絡網.html"
+            path.write_text(html, encoding="utf-8")
+            nb = store.create_notebook("総務")
+            index_source(store, nb.id, str(path))
+            result = ask(store, _NoEmbed(), nb.id, "設備故障", persist=False, use_history=False)
+            self.assertIn("設備故障 | 守衛室 内線３１７", result.report["source_excerpts"]["S1"])
+            self.assertEqual(result.report["source_contexts"]["S1"], "夜間対応")
+            self.assertEqual(
+                extract_file(path).text.splitlines(),
+                ["# 夜間対応", "設備故障 | 守衛室 内線３１７", "入館手続 | 正面受付"],
+            )
+        self.assertIn("設備故障\n守衛室\n内線３１７", ing.html_to_text(html)[1])
+
+    def test_local_html_table_with_nested_row_keeps_content_in_order(self) -> None:
+        html = (
+            "<table><tr><td>親項目</td><td><table><tr><td>内側項目</td><td>内側値</td>"
+            "</tr></table>親の続き</td></tr><tr><td>次の項目</td><td>次の値</td></tr>"
+            "</table><p>表の後</p>"
+        )
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "表.html"
+            path.write_text(html, encoding="utf-8")
+            self.assertEqual(
+                extract_file(path).text.splitlines(),
+                ["親項目", "内側項目", "内側値", "親の続き", "次の項目 | 次の値", "表の後"],
+            )
+
     def test_local_html_citations_stay_with_their_heading(self) -> None:
         day = "日中の受付窓口は管理課です。"
         night = "夜間の受付窓口は守衛室です。"

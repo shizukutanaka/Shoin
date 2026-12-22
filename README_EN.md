@@ -204,6 +204,11 @@ Word, Markdown, and local HTML are indexed separately at heading changes so
 each citation excerpt shows the heading it belongs to. Re-extract existing
 sources to update their indexes.
 
+Local HTML tables keep non-empty cells from the same row together, for example
+`Equipment failure | Security desk, ext. 317`. Rows containing nested tables,
+headings, or preformatted text are not joined. For an already indexed HTML file,
+run `shoin source refresh <source_id> --reextract`.
+
 The same offline import handles PPTX slide text and speaker notes, XLSX sheet names and cell values, and EPUB chapter text. XLSX formulas are never evaluated; only saved results are indexed. EPUB follows reading order and keeps ruby base text without pronunciation annotations. Images and DRM- or password-protected documents are not supported.
 
 XLSX import joins cells from the same row with ` | ` and retains their addresses, as in `A1: Backup power supply | C1: 9`. Citations identify the worksheet, for example `Sheet: Inventory`. To update an existing index, run `shoin source refresh <source_id> --reextract`.
