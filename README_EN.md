@@ -200,9 +200,9 @@ For rows without nested tables, cells from the same row are indexed together,
 for example `Meeting point | Central plaza`. To update an existing index, run
 `shoin source refresh <source_id> --reextract`.
 
-Word and Markdown are indexed separately at heading changes so each citation
-excerpt shows the heading it belongs to. Re-extract existing sources to
-update their indexes.
+Word, Markdown, and local HTML are indexed separately at heading changes so
+each citation excerpt shows the heading it belongs to. Re-extract existing
+sources to update their indexes.
 
 The same offline import handles PPTX slide text and speaker notes, XLSX sheet names and cell values, and EPUB chapter text. XLSX formulas are never evaluated; only saved results are indexed. EPUB follows reading order and keeps ruby base text without pronunciation annotations. Images and DRM- or password-protected documents are not supported.
 

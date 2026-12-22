@@ -75,6 +75,7 @@ _BLOCK_TAGS = frozenset(
     " section article header aside main"
     " blockquote pre dd dt dl figure figcaption".split()
 )
+_HEADING_TAGS = frozenset(("h1", "h2", "h3", "h4", "h5", "h6"))
 
 # Boilerplate chrome whose text is navigation chrome, not document content:
 # menus, cookie/related-link lists, and page footers get chunked, embedded,
@@ -234,9 +235,13 @@ class _HTMLText(HTMLParser):
     # documented, tested mechanism for the <title> raw-text fix above.
     RCDATA_CONTENT_ELEMENTS = ("textarea",)  # type: ignore[misc]
 
-    def __init__(self, image_text: Callable[[str], str] | None = None) -> None:
+    def __init__(
+        self, image_text: Callable[[str], str] | None = None, *, keep_headings: bool = False,
+    ) -> None:
         super().__init__(convert_charrefs=True)
         self._image_text = image_text
+        self._keep_headings = keep_headings
+        self._heading: tuple[int, int] | None = None
         self.parts: list[str] = []
         self.title_parts: list[str] = []
         # Open skip elements by name, innermost last. A bare counter can't
@@ -257,9 +262,17 @@ class _HTMLText(HTMLParser):
             if tag == "br" and self._ruby_annotation is not None:
                 return
             if tag != "br":
+                self.finish_heading()
                 self._ruby_depth = 0
                 self._ruby_annotation = None
         self.parts.append("\n")
+
+    def finish_heading(self) -> None:
+        if self._heading is not None:
+            start, level = self._heading
+            title = " ".join("".join(self.parts[start:]).split())
+            self.parts[start:] = [f"{'#' * level} {title}"] if title else []
+            self._heading = None
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if tag in ("script", "style", "noscript", "template") or tag in _BOILERPLATE_TAGS:
@@ -287,6 +300,8 @@ class _HTMLText(HTMLParser):
             if self._in_title:
                 self._in_title = False  # implicit close: block content can't appear inside <title>
             self._block_break(tag)
+            if self._keep_headings and not self._skip_depth and tag in _HEADING_TAGS:
+                self._heading = (len(self.parts), int(tag[1]))
         elif tag in ("body", "html") and self._in_title:
             self._in_title = False  # structural tag implies <title> was never properly closed
 
@@ -413,7 +428,7 @@ def _live(html: str, pos: int, spans: list[tuple[int, int]]) -> bool:
 
 
 def html_to_text(
-    html: str, *, image_text: Callable[[str], str] | None = None,
+    html: str, *, image_text: Callable[[str], str] | None = None, keep_headings: bool = False,
 ) -> tuple[str, str]:
     """Return (title, text) extracted from an HTML document."""
     # An unclosed <!-- comment causes stdlib html.parser.HTMLParser to buffer
@@ -472,8 +487,9 @@ def html_to_text(
                 # counter returns to zero rather than staying elevated for
                 # the rest of the document.
                 html = html[: gt + 1] + f"</{tag}>" + html[gt + 1 :]
-    parser = _HTMLText(image_text)
+    parser = _HTMLText(image_text, keep_headings=keep_headings)
     parser.feed(html)
+    parser.finish_heading()
     raw = "".join(parser.parts)
     lines = [ln.strip() for ln in raw.splitlines()]
     text = "\n".join(ln for ln in lines if ln)
@@ -1633,7 +1649,7 @@ def extract_file(path: Path | str) -> Extracted:
         except ArchiveError as exc:
             raise IngestError(exc.code, f"{p.name}: {exc}") from exc
     elif kind == "html":
-        html_title, text = html_to_text(_decode_local_html(data))
+        html_title, text = html_to_text(_decode_local_html(data), keep_headings=True)
         title = html_title or title
     elif kind == "vtt":
         text = _vtt_to_text(data)

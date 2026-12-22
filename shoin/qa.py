@@ -488,7 +488,7 @@ def build_context(
         try:
             source = store.get_source(source_id)
             title = source.title
-            separate_headings = source.kind in ("docx", "md")
+            separate_headings = source.kind in ("docx", "html", "md")
             if source.kind in ("pdf", "pptx", "xlsx", "epub"):
                 section_kind = source.kind
             revisions[f"S{idx}"] = source.content_rev
