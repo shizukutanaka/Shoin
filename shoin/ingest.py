@@ -236,12 +236,16 @@ class _HTMLText(HTMLParser):
     RCDATA_CONTENT_ELEMENTS = ("textarea",)  # type: ignore[misc]
 
     def __init__(
-        self, image_text: Callable[[str], str] | None = None, *, keep_headings: bool = False,
+        self, image_text: Callable[[str], str] | None = None, *,
+        keep_headings: bool = False, keep_table_rows: bool = False,
     ) -> None:
         super().__init__(convert_charrefs=True)
         self._image_text = image_text
         self._keep_headings = keep_headings
+        self._keep_table_rows = keep_table_rows
         self._heading: tuple[int, int] | None = None
+        self._table_depth = 0
+        self._row_cells: list[int] | None = None
         self.parts: list[str] = []
         self.title_parts: list[str] = []
         # Open skip elements by name, innermost last. A bare counter can't
@@ -257,7 +261,7 @@ class _HTMLText(HTMLParser):
     def _skip_depth(self) -> int:
         return len(self._skip_stack)
 
-    def _block_break(self, tag: str) -> None:
+    def _block_break(self, tag: str, *, opening: bool) -> None:
         if not self._skip_depth:
             if tag == "br" and self._ruby_annotation is not None:
                 return
@@ -265,6 +269,8 @@ class _HTMLText(HTMLParser):
                 self.finish_heading()
                 self._ruby_depth = 0
                 self._ruby_annotation = None
+            if self._keep_table_rows:
+                self._table_boundary(tag, opening=opening)
         self.parts.append("\n")
 
     def finish_heading(self) -> None:
@@ -273,6 +279,37 @@ class _HTMLText(HTMLParser):
             title = " ".join("".join(self.parts[start:]).split())
             self.parts[start:] = [f"{'#' * level} {title}"] if title else []
             self._heading = None
+
+    def finish_table_row(self) -> None:
+        if self._row_cells:
+            starts = self._row_cells
+            ends = [*starts[1:], len(self.parts)]
+            cells = [
+                " ".join("".join(self.parts[start:end]).split())
+                for start, end in zip(starts, ends, strict=True)
+            ]
+            row = " | ".join(cell for cell in cells if cell)
+            self.parts[starts[0]:] = [row] if row else []
+        self._row_cells = None
+
+    def _table_boundary(self, tag: str, *, opening: bool) -> None:
+        if tag == "table":
+            if opening:
+                self._row_cells = None
+                self._table_depth += 1
+            elif self._table_depth:
+                self.finish_table_row()
+                self._table_depth -= 1
+        elif self._table_depth == 1:
+            if tag in ("tr", "thead", "tbody", "tfoot"):
+                self.finish_table_row()
+                if opening and tag == "tr":
+                    self._row_cells = []
+            elif opening and self._row_cells is not None:
+                if tag in ("td", "th"):
+                    self._row_cells.append(len(self.parts))
+                elif tag in _HEADING_TAGS or tag == "pre":
+                    self._row_cells = None
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if tag in ("script", "style", "noscript", "template") or tag in _BOILERPLATE_TAGS:
@@ -299,7 +336,7 @@ class _HTMLText(HTMLParser):
         elif tag in _BLOCK_TAGS:
             if self._in_title:
                 self._in_title = False  # implicit close: block content can't appear inside <title>
-            self._block_break(tag)
+            self._block_break(tag, opening=True)
             if self._keep_headings and not self._skip_depth and tag in _HEADING_TAGS:
                 self._heading = (len(self.parts), int(tag[1]))
         elif tag in ("body", "html") and self._in_title:
@@ -334,7 +371,7 @@ class _HTMLText(HTMLParser):
             if self._in_title:
                 self._in_title = False  # </head> without </title> implicitly closes the title
         elif tag in _BLOCK_TAGS:
-            self._block_break(tag)
+            self._block_break(tag, opening=False)
 
     def handle_data(self, data: str) -> None:
         if self._skip_depth or self._ruby_annotation is not None:
@@ -428,7 +465,8 @@ def _live(html: str, pos: int, spans: list[tuple[int, int]]) -> bool:
 
 
 def html_to_text(
-    html: str, *, image_text: Callable[[str], str] | None = None, keep_headings: bool = False,
+    html: str, *, image_text: Callable[[str], str] | None = None,
+    keep_headings: bool = False, keep_table_rows: bool = False,
 ) -> tuple[str, str]:
     """Return (title, text) extracted from an HTML document."""
     # An unclosed <!-- comment causes stdlib html.parser.HTMLParser to buffer
@@ -487,9 +525,10 @@ def html_to_text(
                 # counter returns to zero rather than staying elevated for
                 # the rest of the document.
                 html = html[: gt + 1] + f"</{tag}>" + html[gt + 1 :]
-    parser = _HTMLText(image_text, keep_headings=keep_headings)
+    parser = _HTMLText(image_text, keep_headings=keep_headings, keep_table_rows=keep_table_rows)
     parser.feed(html)
     parser.finish_heading()
+    parser.finish_table_row()
     raw = "".join(parser.parts)
     lines = [ln.strip() for ln in raw.splitlines()]
     text = "\n".join(ln for ln in lines if ln)
@@ -1649,7 +1688,9 @@ def extract_file(path: Path | str) -> Extracted:
         except ArchiveError as exc:
             raise IngestError(exc.code, f"{p.name}: {exc}") from exc
     elif kind == "html":
-        html_title, text = html_to_text(_decode_local_html(data), keep_headings=True)
+        html_title, text = html_to_text(
+            _decode_local_html(data), keep_headings=True, keep_table_rows=True,
+        )
         title = html_title or title
     elif kind == "vtt":
         text = _vtt_to_text(data)
