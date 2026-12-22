@@ -8,11 +8,45 @@ from unittest.mock import patch
 import shoin.ingest as ing
 from shoin.ingest import extract_file
 from shoin.pipeline import _NoEmbed, index_source
-from shoin.qa import ask
+from shoin.qa import ask, build_context
+from shoin.search import Hit
 from shoin.store import Store
 
 
 class TestHtmlImport(unittest.TestCase):
+    def test_local_html_citations_stay_with_their_heading(self) -> None:
+        day = "日中の受付窓口は管理課です。"
+        night = "夜間の受付窓口は守衛室です。"
+        html = (
+            "<title>施設案内</title><nav><h1>メニュー</h1></nav>"
+            f"<h1>受付案内</h1><h2>日中の手順</h2><p>{day}</p>"
+            f"<h2>夜間の<br><em>手順</em></h2><p>{night}</p>"
+        )
+        with TemporaryDirectory() as tmp, Store() as store:
+            path = Path(tmp) / "受付.html"
+            path.write_text(html, encoding="utf-8")
+            nb = store.create_notebook("総務")
+            source = index_source(store, nb.id, str(path)).source
+            result = ask(store, _NoEmbed(), nb.id, "守衛室", persist=False, use_history=False)
+            self.assertEqual(
+                result.report.get("source_contexts", {}).get("S1"), "受付案内 > 夜間の 手順",
+            )
+            excerpt = result.report["source_excerpts"]["S1"]
+            self.assertIn(night, excerpt)
+            self.assertNotIn(day, excerpt)
+            self.assertNotIn("メニュー", excerpt)
+            rows = store.id_context_text_chunks_for_source(source.id)
+            hits = [
+                Hit(cid, source.id, text, 1.0, context=context, seq=seq)
+                for seq, (cid, context, text) in enumerate(rows)
+            ]
+            excerpt = build_context(store, hits).source_bodies[0]
+            self.assertIn(f"§ 受付案内 > 日中の手順\n## 日中の手順\n{day}", excerpt)
+            self.assertIn(f"§ 受付案内 > 夜間の 手順\n## 夜間の 手順\n{night}", excerpt)
+        self.assertEqual(
+            ing.html_to_text(html)[1], f"受付案内\n日中の手順\n{day}\n夜間の\n手順\n{night}",
+        )
+
     def test_comment_heavy_report_checks_only_nearby_comment_spans(self) -> None:
         class CountedSpans:
             def __init__(self, spans: list[tuple[int, int]]) -> None:

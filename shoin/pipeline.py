@@ -222,7 +222,7 @@ def _source_chunks(extracted: Extracted) -> list[tuple[str, str]]:
     if not extracted.sections:
         return split_text_with_context(
             extracted.text, chunk_tokens=tokens, overlap_tokens=overlap,
-            respect_headings=extracted.kind in ("docx", "md"),
+            respect_headings=extracted.kind in ("docx", "html", "md"),
         )
     return [
         (label, text)
