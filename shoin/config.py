@@ -246,26 +246,35 @@ def endpoint_is_external(url: str) -> bool:
     return not (ip.is_loopback or ip.is_unspecified)
 
 
+_C0_CONTROL_OR_SPACE = "".join(chr(i) for i in range(0x21))
+
+
 def _split_authority(url: str) -> tuple[str, str, str]:
-    """(prefix, authority, tail): prefix is 'scheme://' ('' when absent),
-    authority the host/userinfo span before the first '/', '?' or '#',
-    tail everything after it. Purely lexical — never raises on malformed
-    input, which is the whole point for the error paths that use it.
-    ASCII tab/CR/LF are removed before scanning because urllib.parse —
-    the parser that decides which authority is actually fetched — removes
-    those bytes before it recognizes the scheme or authority."""
-    scan = url
+    """(prefix, authority, tail): prefix is 'scheme://' — or '//' for a
+    schemeless network-path reference — authority the host/userinfo span
+    before the first '/', '?' or '#', tail everything after it. Purely
+    lexical — never raises on malformed input, which is the whole point
+    for the error paths that use it.
+    Leading C0 controls/spaces are dropped and ASCII tab/CR/LF are removed
+    before scanning because urllib.parse — the parser that decides which
+    authority is actually fetched — applies both preprocessing steps before
+    it recognizes the scheme or authority."""
+    scan = url.lstrip(_C0_CONTROL_OR_SPACE)
     for unsafe in "\t\r\n":
         scan = scan.replace(unsafe, "")
-    scheme, sep, rest = scan.partition("://")
-    if not sep:
-        return "", "", url
+    if scan.startswith("//"):
+        prefix, rest = "//", scan[2:]
+    else:
+        scheme, sep, rest = scan.partition("://")
+        if not sep:
+            return "", "", url
+        prefix = f"{scheme}://"
     end = len(rest)
     for delim in "/?#":
         i = rest.find(delim)
         if 0 <= i < end:
             end = i
-    return f"{scheme}://", rest[:end], rest[end:]
+    return prefix, rest[:end], rest[end:]
 
 
 def url_userinfo(url: str) -> str:
