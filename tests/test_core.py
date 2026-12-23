@@ -31116,6 +31116,7 @@ class TestUserinfoContainment(unittest.TestCase):
             "http://" + "u:pw@localhost:11434/v1",
             "https://" + "u:pw@example.com/v1",
             "http://" + "@localhost:11434/v1",  # empty userinfo — same shape
+            "//" + "u:pw@localhost:11434/v1",  # schemeless network-path authority
         ):
             with self.subTest(url=url), self.assertRaises(LLMError) as cm:
                 LLMClient(base_url=url)
@@ -31443,6 +31444,82 @@ class TestUserinfoContainment(unittest.TestCase):
                 refresh_source(s2, src.id, None)
             self.assertEqual(seen, ["http://example.com/x"])
             self.assertNotIn(creds, seen[0])
+
+    def test_network_path_userinfo_is_redacted(self) -> None:
+        """A schemeless network-path reference still has a URL authority."""
+        from shoin.config import redact_url_credentials
+
+        for padding in ("", " ", "\x01", "\x0b"):
+            with self.subTest(padding=repr(padding)):
+                self.assertEqual(
+                    redact_url_credentials(
+                        padding + "//" + "user" + ":" + "pw" + "@example.com/x"
+                    ),
+                    "//example.com/x",
+                )
+        self.assertEqual(redact_url_credentials("//example.com/x"), "//example.com/x")
+        self.assertEqual(redact_url_credentials("relative/path@here"), "relative/path@here")
+
+    def test_leading_c0_padding_matches_parser_before_userinfo_redaction(self) -> None:
+        """urlsplit strips leading C0 controls/spaces before seeing the authority."""
+        from shoin.config import redact_url_credentials
+
+        for padding in (" ", "\x01", "\x0b"):
+            with self.subTest(padding=repr(padding)):
+                self.assertEqual(
+                    redact_url_credentials(
+                        padding + "http://" + "user" + ":" + "pw" + "@example.com/x"
+                    ),
+                    "http://example.com/x",
+                )
+
+    def test_legacy_db_network_path_userinfo_scrubbed_on_open(self) -> None:
+        """The one-time legacy scrub must cover parser-recognized schemeless authorities."""
+        creds = "user" + ":" + "pw"
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        db = str(Path(tmp.name) / "t.db")
+        with Store(db) as s:
+            nb = s.create_notebook("x")
+            src = s.add_source(nb.id, "url", "t", "http://h/x", "b" * 64)
+            s.conn.execute(
+                "UPDATE sources SET origin=? WHERE id=?",
+                (f"//{creds}@example.com/x", src.id),
+            )
+            s.conn.execute(
+                "DELETE FROM settings WHERE key='userinfo_origin_scrub_v1'"
+            )
+            s.conn.commit()
+        with Store(db) as s2:
+            row = s2.conn.execute(
+                "SELECT origin FROM sources WHERE id=?", (src.id,)
+            ).fetchone()
+            self.assertEqual(row["origin"], "//example.com/x")
+            exported = json.dumps(s2.export_notebook(nb.id), ensure_ascii=False)
+            self.assertNotIn(creds, exported)
+
+    def test_import_counts_network_path_userinfo_redaction(self) -> None:
+        """The visible import count must match what the sink strips."""
+        from shoin.store import count_userinfo_origins
+
+        creds = "user" + ":" + "pw"
+        doc = {
+            "format": "shoin-nb-tree-v1",
+            "notebook": {"name": "x"},
+            "sources": [
+                {"id": 1, "kind": "url", "title": "a",
+                 "origin": f"//{creds}@example.com/x", "sha256": "x1",
+                 "added_at": "t"},
+            ],
+            "chunks": [], "notes": [],
+            "studio_outputs": [], "messages": [],
+        }
+        self.assertEqual(count_userinfo_origins(doc), 1)
+        with make_store() as s:
+            imp = s.import_notebook(doc)
+            row = s.sources_for_notebook(imp.id)[0]
+            self.assertEqual(row.origin, "imported://example.com/x")
+            self.assertNotIn(creds, row.origin)
 
     def test_cli_add_failure_echo_masks_userinfo(self) -> None:
         """The failure echo reprints the user's input target — README's
