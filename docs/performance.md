@@ -7,6 +7,54 @@ throttled shared VM and are inflated by contention — treat ratios and
 same-process A/B comparisons as the reliable signal, not the raw
 milliseconds.
 
+## Large-notebook vector and hybrid retrieval
+
+At the same three scales, add deterministic dense 768-dimensional fake
+embeddings through `Store.set_embedding`. This runs the full in-process
+cosine scan and the hybrid BM25/vector → RRF → rerank → MMR path at k=8;
+it does not start or contact an embedding service.
+
+```sh
+SHOIN_ACCEL=0 python scripts/benchmark_retrieval.py --embeddings \
+    --chunks 5000 20000 50000 --repeats 3 --profile
+# With the optional Rust extension installed, repeat using SHOIN_ACCEL=1.
+```
+
+The pure-Python 50,000-chunk profile for `令和6年の予算` spent 504 ms
+in cosine scoring out of 607 ms in the vector scan. Hybrid spent 613 ms in
+the vector scan and 560 ms in lexical candidate selection. The native vector
+scan now decodes sequentially, accumulates like the running Python version
+(plain on 3.11, compensated on 3.12), and keeps only the best k scores,
+preserving scan order on ties. The native lexical scan streams SQLite tuples
+instead of holding a notebook-wide list of text and headings. Neither change
+requires the accelerator or changes the pure-Python fallback.
+
+macOS arm64, CPython 3.11.18, SQLite 3.53.1. Medians of three warm searches
+for `令和6年の予算`; the first two columns are separate runs of `ea795b9`:
+
+| Chunks | Path | Pure Python | Previous optional native | Updated optional native |
+|---|---|---:|---:|---:|
+| 5,000 | Vector | 48.36 ms | 11.11 ms | 7.23 ms |
+| 5,000 | Hybrid | 132.76 ms | 85.99 ms | 72.44 ms |
+| 20,000 | Vector | 204.78 ms | 43.72 ms | 28.71 ms |
+| 20,000 | Hybrid | 422.74 ms | 196.46 ms | 157.26 ms |
+| 50,000 | Vector | 540.24 ms | 108.12 ms | 73.34 ms |
+| 50,000 | Hybrid | 1183.97 ms | 410.40 ms | 325.33 ms |
+
+The native hybrid query's traced Python allocation peak fell from **86.1 to
+1.76 MiB** at 50,000 chunks. Vector-only traced peak was 10.8 KiB before and
+after; this does not count the Rust heap, whose vector ranking storage now
+scales with k instead of the number of positive rows. For the other
+50,000-chunk hybrid queries, `免疫` went from 305.55 to 229.45 ms and
+`evacuation generator` from 108.50 to 72.15 ms.
+
+All 18 combinations (three queries, three sizes, both paths) retained their
+expected chunk in the top eight. Updated native fingerprints matched the
+pure-Python baseline exactly for ordered hits, evidence text and provenance,
+cosine and final scores. The old native 3.11 scores could differ in their
+last bits due to applying 3.12 summation on 3.11. Fake embeddings are a
+correctness and performance fixture, not a measure of real model recall.
+
 ## Large-notebook lexical retrieval
 
 Run the offline benchmark from the repository root:

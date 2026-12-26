@@ -15,6 +15,7 @@ Two layers:
 from __future__ import annotations
 
 import os
+import random
 import unittest
 from array import array
 from collections.abc import Iterator
@@ -225,6 +226,24 @@ class TestAccelSearchFallback(unittest.TestCase):
         self.assertEqual(got_bm25, want_bm25)
         self.assertEqual(got_vec, want_vec)
 
+    def test_like_pool_falls_back_after_partial_native_scan(self) -> None:
+        store, nb = _fixture_store()
+        self.addCleanup(store.close)
+        with mock.patch.object(accel, "_ENABLED", False):
+            expected = search.bm25_search(store, nb, "免疫", 8)
+
+        def fail_after_first_row(rows, *args):
+            self.assertIsInstance(next(rows), tuple)
+            raise RuntimeError("native scan failed")
+
+        native = mock.Mock(needle_pool=mock.Mock(side_effect=fail_after_first_row))
+        with (
+            mock.patch.object(accel, "_shoin_accel", native),
+            mock.patch.object(accel, "_ENABLED", True),
+        ):
+            self.assertEqual(search.bm25_search(store, nb, "免疫", 8), expected)
+        native.needle_pool.assert_called_once()
+
 
 @unittest.skipUnless(accel._shoin_accel is not None, "rust accelerator not built")
 class TestAccelNativeDifferential(unittest.TestCase):
@@ -319,6 +338,30 @@ class TestAccelNativeDifferential(unittest.TestCase):
                 native = accel.vector_topk(query, iter(rows), k)
                 self.assertEqual(native, reference(rows, k), f"k={k}")
             self.assertEqual(accel.vector_topk(query, iter([]), 5), [])
+
+    def test_dense_vector_and_hybrid_hits_match_python(self) -> None:
+        rng = random.Random(233)
+        query = [rng.random() - 0.5 for _ in range(768)]
+        store, nb = _fixture_store()
+        self.addCleanup(store.close)
+        source = store.add_source(nb, "txt", "研究記録", "local", "dense")
+        ids = store.add_chunks(
+            source.id,
+            ["免疫の確定結果は陰性です。"] + [f"経過観察の記録 {i}" for i in range(128)],
+            ["研究記録 > 結果"] + ["研究記録 > 経過"] * 128,
+        )
+        store.set_embedding(ids[0], query)
+        for cid in ids[1:]:
+            store.set_embedding(cid, [rng.random() - 0.5 for _ in query])
+
+        with mock.patch.object(accel, "_ENABLED", False):
+            vector = search.vector_search(store, nb, query, 8)
+            hybrid = search.retrieve(store, nb, "免疫", query)
+        with mock.patch.object(accel, "_ENABLED", True):
+            self.assertEqual(search.vector_search(store, nb, query, 8), vector)
+            self.assertEqual(search.retrieve(store, nb, "免疫", query), hybrid)
+        self.assertEqual(vector[0].chunk_id, ids[0])
+        self.assertIn(ids[0], [hit.chunk_id for hit in hybrid])
 
     def test_needle_pool_matches_sql_formula(self) -> None:
         # Reference: the SQL selector's own formula (ASCII-only corpus,

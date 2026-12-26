@@ -7,10 +7,9 @@
 //! ranking order and scores must not change:
 //!
 //! * `vector_topk` mirrors `shoin.search.vector_search`'s scan: embeddings
-//!   are little/native-endian f32 blobs; dot products and norms accumulate
-//!   in f64 with Neumaier compensation, operation-for-operation identical
-//!   to CPython 3.12's built-in `sum()` over floats, so scores are
-//!   bit-identical for finite inputs (the only kind the store admits —
+//!   are native-endian f32 blobs; dot products and norms accumulate in f64
+//!   in interpreter order (plain on Python 3.11, Neumaier from 3.12),
+//!   matching built-in `sum()` for finite inputs (the only kind the store admits —
 //!   non-finite embeddings are rejected at ingest). Degenerate rows keep
 //!   the Python degradations: odd-length blob → skipped, stored norm used
 //!   as-is (NULL → computed), dimension mismatch / zero norm / non-finite
@@ -30,6 +29,7 @@
 //!   as whitespace).
 
 use std::cmp::Ordering;
+use std::collections::BinaryHeap;
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -52,43 +52,81 @@ fn neumaier_sum(values: impl Iterator<Item = f64>) -> f64 {
     sum + c
 }
 
-/// Decode one native-endian f32 from a blob (the store writes
-/// `array("f", vec).tobytes()`, i.e. platform-native f32).
-fn blob_f32(blob: &[u8], i: usize) -> f64 {
-    let b = [
-        blob[i * 4],
-        blob[i * 4 + 1],
-        blob[i * 4 + 2],
-        blob[i * 4 + 3],
-    ];
-    f32::from_ne_bytes(b) as f64
+fn sum_floats<const COMPENSATED: bool>(values: impl Iterator<Item = f64>) -> f64 {
+    if COMPENSATED {
+        neumaier_sum(values)
+    } else {
+        values.sum()
+    }
 }
+
+fn blob_floats(blob: &[u8]) -> impl Iterator<Item = f64> + '_ {
+    blob.chunks_exact(4)
+        .map(|b| f32::from_ne_bytes([b[0], b[1], b[2], b[3]]) as f64)
+}
+
+struct VectorHit {
+    score: f64,
+    order: usize,
+    id: i64,
+}
+
+impl Ord for VectorHit {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // The worst retained hit (lowest score, latest tie) is the heap root.
+        other
+            .score
+            .total_cmp(&self.score)
+            .then(self.order.cmp(&other.order))
+    }
+}
+
+impl PartialOrd for VectorHit {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for VectorHit {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for VectorHit {}
 
 /// Rank embedding rows by cosine similarity against `query`, keeping the
 /// top `k` strictly-positive scores in fetch order on ties.
 ///
 /// `rows` yields `(chunk_id, embedding_blob, stored_norm_or_None)`.
 #[pyfunction]
-fn vector_topk(
-    query: Vec<f64>,
-    rows: &Bound<'_, PyAny>,
-    k: usize,
-) -> PyResult<Vec<(i64, f64)>> {
+fn vector_topk(query: Vec<f64>, rows: &Bound<'_, PyAny>, k: usize) -> PyResult<Vec<(i64, f64)>> {
     if k == 0 {
         return Ok(Vec::new());
     }
-    let qn = neumaier_sum(query.iter().map(|v| v * v)).sqrt();
+    let version = rows.py().version_info();
+    if (version.major, version.minor) >= (3, 12) {
+        rank_vectors::<true>(&query, rows, k)
+    } else {
+        rank_vectors::<false>(&query, rows, k)
+    }
+}
+
+fn rank_vectors<const COMPENSATED: bool>(
+    query: &[f64],
+    rows: &Bound<'_, PyAny>,
+    k: usize,
+) -> PyResult<Vec<(i64, f64)>> {
+    let qn = sum_floats::<COMPENSATED>(query.iter().map(|v| v * v)).sqrt();
     if qn == 0.0 {
         // Python: every score degrades to 0.0 and only score > 0 is kept.
         // (A NaN query norm is *not* caught here: it propagates into NaN
         // scores below, which the finiteness filter drops — same result.)
         return Ok(Vec::new());
     }
-    let mut scored: Vec<(f64, i64)> = Vec::new();
-    for item in rows.iter()? {
-        let item = item?;
-        let id: i64 = item.get_item(0)?.extract()?;
-        let blob: Bound<'_, PyBytes> = item.get_item(1)?.extract()?;
+    let mut best = BinaryHeap::<VectorHit>::new();
+    for (order, item) in rows.iter()?.enumerate() {
+        let (id, blob, stored): (i64, Bound<'_, PyBytes>, Option<f64>) = item?.extract()?;
         let bytes: &[u8] = blob.as_bytes();
         if bytes.len() % 4 != 0 {
             continue; // undecodable blob: the Python scan skips the row
@@ -97,29 +135,32 @@ fn vector_topk(
         if dim != query.len() {
             continue; // dimension mismatch scores 0.0 in Python → excluded
         }
-        let stored: Option<f64> = item.get_item(2)?.extract()?;
         let vn = match stored {
             Some(v) => v,
-            None => neumaier_sum((0..dim).map(|i| {
-                let v = blob_f32(bytes, i);
-                v * v
-            }))
-            .sqrt(),
+            None => sum_floats::<COMPENSATED>(blob_floats(bytes).map(|v| v * v)).sqrt(),
         };
         if vn == 0.0 {
             continue; // zero norm scores 0.0 in Python → excluded
         }
-        let dot = neumaier_sum((0..dim).map(|i| query[i] * blob_f32(bytes, i)));
+        let dot =
+            sum_floats::<COMPENSATED>(query.iter().zip(blob_floats(bytes)).map(|(q, v)| q * v));
         let score = dot / (qn * vn);
         if score.is_finite() && score > 0.0 {
-            scored.push((score, id));
+            let hit = VectorHit { score, order, id };
+            if best.len() < k {
+                best.push(hit);
+            } else if let Some(mut worst) = best.peek_mut() {
+                if hit < *worst {
+                    *worst = hit;
+                }
+            }
         }
     }
-    // Stable sort: ties keep fetch order, matching heapq.nlargest's
-    // documented equivalence with sorted(..., reverse=True)[:k].
-    scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(Ordering::Equal));
-    scored.truncate(k);
-    Ok(scored.into_iter().map(|(s, id)| (id, s)).collect())
+    Ok(best
+        .into_sorted_vec()
+        .into_iter()
+        .map(|h| (h.id, h.score))
+        .collect())
 }
 
 /// ASCII-only lowercase, byte-wise — SQLite `LOWER()` semantics (SQLite
