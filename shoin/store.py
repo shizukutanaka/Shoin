@@ -3285,6 +3285,20 @@ class Store:
         ).fetchone()
         return int(row["n"])
 
+    def source_chunks_match(self, source_id: int, texts: list[str], contexts: list[str]) -> bool:
+        """Compare the ordered live text and context without collecting SQLite rows."""
+        rows = self.conn.execute(
+            "SELECT text, context FROM chunks WHERE source_id=? ORDER BY seq", (source_id,),
+        )
+        try:
+            for text, context in zip(texts, contexts, strict=True):
+                row = rows.fetchone()
+                if row is None or row["text"] != text or row["context"] != context:
+                    return False
+            return rows.fetchone() is None
+        finally:
+            rows.close()
+
     def source_revision_rows(
         self, source_id: int, rev: int, *, limit: int, offset: int
     ) -> list[tuple[int, int, str]]:
