@@ -475,6 +475,8 @@ _SYNONYM_GROUPS: tuple[tuple[str, ...], ...] = (
     ("連絡先", "contact details", "contact number"),
     ("閲覧室", "reading room"), ("返却箱", "return box"),
     ("清掃", "cleaning"), ("授乳室", "nursing room"),
+    ("シャトル", "shuttle"), ("利用証", "library card"),
+    ("案内冊子", "guide"),
 )
 
 
@@ -2247,21 +2249,36 @@ def suggest_corrections(
 
 
 _HIRAGANA_TO_SPACE = dict.fromkeys(range(0x3041, 0x3097), " ")
+_KATAKANA_RUN_RE = re.compile(r"[ァ-ヺー]+")
+_MIXED_JA_SYNONYMS = tuple(
+    key for key in _SYNONYMS if is_cjk(key[0]) and key.translate(_HIRAGANA_TO_SPACE) != key
+)
+_JA_PARTICLES = ("は", "が", "を", "の", "に", "で", "へ", "と", "も", "から", "まで")
 
 
 def _embedded_synonyms(term: str) -> list[str]:
-    """Look up intact non-hiragana runs inside an unspaced Japanese term.
+    """Look up intact runs and particle-delimited terms in unspaced Japanese.
 
     This is not a word segmenter: hiragana often surrounds key terms in
     questions, but a shorter dictionary key inside a longer compound is
-    not evidence of the same meaning. Keep the original term and grams.
+    not evidence of the same meaning. A script boundary can end a katakana
+    loanword; words containing hiragana must match an entire dictionary key
+    and end at a particle or term boundary. Keep the original term and grams.
     """
     if not is_cjk(term[0]):
         return []
     runs = term.translate(_HIRAGANA_TO_SPACE)
-    if runs == term:
-        return []
-    return [v for run in runs.split() for v in _SYNONYMS.get(run, ())]
+    keys = runs.split() if runs != term else []
+    keys.extend(_KATAKANA_RUN_RE.findall(term))
+    for key in _MIXED_JA_SYNONYMS:
+        before, match, after = term.partition(key)
+        if not match or term == key:
+            continue
+        if (not before or before.endswith(_JA_PARTICLES)) and (
+            not after or after.startswith(_JA_PARTICLES)
+        ):
+            keys.append(key)
+    return list(dict.fromkeys(v for key in keys if key != term for v in _SYNONYMS.get(key, ())))
 
 
 _SYNONYM_PHRASES = frozenset(term for term in _SYNONYMS if " " in term)
@@ -2269,7 +2286,7 @@ _MAX_SYNONYM_WORDS = max((len(term.split()) for term in _SYNONYM_PHRASES), defau
 
 
 def _synonym_phrases(query: str) -> list[str]:
-    """Recognize dictionary phrases without treating their component words as synonyms."""
+    """Recognize whole dictionary phrases, including inflections of the final word."""
     recent: list[str] = []
     found: dict[str, None] = {}
     end = 0
@@ -2279,9 +2296,12 @@ def _synonym_phrases(query: str) -> list[str]:
         recent.append(word[0].casefold())
         if len(recent) > _MAX_SYNONYM_WORDS:
             recent.pop(0)
+        heads = (recent[-1], *_stem_variants(recent[-1])) if len(recent) > 1 else ()
         for size in range(2, len(recent) + 1):
-            phrase = " ".join(recent[-size:])
-            if phrase in _SYNONYM_PHRASES:
-                found[phrase] = None
+            prefix = " ".join(recent[-size:-1])
+            for head in heads:
+                phrase = f"{prefix} {head}"
+                if phrase in _SYNONYM_PHRASES:
+                    found[phrase] = None
         end = word.end()
     return list(found)

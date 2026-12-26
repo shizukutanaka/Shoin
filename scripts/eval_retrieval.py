@@ -54,7 +54,8 @@ def evaluate(fixtures: Path) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     sets = {"dev": FIXTURES, "heldout": FIXTURES / "heldout",
-            "crosslingual": FIXTURES / "crosslingual", "compound": FIXTURES / "compound"}
+            "crosslingual": FIXTURES / "crosslingual", "compound": FIXTURES / "compound",
+            "transfer": FIXTURES / "transfer"}
     parser.add_argument("--set", choices=(*sets, "all"), default="dev")
     selected = parser.parse_args().set
     for label, fixtures in sets.items():

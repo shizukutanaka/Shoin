@@ -337,6 +337,47 @@ controls also ran faster, so the standalone decrease is not attributed
 to the patch. These synthetic cases informed the change and do not
 establish accuracy or latency on unseen notebooks.
 
+### Bilingual matching at word boundaries
+
+```sh
+PYTHONPATH=. python scripts/eval_retrieval.py --set all
+PYTHONPATH=. python scripts/eval_retrieval.py --set transfer
+```
+
+The ten transfer questions (five in each direction) and their evidence
+were committed in `4b50702` before the baseline run on `508638f`.
+
+| BM25 set | All-evidence Recall@8 | Per-part Recall@8 | MRR@8 |
+|---|---:|---:|---:|
+| Development (19) | 1.0000 → 1.0000 | 1.0000 → 1.0000 | 0.9737 → 0.9737 |
+| Earlier held-out (44) | 1.0000 → 1.0000 | 1.0000 → 1.0000 | 0.9659 → 0.9659 |
+| Cross-language (16) | 0.8125 → 1.0000 | 0.8125 → 1.0000 | 0.6250 → 0.8125 |
+| Compound (32) | 0.9688 → 1.0000 | 0.9844 → 1.0000 | 0.9844 → 0.9844 |
+| Transfer JA→EN (5) | 0.4000 → 1.0000 | 0.4000 → 1.0000 | 0.4000 → 0.9000 |
+| Transfer EN→JA (5) | 0.6000 → 1.0000 | 0.6000 → 1.0000 | 0.3400 → 0.7000 |
+
+The old hiragana split broke the existing 忘れ物 entry; the query had no
+English bridge. The large-print booklet query also lacked one. For the
+library card, the Japanese evidence was in the baseline candidate pool
+but outside the final eight. In the remaining compound miss, replacing
+シャトル便 with “harbor shuttle” put the English passage back into the
+final eight. The new matcher preserves dictionary keys containing
+hiragana at particle boundaries, looks up whole katakana runs within
+mixed-script compounds, and recognizes existing English phrases when
+their final word is inflected (e.g. “parking lots”). Three vocabulary
+pairs cover shuttle, library card, and guide booklet without adding
+whole question paraphrases. Previously retrieved evidence did not move
+down. This remains dictionary-based, not arbitrary translation; the
+small transfer set does not establish accuracy on real-world notebooks.
+
+At 50,000 synthetic chunks, 11 alternating runs on the same notebook
+gave these baseline → updated medians: 434.46 → 445.48 ms (fiscal year),
+136.32 → 138.03 ms (short Japanese), 174.44 → 172.00 ms (English),
+and 498.62 → 506.05 ms (compound). All controls kept their labeled
+evidence. A separate lost-property query in the same notebook went
+from a miss in 241.37 ms to a hit in 0.88 ms, where the new English
+bridge avoids the broad fallback scan on this corpus.
+
 ## Large local sources: ingest, indexing, and re-extraction
 
 ```sh
