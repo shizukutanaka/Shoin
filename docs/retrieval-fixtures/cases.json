@@ -1,0 +1,21 @@
+[
+  ["paraphrase", "Where do couriers check in before they unload?", [["service", "Couriers sign in with the gate attendant"]]],
+  ["paraphrase", "退館した後に防火扉の確認結果をどこに書く？", [["operations", "青い記録簿に記入"]]],
+  ["synonym", "発電機の費用はいくら？", [["operations", "レンタルコストは一日あたり八千円"]]],
+  ["synonym", "記録のバックアップは何日間残る？", [["service", "backup is retained for 45 days"]]],
+  ["synonym", "認証に何が必要ですか？", [["operations", "authentication requires a physical badge and a six-digit PIN"]]],
+  ["synonym", "会議はいつ行われますか？", [["records", "ミーティングは第三水曜日"]]],
+  ["synonym", "障害の記録はどこに残す？", [["service", "incident log in the red binder"]]],
+  ["synonym", "authentication badge PIN", [["operations", "authentication requires a physical badge"]]],
+  ["synonym", "outage log", [["service", "incident log in the red binder"]]],
+  ["variants", "がす 検知器", [["operations", "ｶﾞｽ検知器は毎月第一月曜"]]],
+  ["variants", "ＢＡＣＫＵＰ vault", [["service", "backup is retained for 45 days"]]],
+  ["variants", "旧字: 臨時發電機", [["operations", "臨時発電機のレンタルコスト"]]],
+  ["numbers-dates", "2024年の予算 漏水", [["operations", "屋上の漏水調査に三十二万円"]]],
+  ["numbers-dates", "What expires at midnight on Sunday?", [["service", "weekend pass expires at midnight on Sunday"]]],
+  ["numbers-dates", "三十二万円は何に計上された？", [["operations", "漏水調査に三十二万円"]]],
+  ["negation", "loading dock -legacy", [["service", "loading dock opens at 06:30"]]],
+  ["negation", "Which pass does not open the server room?", [["service", "does not open the server room"]]],
+  ["multi-source", "generator rental cost and dispatch depot", [["operations", "レンタルコストは一日あたり八千円"], ["service", "generator is dispatched from the north depot"]]],
+  ["multi-source", "停電の一次連絡先と outage log の保管場所は？", [["operations", "停電時の一次連絡先は防災センター"], ["service", "incident log in the red binder"]]]
+]

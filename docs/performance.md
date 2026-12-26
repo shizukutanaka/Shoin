@@ -7,6 +7,42 @@ throttled shared VM and are inflated by contention — treat ratios and
 same-process A/B comparisons as the reliable signal, not the raw
 milliseconds.
 
+## Offline retrieval evidence quality
+
+```sh
+SHOIN_ACCEL=0 PYTHONPATH=. python scripts/eval_retrieval.py
+```
+
+The [fixture corpus](retrieval-fixtures/) contains three fictional Japanese
+and English handover documents and 19 labeled queries. The script ingests
+the documents normally, then runs the BM25-only retrieval pipeline (including
+lexical reranking and diversity), with no LLM, embeddings, or network.
+Unlike the built-in source-level `shoin eval`, it scores the exact chunks
+containing the labeled excerpts: finding another passage in the same
+document does not count. Recall@8 is the mean fraction of expected passages
+found per query; MRR@8 is the mean reciprocal rank of the first expected
+passage, with zero for a miss.
+
+| Query class | Cases | Recall@8 before → after | MRR@8 before → after |
+|---|---:|---:|---:|
+| Paraphrase | 2 | 1.0000 → 1.0000 | 1.0000 → 1.0000 |
+| Synonym | 7 | 0.7143 → 1.0000 | 0.7143 → 0.9286 |
+| Script/width variants | 3 | 1.0000 → 1.0000 | 1.0000 → 1.0000 |
+| Numbers/dates | 3 | 1.0000 → 1.0000 | 1.0000 → 1.0000 |
+| Negation | 2 | 1.0000 → 1.0000 | 0.7500 → 0.7500 |
+| Multiple sources | 2 | 1.0000 → 1.0000 | 1.0000 → 1.0000 |
+| **Overall** | **19** | **0.8947 → 1.0000** | **0.8684 → 0.9474** |
+
+The two misses on `ad63696` were unspaced Japanese questions whose
+dictionary terms were attached to surrounding text. For example,
+`記録のバックアップは何日間残る？` did not retrieve the English retention
+passage. The new path checks complete runs separated by hiragana against
+the existing synonym table, adds the matching synonyms for retrieval and
+reranking, and retains the original term and its grams. The retention
+passage is now first; the incident-log passage is second for
+`障害の記録はどこに残す？`. No other labeled ranks changed. This is a small
+regression corpus used to develop the fix, not a held-out accuracy benchmark.
+
 ## Large local sources: ingest, indexing, and re-extraction
 
 ```sh
