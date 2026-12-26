@@ -53,6 +53,7 @@ from .pipeline import (
     refresh_all_sources,
     refresh_source,
     reindex_notebook,
+    relink_source,
     rename_source,
 )
 from .qa import (
@@ -216,6 +217,7 @@ _STRINGS: dict[str, dict[str, str]] = {
         ),
         "src.deleted": "ソース削除完了",
         "src.renamed": "改名完了: [{id}] {title}",
+        "src.relinked": "元ファイルのパスを変更: [{id}] {path}",
         "src.refreshed": "✓ {title}: {chunks} chunks ({embedded} embedded)",
         "src.pages_failed": "⚠ {n} ページのテキスト抽出に失敗（索引は不完全です）",
         "src.refresh_all.done": (
@@ -398,6 +400,7 @@ _STRINGS: dict[str, dict[str, str]] = {
         "src.diff.none": "保存済みの旧版がありません。",
         "src.diff.empty": "追加・削除された箇所はありません。",
         "help.source.missing": "指定フォルダ内で元ファイルが見つからないソースを表示 (変更なし)",
+        "help.source.relink": "移動した元ファイルのパスを変更 (索引は変更しない)",
         "help.source.weight": "検索重みの設定 (1.0=標準・>1優遇・<1降格・0で下位固定)",
         "help.source.meta": (
             "ソースメタデータ (author=… year=…; 引数なしで表示・--clearで消去)"
@@ -551,6 +554,7 @@ _STRINGS: dict[str, dict[str, str]] = {
         ),
         "src.deleted": "Source deleted",
         "src.renamed": "Renamed: [{id}] {title}",
+        "src.relinked": "Original file path updated: [{id}] {path}",
         "src.refreshed": "✓ {title}: {chunks} chunks ({embedded} embedded)",
         "src.pages_failed": "⚠ {n} page(s) could not be extracted — the index is incomplete",
         "src.refresh_all.done": (
@@ -730,6 +734,7 @@ _STRINGS: dict[str, dict[str, str]] = {
         "src.diff.none": "No previous revision saved.",
         "src.diff.empty": "No passages added or removed.",
         "help.source.missing": "List missing original files under a folder (read-only)",
+        "help.source.relink": "Reconnect a moved original without changing the index",
         "help.source.weight": (
             "Set search weight (1.0=standard, >1 boosts, <1 demotes, 0 pins to the bottom)"
         ),
@@ -897,6 +902,9 @@ def _build_parser() -> argparse.ArgumentParser:
     src_missing = srcsub.add_parser("missing", help=_t("help.source.missing"))
     src_missing.add_argument("notebook_id", type=int)
     src_missing.add_argument("directory")
+    src_relink = srcsub.add_parser("relink", help=_t("help.source.relink"))
+    src_relink.add_argument("source_id", type=int)
+    src_relink.add_argument("path")
     src_w = srcsub.add_parser(
         "weight", help=_t("help.source.weight")
     )
@@ -2322,6 +2330,10 @@ def _cmd_source(store: Store, llm: ChatBackend, args: argparse.Namespace) -> int
         # the v0.2.93/94 fix applied to this endpoint's Web API siblings.
         printed_title = str(args.title).strip()[:MAX_TITLE_LEN]
         print(_t("src.renamed", id=str(src.id), title=_one_line(printed_title)))
+    elif action == "relink":
+        source_id = int(args.source_id)
+        origin = relink_source(store, source_id, str(args.path))
+        print(_t("src.relinked", id=str(source_id), path=_one_line(origin)))
     elif action == "refresh":
         result = refresh_source(store, int(args.source_id), llm, reextract=args.reextract)
         print(

@@ -2532,6 +2532,22 @@ class Store:
             ) from e
         return Source(int(cur.lastrowid or 0), notebook_id, kind, title, origin, sha256, ts)
 
+    def relink_source(self, source: Source, origin: str) -> None:
+        if len(origin) > MAX_BODY_LEN:
+            raise StoreError(
+                "VALIDATION_FIELD_FORMAT_INVALID", f"origin too long (max {MAX_BODY_LEN} chars)",
+            )
+        _utf8(origin, "origin")
+        with self.conn:
+            self.conn.execute("BEGIN IMMEDIATE")
+            if self.get_source(source.id) != source:
+                raise StoreError(
+                    "VALIDATION_FIELD_FORMAT_INVALID", "source changed during relink; retry",
+                )
+            if origin != source.origin:
+                self.conn.execute("UPDATE sources SET origin=? WHERE id=?", (origin, source.id))
+                self.touch_notebook(source.notebook_id)
+
     def update_source_title(self, source_id: int, title: str, origin: str) -> None:
         title = title.strip()[:MAX_TITLE_LEN]
         if not title:

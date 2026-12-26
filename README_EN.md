@@ -84,6 +84,10 @@ The Web UI has three panes: left = sources, center = chat, right = Studio and no
 Studio mind maps display a diagram when the generated list has a valid hierarchy. The original text and clickable citations stay below the diagram.
 
 `source missing` checks original paths under the selected folder without changing the index.
+If you moved an original file, run `shoin source relink <source_id> <new_path>`.
+Shoin checks that the file is byte-identical and in the same format, then updates
+only the path. Existing citations, index edits, and revision history are preserved,
+and future `source refresh` commands read the new path.
 Check that any external drive is connected before moving an unwanted source to trash with
 `shoin source delete <source_id>`. To undo, find its trash ID with `shoin trash list` and run
 `shoin trash restore <trash_id>`.

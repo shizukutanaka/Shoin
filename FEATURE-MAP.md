@@ -167,6 +167,7 @@
 | `shoin source diff SOURCE_ID [--from-rev N]` | `_cmd_source()` | 保存済み版間の追加/削除 passage を表示 |
 | `shoin source refresh-all NB` | `_cmd_source()` → `pipeline.refresh_all_sources()` | refreshable source を一括更新し、件数を status 別に表示 |
 | `shoin source missing NB DIRECTORY` | `_cmd_source()` → `_list_missing_sources()` | 指定配下の file source で元ファイルが消えたものを列挙 |
+| `shoin source relink SOURCE_ID PATH` | `_cmd_source()` → `pipeline.relink_source()` | 元ファイルと同じ内容・形式ならパスだけを変更し、索引と版履歴を維持 |
 | `shoin source weight SOURCE_ID WEIGHT` | `_cmd_source()` → `Store.update_source_weight()` | source retrieval weight（0〜8）を設定 |
 | `shoin source meta SOURCE_ID [key=value ...] [--clear]` | `_cmd_source()` → `Store.update_source_meta()` | citation metadata の表示/merge/clear（4KiB JSON 上限） |
 | `shoin chunk edit CHUNK_ID TEXT` | `_cmd_chunk()` → `Store.update_chunk_text()` | chunk 本文を修正。embedding はクリアされ reindex 対象になる |

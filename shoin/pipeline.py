@@ -21,7 +21,7 @@ from .config import (
     embed_batch,
     is_http_url,
 )
-from .ingest import Extracted, IngestError, extract_file, extract_url
+from .ingest import Extracted, IngestError, extract_file, extract_url, local_file_fingerprint
 from .llm import LLMError
 from .log import emit
 from .qa import ChatBackend
@@ -367,6 +367,22 @@ def rename_source(
         store, llm or _NoEmbed(), chunk_ids, texts,
         expected_texts=[r[2] for r in rows],
     )
+
+
+def relink_source(store: Store, source_id: int, path: str) -> str:
+    src = store.get_source(source_id)
+    if src.kind == "url" or is_http_url(src.origin):
+        raise StoreError(
+            "VALIDATION_FIELD_FORMAT_INVALID", "relink requires a local file source",
+        )
+    origin, kind, digest = local_file_fingerprint(path)
+    if kind != src.kind or digest != src.sha256:
+        raise StoreError(
+            "VALIDATION_FIELD_FORMAT_INVALID",
+            "the new path must point to a byte-identical original of the same file format",
+        )
+    store.relink_source(src, origin)
+    return origin
 
 
 def refresh_source(
