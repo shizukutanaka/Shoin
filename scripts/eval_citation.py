@@ -1,0 +1,43 @@
+"""Measure answer-level precision and recall of offline citation report checks."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from shoin.citation import make_report
+
+FIXTURES = Path(__file__).resolve().parents[1] / "docs" / "citation-fixtures"
+CHECKS = (
+    "confirmed", "misattributed", "quote_mismatch", "numeric_mismatch",
+    "unit_mismatch", "negation_mismatch", "uncited_supported",
+    "uncited_unsupported", "self_contradiction",
+)
+
+
+def main() -> None:
+    cases = json.loads((FIXTURES / "cases.json").read_text(encoding="utf-8"))
+    sources = {path.stem: path.read_text(encoding="utf-8") for path in FIXTURES.glob("*.txt")}
+    counts = {check: [0, 0, 0] for check in CHECKS}
+    for label, names, answer, expected_labels in cases:
+        expected = set(expected_labels)
+        if not expected <= counts.keys():
+            raise ValueError(f"{label}: unknown expected checks {expected - counts.keys()}")
+        report = make_report(answer, names, source_bodies=[sources[name] for name in names])
+        actual = {check for check in CHECKS if report.get(check)}
+        if set(report.get("uncited", [])) - set(report.get("uncited_supported", [])):
+            actual.add("uncited_unsupported")
+        for idx, outcomes in enumerate((expected & actual, actual - expected, expected - actual)):
+            for check in outcomes:
+                counts[check][idx] += 1
+        if expected != actual:
+            print(f"{label}: unexpected={sorted(actual - expected)} missed={sorted(expected - actual)}")
+    print(f"answers={len(cases)}")
+    for check, (tp, fp, fn) in counts.items():
+        precision = f"{tp / (tp + fp):.4f}" if tp + fp else "n/a"
+        recall = f"{tp / (tp + fn):.4f}" if tp + fn else "n/a"
+        print(f"{check:20} TP={tp:2} FP={fp:2} FN={fn:2} precision={precision:6} recall={recall}")
+
+
+if __name__ == "__main__":
+    main()

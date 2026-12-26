@@ -12527,6 +12527,60 @@ class TestUncitedSentences(unittest.TestCase):
         # Both stay in `uncited` — the split annotates, it does not remove.
         self.assertEqual(len(report["uncited"]), 2)
 
+    def test_uncited_full_sentences_allow_light_wording_and_verbatim_quotes(self) -> None:
+        from shoin.citation import make_report
+
+        for answer, evidence in (
+            (
+                "The archive doesn't accept cash payments.",
+                "The archive does not accept cash payments.",
+            ),
+            (
+                "In March the reading room was open on weekends.",
+                "In March, the reading room was open on weekends.",
+            ),
+            (
+                "携帯照明の返却場所は受付だった。",
+                "携帯照明の返却場所は受付でした。",
+            ),
+            (
+                "“The east stairwell is closed on Sundays.”",
+                "The east stairwell is closed on Sundays.",
+            ),
+            (
+                "「児童室の窓は北側にあります」。",
+                "児童室の窓は北側にあります。",
+            ),
+        ):
+            with self.subTest(answer=answer):
+                report = make_report(answer, ["Other", "Source"], source_bodies=["", evidence])
+                self.assertEqual(report["uncited"], [answer])
+                self.assertEqual(report["uncited_supported"], [answer])
+                self.assertEqual(report["uncited_supported_source"], {answer: "S2"})
+
+    def test_uncited_light_wording_does_not_excuse_changed_claims_or_quotes(self) -> None:
+        from shoin.citation import make_report
+
+        for answer, evidence in (
+            ("The archive doesn't accept cash payments.", "The archive accepts cash payments."),
+            (
+                "携帯照明の返却場所は倉庫だった。",
+                "携帯照明の返却場所は受付でした。",
+            ),
+            (
+                "“The archive doesn't accept cash payments.”",
+                "The archive does not accept cash payments.",
+            ),
+            (
+                "「児童室の窓は北側にあります」。",
+                "児童室の窓は南側にあります。",
+            ),
+        ):
+            with self.subTest(answer=answer):
+                report = make_report(answer, ["Source"], source_bodies=[evidence])
+                self.assertEqual(report["uncited"], [answer])
+                self.assertNotIn("uncited_supported", report)
+
     def test_report_does_not_confirm_overlapping_but_changed_claims(self) -> None:
         from shoin.citation import make_report
 

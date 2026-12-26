@@ -2173,7 +2173,13 @@ def make_report(
         uncited = uncited_sentences(text)
         if uncited:
             report["uncited"] = uncited
-            bodies = [_evidence_text(b) for b in source_bodies or []]
+            evidence = source_bodies or []
+            bodies = [_evidence_text(b) for b in evidence]
+            quote_bodies = [" ".join(_match_fold(b).split()) for b in evidence]
+            light_sentences = [
+                {_light_wording(_evidence_text(s)) for s in _sentence_parts(b)}
+                for b in evidence
+            ]
             supported: list[str] = []
             supported_src: dict[str, str] = {}
             for s in uncited:
@@ -2184,6 +2190,22 @@ def make_report(
                 match = next(
                     (i for i, body in enumerate(bodies) if _contains_wording(wording, body)), None
                 )
+                if match is None and wording:
+                    quote = _QUOTE_RE.fullmatch(wording)
+                    if quote is not None:
+                        payload = next(g for g in quote.groups() if g is not None)
+                        if not _is_numeric_answer(payload.strip()):
+                            match = next(
+                                (i for i, body in enumerate(quote_bodies)
+                                 if _contains_wording(payload, body)), None
+                            )
+                    else:
+                        light = _light_wording(wording)
+                        match = next(
+                            (i for i, sentences in enumerate(light_sentences)
+                             if light in sentences),
+                            None,
+                        )
                 if match is not None:
                     supported.append(s)
                     # Name the best-matching source so the fix is "add [S#]",
