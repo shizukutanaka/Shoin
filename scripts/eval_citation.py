@@ -17,7 +17,10 @@ CHECKS = (
 
 
 def main() -> None:
-    suites = {"cases": CHECKS, "numeric": ("numeric_mismatch",), "units": ("unit_mismatch",)}
+    suites = {
+        "cases": CHECKS, "numeric": ("numeric_mismatch",), "units": ("unit_mismatch",),
+        "contradictions": ("self_contradiction",),
+    }
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--suite", choices=tuple(suites), default="cases")
     args = parser.parse_args()
@@ -25,11 +28,14 @@ def main() -> None:
     sources = {path.stem: path.read_text(encoding="utf-8") for path in FIXTURES.glob("*.txt")}
     checks = suites[args.suite]
     counts = {check: [0, 0, 0] for check in checks}
-    for label, names, answer, expected_labels in cases:
+    for label, names, answer, expected_labels, *prior in cases:
         expected = set(expected_labels)
         if not expected <= counts.keys():
             raise ValueError(f"{label}: unknown expected checks {expected - counts.keys()}")
-        report = make_report(answer, names, source_bodies=[sources[name] for name in names])
+        report = make_report(
+            answer, names, source_bodies=[sources[name] for name in names],
+            history=prior[0] if prior else "",
+        )
         actual = {check for check in checks if report.get(check)}
         if "uncited_unsupported" in counts and (
             set(report.get("uncited", [])) - set(report.get("uncited_supported", []))

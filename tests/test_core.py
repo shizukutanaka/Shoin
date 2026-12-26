@@ -11998,6 +11998,39 @@ class TestSelfContradictions(unittest.TestCase):
         text = "1. 治療の効果はある。\n2. 治療の効果はない。"
         self.assertEqual(len(self_contradictions(text)), 1)
 
+    def test_english_do_support_flags_the_later_claim(self) -> None:
+        from shoin.citation import make_report
+
+        for earlier, later in (
+            ("The office copies IDs.", "The office does not copy IDs."),
+            ("The kitchen washes trays.", "The kitchen doesn’t wash trays."),
+            (
+                "The library didn't close its east entrance.",
+                "The library closed its east entrance.",
+            ),
+            ("The guides posted the notice.", "The guides did not post the notice."),
+        ):
+            with self.subTest(earlier=earlier, later=later):
+                answer = make_report(f"{earlier} {later}", [])
+                turn = make_report(later, [], history=earlier)
+                self.assertEqual(answer.get("self_contradiction"), [later])
+                self.assertEqual(turn.get("self_contradiction"), [later])
+
+    def test_english_do_support_preserves_scope_and_ignores_quoted_views(self) -> None:
+        from shoin.citation import self_contradictions
+
+        for earlier, later in (
+            ("The west branch accepts cash.", "The east branch does not accept cash."),
+            ("The library closes the side door.", "The library did not close the side door."),
+            ("In summer, staff carry keys.", "In winter, staff do not carry keys."),
+            ("The library opens on Sundays.", "The library does not only open on Sundays."),
+            ("“Night staff use the annex.”", "“Night staff do not use the annex.”"),
+            ("「新棟は安全だ。」", "「新棟は危険だ。」"),
+        ):
+            with self.subTest(earlier=earlier, later=later):
+                self.assertEqual(self_contradictions(f"{earlier}\n{later}"), [])
+                self.assertEqual(self_contradictions(later, history=earlier), [])
+
     def test_report_records_self_contradiction(self) -> None:
         from shoin.citation import make_report
 
@@ -22536,7 +22569,7 @@ _DYNAMIC_COMPILE_CATALOG = {
     "chunk.py:214",
     "citation.py:673", "citation.py:677", "citation.py:689",
     "citation.py:690", "citation.py:727", "citation.py:740",
-    "citation.py:1157", "citation.py:1599", "citation.py:1840",
+    "citation.py:1157", "citation.py:1599", "citation.py:1877",
     "qa.py:288",  # Escaped query spelling variants with fixed word boundaries.
     # +2 by the v0.2.750 import block (accel / sqlite3).
     "search.py:79",
@@ -28638,7 +28671,7 @@ class TestResidualGuards(unittest.TestCase):
         baseline: dict[str, list[int]] = {
             # +1 by the v0.2.750 accel import in chunk.py (212 -> 213).
             "chunk.py": [214],
-            "citation.py": [673, 677, 689, 690, 740, 1157, 1599, 1840],
+            "citation.py": [673, 677, 689, 690, 740, 1157, 1599, 1877],
             # +1: _CJK_RUN_RE interpolates _CJK_WORD_NEG_CLASS, a module
             # constant character class — same static-constant category as
             # the other sites (v0.2.650 suggestion oracle). Both search.py
