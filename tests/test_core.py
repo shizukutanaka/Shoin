@@ -20130,6 +20130,50 @@ class TestCLINoteSourceParity(unittest.TestCase):
         finally:
             os.unlink(db_file)
 
+    def test_note_edit_preserves_identity_and_updates_export(self) -> None:
+        import io
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+
+        from shoin.cli import main
+
+        with TemporaryDirectory() as tmp:
+            db = str(Path(tmp) / "notebooks.db")
+            with Store(db) as store:
+                nb = store.create_notebook("現場メモ")
+                note_id = store.add_note(nb.id, "当番連絡", "夜間受付は管理課です。")
+                created_at = store.list_notes(nb.id)[0]["created_at"]
+            args = ["--db", db]
+            edit = [*args, "note", "edit"]
+            body = "夜間受付は守衛室です。\n内線は317です。"
+            out = io.StringIO()
+            with patch("sys.stdout", out):
+                self.assertEqual(main([*edit, str(note_id), " 夜間の連絡先 ", body]), 0)
+            self.assertIn(f"[{note_id}] 夜間の連絡先", out.getvalue())
+
+            for target, title, error in (
+                (note_id, "  ", "VALIDATION_REQUIRED_FIELD_MISSING"),
+                (note_id + 1, "別のメモ", "NOTE_NOT_FOUND"),
+            ):
+                err = io.StringIO()
+                with patch("sys.stderr", err):
+                    self.assertEqual(main([*edit, str(target), title, "置換しない"]), 1)
+                self.assertIn(error, err.getvalue())
+
+            with Store(db) as store:
+                [note] = store.list_notes(nb.id)
+                self.assertEqual(note["id"], note_id)
+                self.assertEqual(note["created_at"], created_at)
+                self.assertEqual(note["title"], "夜間の連絡先")
+                self.assertEqual(note["body"], body)
+                self.assertEqual(store.trash_list(), [])
+            out = io.StringIO()
+            with patch("sys.stdout", out):
+                self.assertEqual(main([*args, "export", str(nb.id)]), 0)
+            self.assertIn("夜間の連絡先", out.getvalue())
+            self.assertIn(body, out.getvalue())
+            self.assertNotIn("夜間受付は管理課です。", out.getvalue())
+
     def test_note_list_empty_notebook_prints_hint(self) -> None:
         import io
         import os
@@ -26746,7 +26790,8 @@ class TestResidualGuards(unittest.TestCase):
                 # Saved-question array, question and uniqueness checks
                 # use the same NOTEBOOK_IMPORT_INVALID boundary.
                 "ValueError", "ValueError", "ValueError",
-            ] + ["StoreError"] * 111,  # +2: relink origin bounds and stale snapshot
+            ] + ["StoreError"] * 112,  # +1: note edit's missing-note guard
+                                      # +2: relink origin bounds and stale snapshot
                                       # +3: set_embedding non-real/unpackable/non-finite guards
                                       # +4: saved-question validation and scoped lookup/delete
                                       # +1: missing historical revision
