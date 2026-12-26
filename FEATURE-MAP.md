@@ -146,7 +146,7 @@
 | `shoin add NB TARGET...` | `_cmd_add()` / `_add_target()` | ファイル・URL・フォルダを取込。フォルダは対応拡張子のみ再帰的に同期 |
 | `shoin watch NB DIRECTORY [--once]` | `_cmd_watch()` | フォルダ差分を polling 監視して追加/更新。`--once` は1回走査 |
 | `shoin ask NB QUESTION [-k N] [--source ID]...` | `_cmd_ask()` → `qa.ask()` | 引用付き質問応答。`--source` で retrieval をソース限定 |
-| `shoin search QUESTION [-k N]` | `_cmd_search()` | notebook 横断の retrieval-only 検索。0件時は `suggest_corrections()` |
+| `shoin search QUESTION [--notebook ID] [-k N]` | `_cmd_search()` | retrieval-only 検索。既定は notebook 横断。指定時は本文検索と0件時の候補語をその notebook に限定 |
 | `shoin studio NB KIND` | `_cmd_studio()` → `studio.generate()` | `briefing` / `study_guide` / `faq` / `timeline` / `mindmap` を生成 |
 | `shoin questions NB` | `_cmd_questions()` → `studio.suggest_questions()` | 提案質問を表示 |
 | `shoin saved-questions list NB` | `_cmd_saved_questions()` | 定型質問一覧 |

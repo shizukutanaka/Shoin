@@ -175,6 +175,7 @@ _STRINGS: dict[str, dict[str, str]] = {
         ),
         "eval.header": "検索精度 (k={k}, {n}件のケース)",
         "search.header": "横断検索結果 ({n}件)",
+        "search.notebook_header": "ノートブック内の検索結果 ({n}件)",
         "search.hit": "  #{rank} [nb{nb_id} {nb}] {src} ({score}): {text}",
         "search.suggest": "もしかして: {terms}",
         "eval.recall": "  recall  : {v}  (期待ソースのうち上位kに現れた割合)",
@@ -431,7 +432,8 @@ _STRINGS: dict[str, dict[str, str]] = {
         "saved.same": "前回と比べて回答本文と引用根拠に変更はありません。",
         "saved.text": "前回から回答本文が変わりました。",
         "saved.evidence": "前回から引用根拠が変わりました。",
-        "help.search": "全ノートブック横断検索",
+        "help.search": "資料の本文を検索",
+        "help.search.notebook": "指定したノートブック内だけを検索",
         "help.eval": "検索精度を測定 (recall/MRR)",
         "help.eval.cases": "JSONファイル (「q」と「sources」の配列)",
         "help.eval.save": "この実行をベースラインJSONとして保存",
@@ -515,6 +517,7 @@ _STRINGS: dict[str, dict[str, str]] = {
         ),
         "eval.header": "Retrieval quality (k={k}, {n} cases)",
         "search.header": "Cross-notebook hits ({n})",
+        "search.notebook_header": "Notebook hits ({n})",
         "search.hit": "  #{rank} [nb{nb_id} {nb}] {src} ({score}): {text}",
         "search.suggest": "Did you mean: {terms}",
         "eval.recall": "  recall  : {v}  (share of expected sources found in top-k)",
@@ -770,7 +773,8 @@ _STRINGS: dict[str, dict[str, str]] = {
         "saved.same": "Answer text and cited evidence are unchanged.",
         "saved.text": "Answer text changed since the previous run.",
         "saved.evidence": "Cited evidence changed since the previous run.",
-        "help.search": "Search across all notebooks",
+        "help.search": "Search source passages",
+        "help.search.notebook": "Search only this notebook",
         "help.eval": "Measure retrieval quality (recall/MRR)",
         "help.eval.cases": "JSON file (an array of \"q\"/\"sources\" entries)",
         "help.eval.save": "Save this run as a baseline JSON",
@@ -983,7 +987,8 @@ def _build_parser() -> argparse.ArgumentParser:
 
     srch = sub.add_parser("search", help=_t("help.search"))
     srch.add_argument("question")
-    srch.add_argument("-k", type=_pos_int, default=TOP_K, help=_t("help.k"))
+    srch.add_argument("--notebook", type=_pos_int, metavar="ID", help=_t("help.search.notebook"))
+    srch.add_argument("-k", type=_pos_int, help=_t("help.ask.k"))
 
     ev = sub.add_parser("eval", help=_t("help.eval"))
     ev.add_argument("notebook_id", type=int)
@@ -2205,9 +2210,7 @@ def _cmd_audio(store: Store, args: argparse.Namespace) -> int:
 
 
 def _cmd_search(store: Store, llm: ChatBackend, args: argparse.Namespace) -> int:
-    """Cross-notebook retrieval (v0.2.649): the same pipeline ask() runs, with
-    notebook_id=None — every source in the DB is a candidate and each hit is
-    prefixed by its owning notebook so the user can route back to `ask`."""
+    """Search without adding to chat history; omit the notebook to search all."""
     question = str(args.question).strip()
     if not question:
         raise StoreError("VALIDATION_REQUIRED_FIELD_MISSING", "missing field: question")
@@ -2216,17 +2219,23 @@ def _cmd_search(store: Store, llm: ChatBackend, args: argparse.Namespace) -> int
             "VALIDATION_FIELD_FORMAT_INVALID",
             f"question too long (max {MAX_QUESTION_LEN} characters)",
         )
+    notebook_id: int | None = args.notebook
+    if notebook_id is not None:
+        store.get_notebook(notebook_id)
     retrieval_q = expand_query(question, [])
     qvec = (
         _query_vector(llm, retrieval_q)
         if _check_embed_model_ok(store, llm)
         else None
     )
-    hits = retrieve_for_question(store, llm, None, retrieval_q, qvec, k=int(args.k))
+    hits = retrieve_for_question(store, llm, notebook_id, retrieval_q, qvec, k=args.k)
     meta = store.notebooks_for_sources([h.source_id for h in hits])
-    print(_t("search.header", n=str(len(hits))))
+    if notebook_id is None:
+        print(_t("search.header", n=str(len(hits))))
+    else:
+        print(_t("search.notebook_header", n=str(len(hits))))
     if not hits:
-        suggestions = suggest_corrections(store, None, question)
+        suggestions = suggest_corrections(store, notebook_id, question)
         if suggestions:
             print(
                 _t(

@@ -18315,6 +18315,58 @@ class TestCLI(unittest.TestCase):
 
             os.unlink(db_file)
 
+    def test_cli_search_can_scope_hits_and_suggestions_to_one_notebook(self) -> None:
+        import io
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+
+        from shoin.cli import main
+        from tests.test_qa import FakeLLM
+
+        with TemporaryDirectory() as tmp:
+            db = str(Path(tmp) / "notebooks.db")
+            with Store(db) as store:
+                current = store.create_notebook("現行手順")
+                archived = store.create_notebook("旧手順")
+                src = store.add_source(current.id, "txt", "現行.txt", "local", "current")
+                store.add_chunks(src.id, ["夜間受付の窓口は守衛室です。"])
+                src = store.add_source(archived.id, "txt", "旧版.txt", "local", "archived")
+                store.add_chunks(src.id, ["夜間受付の窓口は管理課です。"])
+                weather = store.add_source(archived.id, "txt", "気象衛星メモ", "local", "weather")
+                store.add_chunks(weather.id, ["気象衛星は赤外放射量を観測する。"])
+            search = ["--db", db, "search"]
+            offline = FakeLLM(chat_error=True)
+            out = io.StringIO()
+            with patch("sys.stdout", out):
+                self.assertEqual(main([*search, "夜間受付"], llm=offline), 0)
+            self.assertIn("現行.txt", out.getvalue())
+            self.assertIn("旧版.txt", out.getvalue())
+            out = io.StringIO()
+            with patch("sys.stdout", out):
+                self.assertEqual(
+                    main([*search, "夜間受付", "--notebook", str(current.id)], llm=offline), 0,
+                )
+            self.assertIn("守衛室", out.getvalue())
+            self.assertNotIn("旧版.txt", out.getvalue())
+            for notebook, expected in ((current, False), (archived, True)):
+                out = io.StringIO()
+                with patch("sys.stdout", out):
+                    self.assertEqual(
+                        main([*search, "気海衛生", "--notebook", str(notebook.id)], llm=offline),
+                        0,
+                    )
+                self.assertEqual("気象衛星" in out.getvalue(), expected)
+            err = io.StringIO()
+            with patch("sys.stderr", err):
+                self.assertEqual(
+                    main([*search, "夜間受付", "--notebook", str(archived.id + 1)], llm=offline),
+                    1,
+                )
+            self.assertIn("NOTEBOOK_NOT_FOUND", err.getvalue())
+            with Store(db) as store:
+                self.assertEqual(store.list_messages(current.id), [])
+                self.assertEqual(store.list_messages(archived.id), [])
+
     def test_cli_search_preview_shows_the_matching_passage(self) -> None:
         import io
         from tempfile import TemporaryDirectory
