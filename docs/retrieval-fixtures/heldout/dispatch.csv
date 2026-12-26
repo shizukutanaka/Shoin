@@ -1,0 +1,11 @@
+ticket,facility,item,quantity,status,notes
+QX-104,北倉庫,折り畳み机,12,ready,火曜の午前便
+QX-108,西作業所,展示パネル,8,held,留め具の不足
+VR-315,East annex,Portable ramps,3,ready,Deliver to the rear gate
+VR-320,North hall,Portable ramps,5,cancelled,Duplicate request
+SK-411,南分室,名札ケース,40,ready,金曜の午後便
+SK-418,中央倉庫,折り畳み机,6,scheduled,木曜の夕方便
+LM-202,West studio,Floor mats,16,held,Wait for loading bay clearance
+LM-207,East annex,Floor mats,9,ready,Collect from bay four
+KN-605,南分室,延長コード,7,scheduled,翌月一日に発送
+KN-609,北倉庫,連絡用無線機,4,ready,予備電池は別送

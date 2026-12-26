@@ -1221,9 +1221,9 @@ def bm25_prf_search(
     expansion to add, so the extra search would be pure cost.  The expanded
     query appends PRF terms AFTER the original text, so `-term` negations keep
     parsing identically and still filter both passes.  Expanded-only hits can
-    only ADD recall — every first-pass hit keeps its score, and the merged
-    list is re-sorted by bm25 so an expansion-surfaced chunk with genuinely
-    higher term density still earns its rank.
+    only add recall here: keep first-pass ranks and append expansion-only
+    hits in second-pass order. Scores from different query expressions
+    are not comparable.
     """
     hits = bm25_search(store, notebook_id, query, k, source_ids)
     if len(hits) >= k:
@@ -1239,14 +1239,14 @@ def bm25_prf_search(
     extras = [h for h in extra if h.chunk_id not in seen]
     for h in extras:
         h.detail["exp"] = 1.0
-    # Extras fill only the slots the first pass left empty: a [:k] slice of the
-    # re-sorted union could evict a genuine first-pass hit when the expanded
-    # pass alone produced more than the head-room — the "only ADD recall"
-    # contract forbids trading a user-term match for an expansion match.
-    extras = extras[: max(k - len(hits), 0)]
-    merged = hits + extras
-    merged.sort(key=lambda h: h.bm25, reverse=True)
-    return merged
+    # The second pass can match entirely different terms and even switch from
+    # FTS to LIKE. Comparing its scores to the original scores can put a hit
+    # that only matches a repeated breadcrumb ahead of actual query evidence.
+    # Keep the first-pass order before RRF reads these positions. Expansion
+    # candidates still have normal relative ranks within their own pass and
+    # remain available to downstream reranking and diversity selection.
+    remaining = k - len(hits)
+    return hits + extras[:remaining]
 
 
 _MUL = operator.mul  # bound once: map(operator.mul, ...) beats a generator expression
