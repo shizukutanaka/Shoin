@@ -20,7 +20,7 @@ def main() -> None:
     suites = {
         "cases": CHECKS, "numeric": ("numeric_mismatch",), "units": ("unit_mismatch",),
         "contradictions": ("self_contradiction",), "grounding": ("confirmed",),
-        "rounding": ("numeric_mismatch",),
+        "rounding": ("numeric_mismatch",), "paraphrase-transfer": ("confirmed",),
     }
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--suite", choices=tuple(suites), default="cases")
@@ -31,14 +31,15 @@ def main() -> None:
     counts = {check: [0, 0, 0] for check in checks}
     for label, names, answer, expected_labels, *prior in cases:
         expected = set(expected_labels)
-        valid_labels = set(range(1, len(names) + 1)) if args.suite == "grounding" else counts.keys()
+        per_citation = checks == ("confirmed",)
+        valid_labels = set(range(1, len(names) + 1)) if per_citation else counts.keys()
         if not expected <= valid_labels:
             raise ValueError(f"{label}: invalid labels {expected - valid_labels}")
         report = make_report(
             answer, names, source_bodies=[sources[name] for name in names],
             history=prior[0] if prior else "",
         )
-        if args.suite == "grounding":
+        if per_citation:
             confirmed = set(report.get("confirmed", []))
             for idx, outcomes in enumerate((expected & confirmed, confirmed - expected,
                                             expected - confirmed)):
