@@ -887,11 +887,15 @@ _CONV_NUM_RE = re.compile(
 )
 
 
-def _conversion_pairs(text: str) -> Iterator[tuple[re.Match[str], int, Fraction]]:
+def _conversion_pairs(
+    text: str, *, kilo_unit: str = "",
+) -> Iterator[tuple[re.Match[str], int, Fraction]]:
     for match in _CONV_NUM_RE.finditer(text):
         sign, number, unit = match.groups()
         alias = unit.casefold().removesuffix("s")
         entry = _UNIT_SCALE.get(_CONV_WORD_UNITS.get(alias, unit))
+        if unit == "キロ":
+            entry = _UNIT_SCALE.get(kilo_unit)
         if entry is None or (unit == "日" and text[:match.start()].rstrip().endswith("月")):
             continue
         family, scale = entry
@@ -1212,16 +1216,95 @@ def _numeric_precision_exemptions(
                 ):
                     break
                 continue
-            delta = actual - value
-            if (hedge in ("nearly", "弱") and delta >= 0) or (hedge == "強" and delta <= 0):
-                continue
-            if abs(delta) < quantum / 2 or (abs(delta) == quantum / 2 and abs(value) > abs(actual)):
+            if _at_hedged_precision(actual, value, quantum, hedge):
                 break
         else:
             unsupported.add(key)
             continue
         supported.add(key)
     return supported - unsupported
+
+
+def _at_hedged_precision(
+    actual: Fraction, value: Fraction, quantum: Fraction, hedge: str,
+) -> bool:
+    delta = actual - value
+    if (hedge in ("nearly", "弱") and delta >= 0) or (hedge == "強" and delta <= 0):
+        return False
+    return abs(delta) < quantum / 2 or (abs(delta) == quantum / 2 and abs(value) > abs(actual))
+
+
+def _conversion_slots(
+    sentence: str, *, claim: bool, kilo_unit: str = "",
+) -> Iterator[tuple[str, str, int, Fraction, Fraction, Fraction, str, bool]]:
+    for match, family, value in _conversion_pairs(sentence, kilo_unit=kilo_unit):
+        if kilo_unit and match.group(3) != "キロ":
+            continue
+        before, after = sentence[:match.start()], sentence[match.end():]
+        prefix = _ROUND_PREFIX_RE.search(before) if claim else None
+        suffix = _ROUND_SUFFIX_RE.match(after) if claim else None
+        hedge = ""
+        if prefix:
+            before = before[:prefix.start()]
+            hedge = (prefix.group(1) or prefix.group(2)).casefold()
+        elif suffix and not suffix.group(1).strip():
+            after = after[suffix.end():]
+            hedge = suffix.group(2)
+        number = match.group(2)
+        unit = match.group(3)
+        normalized = kilo_unit if unit == "キロ" else _CONV_WORD_UNITS.get(
+            unit.casefold().removesuffix("s"), unit,
+        )
+        scale = Fraction(_UNIT_SCALE[normalized][1])
+        quantum = scale / 10 ** len(number.partition(".")[2])
+        context = _quote_wording(before + " # " + after)
+        yield _digit_fold(number), context, family, scale, value, quantum, hedge, bool(kilo_unit)
+
+
+def _converted_precision(
+    claim: str, source: str, evidence: dict[str, dict[str, set[tuple[int, Fraction, Fraction]]]],
+) -> tuple[set[str], set[str]]:
+    """Exempt only fully matched hedged slots; report rejected contextual conversions."""
+    slots = list(_conversion_slots(claim, claim=True))
+    if "キロ" in claim:
+        for kilo_unit in ("km", "kg"):
+            slots.extend(_conversion_slots(claim, claim=True, kilo_unit=kilo_unit))
+    if not slots:
+        return set(), set()
+    if source not in evidence:
+        by_context: dict[str, set[tuple[int, Fraction, Fraction]]] = {}
+        for sentence in _sentence_parts(source):
+            source_slots = _conversion_slots(sentence, claim=False)
+            for _, context, family, scale, value, _, _, _ in source_slots:
+                by_context.setdefault(context, set()).add((family, scale, value))
+        evidence[source] = by_context
+    supported: dict[str, int] = {}
+    rejected: set[str] = set()
+    for number, context, family, scale, value, quantum, hedge, shorthand in slots:
+        matches = evidence[source].get(context, set())
+        if shorthand and {candidate for candidate, _, _ in matches} != {family}:
+            continue
+        if any(
+            candidate == family and source_scale != scale and hedge
+            and _at_hedged_precision(actual, value, quantum, hedge)
+            for candidate, source_scale, actual in matches
+        ):
+            supported[number] = supported.get(number, 0) + 1
+        elif (
+            any(source_scale != scale and (candidate == family or hedge)
+                for candidate, source_scale, _ in matches)
+            and not any(
+                actual / source_scale == value / scale
+                or (candidate == family and (actual == value or source_scale == scale))
+                for candidate, source_scale, actual in matches
+            )
+        ):
+            rejected.add(number)
+    for match in _ROUND_NUMBER_RE.finditer(claim):
+        number = _digit_fold(match.group().lstrip("+-−"))
+        if number in supported:
+            supported[number] -= 1
+    return {number for number, remaining in supported.items() if remaining == 0}, rejected
 
 
 def numeric_mismatches(text: str, source_texts: dict[int, str]) -> list[int]:
@@ -1256,6 +1339,7 @@ def numeric_mismatches(text: str, source_texts: dict[int, str]) -> list[int]:
     }
     src_conv = {n: _conv_values(t) for n, t in src_norm.items()}
     src_rate = {n: _rate_values(t) for n, t in src_norm.items()}
+    conversion_evidence: dict[str, dict[str, set[tuple[int, Fraction, Fraction]]]] = {}
     out: set[int] = set()
     prev_claim = ""
     for raw, line_start in _citation_fragments(text):
@@ -1315,6 +1399,10 @@ def numeric_mismatches(text: str, source_texts: dict[int, str]) -> list[int]:
                     if missing and (decimal_prefixes or _ROUND_HEDGE_RE.search(conv_text))
                     else set()
                 )
+                converted, rejected = _converted_precision(
+                    conv_text, src_norm[n], conversion_evidence,
+                )
+                precision_exemptions |= converted
 
                 def _num_missing(
                     num: str,
@@ -1336,8 +1424,10 @@ def numeric_mismatches(text: str, source_texts: dict[int, str]) -> list[int]:
                     return True
 
                 if any(
-                    num not in precision_exemptions
-                    and _num_missing(num, n, conv_by_num, claim_rate)
+                    num in rejected or (
+                        num not in precision_exemptions
+                        and _num_missing(num, n, conv_by_num, claim_rate)
+                    )
                     for num in claim_nums
                 ):
                     out.add(n)
@@ -1526,6 +1616,7 @@ def unit_mismatches(text: str, source_texts: dict[int, str]) -> list[int]:
         for n, t in source_texts.items()
     }
     src_units = {n: _unit_pairs(t) for n, t in src_norm.items()}
+    conversion_evidence: dict[str, dict[str, set[tuple[int, Fraction, Fraction]]]] = {}
     out: set[int] = set()
     prev_claim = ""
     for raw, line_start in _citation_fragments(text):
@@ -1553,8 +1644,13 @@ def unit_mismatches(text: str, source_texts: dict[int, str]) -> list[int]:
                 claims_n = [claim_text]
             for claim_n in claims_n:
                 flagged = False
+                converted, _ = _converted_precision(
+                    _NUM_COMMA_RE.sub("", claim_n), src_norm[n], conversion_evidence,
+                ) if _ROUND_HEDGE_RE.search(claim_n) else (set(), set())
                 for pair in _unit_pairs(claim_n):
                     num, unit, _ = pair
+                    if num in converted:
+                        continue
                     units_n = [v for num2, v, _ in src_units[n] if num2 == num]
                     if units_n and not any(_units_compat(unit, v) for v in units_n):
                         quantity = _unit_quantity(pair)

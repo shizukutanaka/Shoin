@@ -106,6 +106,35 @@ unit conversions or broader paraphrases is not inferred. On all six
 fixture sets, no report field other than numeric mismatch changed. The
 new batch guided the fix, so these scores do not measure unseen answers.
 
+### Hedged rounding after unit conversion
+
+```sh
+PYTHONPATH=. python scripts/eval_citation.py --suite converted-rounding
+```
+
+The 34 Japanese and English cases were frozen in `57eac23` before
+measuring baseline `a1532c9`. Fourteen of the 16 correct answers
+previously raised a numeric or unit warning; none now do.
+
+| Check | TP / FP / FN before → after | Precision before → after | Recall before → after |
+|---|---:|---:|---:|
+| Numeric mismatch | 9 / 10 / 5 → 14 / 0 / 0 | 47.37% → 100% | 64.29% → 100% |
+| Unit mismatch | 4 / 9 / 0 → 4 / 5 / 0 | 30.77% → 44.44% | 100% → 100% |
+
+The checks compare the source and claim in a common unit with exact
+rational arithmetic. For an inexact conversion, the surrounding wording
+must match, the dimensions must agree, and an explicit hedge must support
+rounding at the claim's written precision. Bare キロ requires an unambiguous
+dimension in the matching source wording. Five invalid answers still get
+an additional unit warning because the same numeral appears with a
+different unit elsewhere in the source; all five also get the expected
+numeric warning. Full reports from the eight earlier suites are unchanged.
+The rule does not infer broader paraphrases or compound quantities.
+
+On a 2,047-character synthetic answer with 64 cited claims, the
+median of 31 alternating runs was 3.67 → 5.45 ms for the numeric and
+unit checks and 18.53 → 19.90 ms for the full citation report.
+
 ### Wrong units on otherwise matching numbers
 
 ```sh

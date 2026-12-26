@@ -22,6 +22,7 @@ def main() -> None:
         "contradictions": ("self_contradiction",), "grounding": ("confirmed",),
         "rounding": ("numeric_mismatch",), "paraphrase-transfer": ("confirmed",),
         "contradiction-transfer": ("self_contradiction",),
+        "converted-rounding": ("numeric_mismatch", "unit_mismatch"),
     }
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--suite", choices=tuple(suites), default="cases")
