@@ -2778,6 +2778,65 @@ class Store:
             (rev, source_id),
         )
 
+    def _replace_live_chunks(
+        self, source_id: int, texts: list[str], contexts: list[str] | None,
+    ) -> list[int]:
+        """Replace live rows within the caller's immediate write transaction."""
+        # Without AUTOINCREMENT, deleting this source would make the next
+        # implicit rowid one greater than the largest remaining rowid.
+        last, other = self.conn.execute(
+            "SELECT (SELECT id FROM chunks WHERE source_id=? ORDER BY id DESC LIMIT 1),"
+            " (SELECT id FROM chunks WHERE source_id!=? ORDER BY id DESC LIMIT 1)",
+            (source_id, source_id),
+        ).fetchone()
+        first = (other if other is not None else 0) + 1
+        retained: set[int] = set()
+        if last is not None and last >= first and first + len(texts) - 1 < 2**63:
+            for cid, seq, text, context in self.conn.execute(
+                "SELECT id, seq, text, context FROM chunks"
+                " WHERE source_id=? AND id BETWEEN ? AND ?",
+                (source_id, first, first + len(texts) - 1),
+            ):
+                i = cid - first
+                if seq == i and text == texts[i] and context == (
+                    contexts[i] if contexts is not None else ""
+                ):
+                    retained.add(cid)
+
+        if retained:
+            keep = json.dumps(sorted(retained))
+            self.conn.execute(
+                "DELETE FROM chunks WHERE source_id=?"
+                " AND id NOT IN (SELECT value FROM json_each(?))",
+                (source_id, keep),
+            )
+            # Replacement always invalidates vectors, even on retained text.
+            # Updating only embedding columns leaves the FTS postings intact.
+            self.conn.execute(
+                "UPDATE chunks SET embedding=NULL, embedding_norm=NULL"
+                " WHERE id IN (SELECT value FROM json_each(?))"
+                " AND (embedding IS NOT NULL OR embedding_norm IS NOT NULL)",
+                (keep,),
+            )
+        else:
+            self.conn.execute("DELETE FROM chunks WHERE source_id=?", (source_id,))
+
+        ids: list[int] = []
+        for seq, text in enumerate(texts):
+            context = contexts[seq] if contexts is not None else ""
+            if retained:
+                cid = first + seq
+                if cid not in retained:
+                    self.conn.execute(
+                        "INSERT INTO chunks(id, source_id, seq, text, context) VALUES (?,?,?,?,?)",
+                        (cid, source_id, seq, text, context),
+                    )
+            else:
+                cur = self.conn.execute(_INSERT_CHUNK_PLAIN, (source_id, seq, text, context))
+                cid = int(cur.lastrowid or 0)
+            ids.append(cid)
+        return ids
+
     def replace_chunks_for_source(
         self,
         source_id: int,
@@ -2787,7 +2846,7 @@ class Store:
         title: str | None = None,
         contexts: list[str] | None = None,
     ) -> list[int]:
-        """Atomically replace all chunks for a source (DELETE old + INSERT new).
+        """Atomically replace all chunks for a source.
 
         Used by refresh_source to update stale URL content while keeping the
         source ID intact (preserving citation history in stored messages).
@@ -2829,7 +2888,6 @@ class Store:
         if contexts is not None:
             for ctx in contexts:
                 _utf8(ctx, "chunk context")
-        ids: list[int] = []
         try:
             with self.conn:
                 # BEGIN IMMEDIATE (v0.2.709): the chunk-cap probe must see
@@ -2854,14 +2912,7 @@ class Store:
                         f" > {MAX_CHUNKS_PER_NOTEBOOK}",
                     )
                 self._archive_source(source_id, src.content_rev)
-                self.conn.execute("DELETE FROM chunks WHERE source_id=?", (source_id,))
-                for seq, text in enumerate(texts):
-                    ctx = contexts[seq] if contexts is not None else ""
-                    cur = self.conn.execute(
-                        _INSERT_CHUNK_PLAIN,
-                        (source_id, seq, text, ctx),
-                    )
-                    ids.append(int(cur.lastrowid or 0))
+                ids = self._replace_live_chunks(source_id, texts, contexts)
                 # Bump the content epoch (v0.2.706): a same-count
                 # replacement changes every chunk's text while `total`
                 # stays put — the src_text pager needs this flag to
