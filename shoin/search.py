@@ -965,26 +965,22 @@ def _like_pool_accel(
     columns. _needle_score still computes every pooled chunk's real
     score in Python afterwards, exactly as on the SQL path.
     """
-    # fetchall + a list comprehension, not a generator over the cursor:
-    # the columns are NOT NULL by schema, so no per-row filtering is
-    # needed, and materializing the triples in one C-speed pass skips a
-    # Python generator hop per row (measured ~0.9 s of the pool cost at
-    # 49k rows on the benchmark VM).
-    rows = store.conn.execute(
-        "SELECT n.id, n.text, n.context FROM chunks_search n"
-        " JOIN sources s ON s.id = n.source_id"
-        " WHERE (? IS NULL OR s.notebook_id = ?)"
-        " AND (json_array_length(?) = 0"
-        " OR s.id IN (SELECT value FROM json_each(?)))"
-        " AND (? IS NULL OR NOT (shoin_search_matches(?, n.text)"
-        " OR shoin_search_matches(?, n.context)))",
-        (notebook_id, notebook_id, *scope_params, exclusion, exclusion, exclusion),
-    ).fetchall()
-    triples = [
-        (int(r["id"]), str(r["text"]), str(r["context"] or "")) for r in rows
-    ]
-
-    pool = accel.needle_pool(iter(triples), needles, like_cap, _CTX_BM25_WEIGHT)
+    rows = store.conn.cursor()
+    rows.row_factory = None
+    try:
+        rows.execute(
+            "SELECT n.id, n.text, n.context FROM chunks_search n"
+            " JOIN sources s ON s.id = n.source_id"
+            " WHERE (? IS NULL OR s.notebook_id = ?)"
+            " AND (json_array_length(?) = 0"
+            " OR s.id IN (SELECT value FROM json_each(?)))"
+            " AND (? IS NULL OR NOT (shoin_search_matches(?, n.text)"
+            " OR shoin_search_matches(?, n.context)))",
+            (notebook_id, notebook_id, *scope_params, exclusion, exclusion, exclusion),
+        )
+        pool = accel.needle_pool(iter(rows), needles, like_cap, _CTX_BM25_WEIGHT)
+    finally:
+        rows.close()
     if pool is None:
         return None
     if not pool:
