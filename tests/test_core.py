@@ -11450,6 +11450,38 @@ class TestUnitMismatches(unittest.TestCase):
                     expected,
                 )
 
+    def test_named_units_and_spaced_counters_are_compared(self) -> None:
+        from shoin.citation import make_report
+
+        for claim, source in (
+            ("The route is 72 millimeters long", "The route is 72 meters long."),
+            ("Drying takes 36 hours", "Drying takes 36 minutes."),
+            ("The fee is 140 euros", "The fee is 140 dollars."),
+            ("Attendance rose by 18 percentage points", "Attendance rose by 18 percent."),
+            ("乾燥に45時間かかった", "乾燥に45分の待ち時間が必要だった。"),
+            ("参加者は42 件だった", "参加者は42 人だった。"),
+            ("資産は12 万円だった", "資産は12 億円だった。"),
+        ):
+            with self.subTest(claim=claim):
+                report = make_report(f"{claim} [S1].", ["Source"], source_bodies=[source])
+                self.assertEqual(report["unit_mismatch"], [1])
+
+    def test_named_unit_aliases_and_exact_conversions_are_not_swaps(self) -> None:
+        from shoin.citation import make_report
+
+        for claim, source in (
+            ("A crate weighs 84 kilograms", "A crate weighs 84 kg."),
+            ("Attendance rose by 18%", "Attendance rose by 18 percent."),
+            ("The route measures 0.48 kilometres", "The route is 480 m; the job took 0.48 hours."),
+            ("点検に24時間かかった", "作業開始は9時24分だった。"),
+            ("作業は30時間かかった", "読みは全体の30分の1だった。"),
+            ("申請は42 件だった", "整理番号は42 回答は翌日に掲載する。"),
+            ("参加者は42 名だった", "参加者は42 人だった。"),
+        ):
+            with self.subTest(claim=claim):
+                report = make_report(f"{claim} [S1].", ["Source"], source_bodies=[source])
+                self.assertFalse(report.get("unit_mismatch"))
+
     def test_magnitude_counter_swap_flagged(self) -> None:
         """100億円 vs 100万円 — a real 1000× error, not a unit spelling variant."""
         from shoin.citation import unit_mismatches
@@ -22504,7 +22536,7 @@ _DYNAMIC_COMPILE_CATALOG = {
     "chunk.py:214",
     "citation.py:673", "citation.py:677", "citation.py:689",
     "citation.py:690", "citation.py:727", "citation.py:740",
-    "citation.py:1159", "citation.py:1566", "citation.py:1807",
+    "citation.py:1157", "citation.py:1599", "citation.py:1840",
     "qa.py:288",  # Escaped query spelling variants with fixed word boundaries.
     # +2 by the v0.2.750 import block (accel / sqlite3).
     "search.py:79",
@@ -28606,7 +28638,7 @@ class TestResidualGuards(unittest.TestCase):
         baseline: dict[str, list[int]] = {
             # +1 by the v0.2.750 accel import in chunk.py (212 -> 213).
             "chunk.py": [214],
-            "citation.py": [673, 677, 689, 690, 740, 1159, 1566, 1807],
+            "citation.py": [673, 677, 689, 690, 740, 1157, 1599, 1840],
             # +1: _CJK_RUN_RE interpolates _CJK_WORD_NEG_CLASS, a module
             # constant character class — same static-constant category as
             # the other sites (v0.2.650 suggestion oracle). Both search.py

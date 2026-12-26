@@ -17,12 +17,13 @@ CHECKS = (
 
 
 def main() -> None:
+    suites = {"cases": CHECKS, "numeric": ("numeric_mismatch",), "units": ("unit_mismatch",)}
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--suite", choices=("cases", "numeric"), default="cases")
+    parser.add_argument("--suite", choices=tuple(suites), default="cases")
     args = parser.parse_args()
     cases = json.loads((FIXTURES / f"{args.suite}.json").read_text(encoding="utf-8"))
     sources = {path.stem: path.read_text(encoding="utf-8") for path in FIXTURES.glob("*.txt")}
-    checks = CHECKS if args.suite == "cases" else ("numeric_mismatch",)
+    checks = suites[args.suite]
     counts = {check: [0, 0, 0] for check in checks}
     for label, names, answer, expected_labels in cases:
         expected = set(expected_labels)

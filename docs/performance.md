@@ -76,6 +76,33 @@ unchanged. The two remaining false positives are explicit upward rounding
 tolerance. The new batch guided the fix, so these results do not measure
 accuracy on unseen answers.
 
+### Wrong units on otherwise matching numbers
+
+```sh
+PYTHONPATH=. python scripts/eval_citation.py --suite units
+```
+
+The unit batch contains 33 Japanese and English answers against two source
+excerpts, frozen in `87cfcc9` before measurement. It labels only
+`unit_mismatch` and covers swaps of length, mass, money, duration, percent
+and points, Japanese counters and kanji magnitudes. Negatives cover aliases,
+correct conversions, and inconclusive uses of the same number.
+
+| Fixture set and check | TP / FP / FN before → after | Precision before → after | Recall before → after |
+|---|---:|---:|---:|
+| New unit batch (33 answers), unit | 2 / 0 / 15 → 17 / 0 / 0 | 100% → 100% | 11.76% → 100% |
+| Original citation batch (37 answers), unit | 1 / 0 / 1 → 2 / 0 / 0 | 100% → 100% | 50% → 100% |
+| Numeric batch (29 answers), numeric | 10 / 2 / 0 → 10 / 2 / 0 | 83.33% → 83.33% | 100% → 100% |
+
+On `da6dc65`, the unit check missed most spaced forms: it dropped English
+unit names and Japanese counters not already in the symbol and alias tables.
+Those known forms are now recognized while arbitrary spaced words remain
+inconclusive. Common duration names are recognized without treating clock
+components as durations. An exact unit conversion can take precedence over
+an unrelated occurrence of the same number in the source. Other original
+citation metrics are unchanged. The new batch guided the fix; these scores
+do not establish precision or recall on unseen answers.
+
 ## Offline retrieval evidence quality
 
 ```sh
