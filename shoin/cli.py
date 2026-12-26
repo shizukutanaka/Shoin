@@ -393,6 +393,7 @@ _STRINGS: dict[str, dict[str, str]] = {
         "help.reindex": "ノートブックの埋め込みを再構築",
         "help.note": "ノート管理",
         "help.note.edit": "ノートの題と本文を更新",
+        "help.note.show": "ノートの題と本文を表示",
         "help.source": "ソース管理",
         "help.source.refresh": "ソースの再取込 (URL、または元ファイルが残るファイルソース)",
         "help.source.reextract": (
@@ -734,6 +735,7 @@ _STRINGS: dict[str, dict[str, str]] = {
         "help.reindex": "Rebuild a notebook's embeddings",
         "help.note": "Manage notes",
         "help.note.edit": "Update a note's title and body",
+        "help.note.show": "Show a note's title and body",
         "help.source": "Manage sources",
         "help.source.refresh": (
             "Re-fetch a source (URL, or a file source whose original file still exists)"
@@ -893,6 +895,8 @@ def _build_parser() -> argparse.ArgumentParser:
     note_edit.add_argument("body")
     note_list = notesub.add_parser("list", help=_t("help.list"))
     note_list.add_argument("notebook_id", type=int)
+    note_show = notesub.add_parser("show", help=_t("help.note.show"))
+    note_show.add_argument("note_id", type=int)
     note_del = notesub.add_parser("delete", help=_t("help.delete"))
     note_del.add_argument("note_id", type=int)
 
@@ -2301,6 +2305,10 @@ def _cmd_note(store: Store, args: argparse.Namespace) -> int:
             print(_t("note.empty"))
         for n in notes:
             print(f"[{n['id']}] {_one_line(n['title'])}")
+    elif action == "show":
+        note = store.get_note(int(args.note_id))
+        print(f"[{note['id']}] {_one_line(note['title'])}")
+        print(_safe_text(note["body"]))
     elif action == "delete":
         store.delete_note(int(args.note_id))
         print(_t("note.deleted"))

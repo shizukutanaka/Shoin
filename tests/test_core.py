@@ -20174,6 +20174,38 @@ class TestCLINoteSourceParity(unittest.TestCase):
             self.assertIn(body, out.getvalue())
             self.assertNotIn("夜間受付は管理課です。", out.getvalue())
 
+    def test_note_show_prints_one_note_with_multiline_body(self) -> None:
+        import io
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+
+        from shoin.cli import main
+
+        with TemporaryDirectory() as tmp:
+            db = str(Path(tmp) / "notebooks.db")
+            title = "夜間の連絡先\n当番用"
+            body = "夜間受付は守衛室です。\n\t内線は317です。\x1b[2J"
+            with Store(db) as store:
+                nb = store.create_notebook("現場メモ")
+                note_id = store.add_note(nb.id, title, body)
+                other_id = store.add_note(nb.id, "別のメモ", "別の本文")
+            args = ["--db", db, "note", "show"]
+            out = io.StringIO()
+            with patch("sys.stdout", out):
+                self.assertEqual(main([*args, str(note_id)]), 0)
+            self.assertEqual(
+                out.getvalue(),
+                f"[{note_id}] 夜間の連絡先\\n当番用\n"
+                "夜間受付は守衛室です。\n\t内線は317です。\\x1b[2J\n",
+            )
+            err = io.StringIO()
+            with patch("sys.stderr", err):
+                self.assertEqual(main([*args, str(other_id + 1)]), 1)
+            self.assertIn("NOTE_NOT_FOUND", err.getvalue())
+            with Store(db) as store:
+                original = store.get_note(note_id)
+                self.assertEqual((original["title"], original["body"]), (title, body))
+
     def test_note_list_empty_notebook_prints_hint(self) -> None:
         import io
         import os

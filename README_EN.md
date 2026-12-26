@@ -83,7 +83,8 @@ shoin eval 1 cases.json               # Measure retrieval quality on your own do
 The Web UI has three panes: left = sources, center = chat, right = Studio and notes.
 Studio mind maps display a diagram when the generated list has a valid hierarchy. The original text and clickable citations stay below the diagram.
 
-To edit a saved note, find its ID with `shoin note list 1`, then provide the new
+To read a saved note, find its ID with `shoin note list 1`, then use
+`shoin note show 3` to display the title and body. To edit it, provide the new
 title and body, for example: `shoin note edit 3 "Night contacts" "Use the security desk."`.
 The note keeps its ID and creation time. Future Markdown exports include the revised note.
 
