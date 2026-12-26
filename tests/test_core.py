@@ -10995,6 +10995,29 @@ class TestNumericMismatches(unittest.TestCase):
     source never contains — the fabricated-statistic failure shape the
     citation literature flags as dominant (arXiv:2510.20303, CiteFix)."""
 
+    def test_converted_rounding_preserves_context_hedge_and_precision(self) -> None:
+        from shoin.citation import numeric_mismatches, unit_mismatches
+
+        source = {1: "The trail is 1,480 meters long. The desk is 1.5 meters wide."}
+        self.assertEqual(numeric_mismatches("The trail is about 1.5 km long [S1].", source), [])
+        self.assertEqual(unit_mismatches("The trail is about 1.5 km long [S1].", source), [])
+        for claim in (
+            "The trail is 1.5 km long",
+            "The trail is about 1.50 km long",
+            "The trail is nearly 1.4 km long",
+            "The trail is about 1.5 kg long",
+        ):
+            with self.subTest(claim=claim):
+                self.assertEqual(numeric_mismatches(f"{claim} [S1].", source), [1])
+        self.assertEqual(unit_mismatches("The trail is about 1.5 kg long [S1].", source), [1])
+        self.assertEqual(numeric_mismatches(
+            "道の長さは約1.5キロです[S1]。", {1: "道の長さは1,480メートルです。"},
+        ), [])
+        self.assertEqual(numeric_mismatches(
+            "道の長さは約1.5キロです[S1]。",
+            {1: "道の長さは1,480メートルです。道の長さは1,480グラムです。"},
+        ), [1])
+
     def test_hedged_rounding_uses_the_written_precision(self) -> None:
         from shoin.citation import numeric_mismatches
 
@@ -22726,7 +22749,7 @@ _DYNAMIC_COMPILE_CATALOG = {
     "citation.py:677", "citation.py:678",
     "citation.py:788", "citation.py:792", "citation.py:804",
     "citation.py:805", "citation.py:842", "citation.py:855",
-    "citation.py:1361", "citation.py:1803", "citation.py:2144",
+    "citation.py:1451", "citation.py:1899", "citation.py:2240",
     "qa.py:288",  # Escaped query spelling variants with fixed word boundaries.
     # +2 by the v0.2.750 import block (accel / sqlite3).
     "search.py:79",
@@ -28828,7 +28851,7 @@ class TestResidualGuards(unittest.TestCase):
         baseline: dict[str, list[int]] = {
             # +1 by the v0.2.750 accel import in chunk.py (212 -> 213).
             "chunk.py": [214],
-            "citation.py": [677, 678, 788, 792, 804, 805, 855, 1361, 1803, 2144],
+            "citation.py": [677, 678, 788, 792, 804, 805, 855, 1451, 1899, 2240],
             # +1: _CJK_RUN_RE interpolates _CJK_WORD_NEG_CLASS, a module
             # constant character class — same static-constant category as
             # the other sites (v0.2.650 suggestion oracle). Both search.py
