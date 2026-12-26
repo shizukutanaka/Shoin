@@ -53,6 +53,7 @@ from .pipeline import (
     refresh_all_sources,
     refresh_source,
     reindex_notebook,
+    relink_all_sources,
     relink_source,
     rename_source,
 )
@@ -218,6 +219,8 @@ _STRINGS: dict[str, dict[str, str]] = {
         "src.deleted": "ソース削除完了",
         "src.renamed": "改名完了: [{id}] {title}",
         "src.relinked": "元ファイルのパスを変更: [{id}] {path}",
+        "src.relink_all.failed": "元ファイルを再接続できません: [{id}] {path} ({code})",
+        "src.relink_all.empty": "移動前のフォルダに対応するソースはありません。",
         "src.refreshed": "✓ {title}: {chunks} chunks ({embedded} embedded)",
         "src.pages_failed": "⚠ {n} ページのテキスト抽出に失敗（索引は不完全です）",
         "src.refresh_all.done": (
@@ -401,6 +404,7 @@ _STRINGS: dict[str, dict[str, str]] = {
         "src.diff.empty": "追加・削除された箇所はありません。",
         "help.source.missing": "指定フォルダ内で元ファイルが見つからないソースを表示 (変更なし)",
         "help.source.relink": "移動した元ファイルのパスを変更 (索引は変更しない)",
+        "help.source.relink_all": "移動したフォルダ内の元ファイルをまとめて再接続",
         "help.source.weight": "検索重みの設定 (1.0=標準・>1優遇・<1降格・0で下位固定)",
         "help.source.meta": (
             "ソースメタデータ (author=… year=…; 引数なしで表示・--clearで消去)"
@@ -555,6 +559,8 @@ _STRINGS: dict[str, dict[str, str]] = {
         "src.deleted": "Source deleted",
         "src.renamed": "Renamed: [{id}] {title}",
         "src.relinked": "Original file path updated: [{id}] {path}",
+        "src.relink_all.failed": "Could not reconnect original file: [{id}] {path} ({code})",
+        "src.relink_all.empty": "No sources match the old directory.",
         "src.refreshed": "✓ {title}: {chunks} chunks ({embedded} embedded)",
         "src.pages_failed": "⚠ {n} page(s) could not be extracted — the index is incomplete",
         "src.refresh_all.done": (
@@ -735,6 +741,7 @@ _STRINGS: dict[str, dict[str, str]] = {
         "src.diff.empty": "No passages added or removed.",
         "help.source.missing": "List missing original files under a folder (read-only)",
         "help.source.relink": "Reconnect a moved original without changing the index",
+        "help.source.relink_all": "Reconnect originals after moving a directory",
         "help.source.weight": (
             "Set search weight (1.0=standard, >1 boosts, <1 demotes, 0 pins to the bottom)"
         ),
@@ -905,6 +912,10 @@ def _build_parser() -> argparse.ArgumentParser:
     src_relink = srcsub.add_parser("relink", help=_t("help.source.relink"))
     src_relink.add_argument("source_id", type=int)
     src_relink.add_argument("path")
+    src_relink_all = srcsub.add_parser("relink-all", help=_t("help.source.relink_all"))
+    src_relink_all.add_argument("notebook_id", type=int)
+    src_relink_all.add_argument("old_directory")
+    src_relink_all.add_argument("new_directory")
     src_w = srcsub.add_parser(
         "weight", help=_t("help.source.weight")
     )
@@ -2314,6 +2325,33 @@ def _list_missing_sources(store: Store, notebook_id: int, directory: str) -> int
     return rc
 
 
+def _cmd_relink_all(store: Store, notebook_id: int, old_dir: str, new_dir: str) -> int:
+    try:
+        old_root = Path(os.path.abspath(Path(old_dir).expanduser()))
+        new_root = Path(os.path.abspath(Path(new_dir).expanduser()))
+    except RuntimeError as exc:
+        print(_one_line(str(exc)), file=sys.stderr)
+        return 1
+    if not new_root.is_dir():
+        print(_t("src.missing.not_dir", path=_one_line(str(new_root))), file=sys.stderr)
+        return 1
+    found = failed = False
+    for src, path, code in relink_all_sources(store, notebook_id, old_root, new_root):
+        found = True
+        display_path = _one_line(str(path))
+        if code is None:
+            print(_t("src.relinked", id=str(src.id), path=display_path))
+        else:
+            failed = True
+            print(
+                _t("src.relink_all.failed", id=str(src.id), path=display_path, code=code),
+                file=sys.stderr,
+            )
+    if not found:
+        print(_t("src.relink_all.empty"))
+    return int(failed)
+
+
 def _cmd_source(store: Store, llm: ChatBackend, args: argparse.Namespace) -> int:
     action = str(args.action)
     if action == "delete":
@@ -2334,6 +2372,10 @@ def _cmd_source(store: Store, llm: ChatBackend, args: argparse.Namespace) -> int
         source_id = int(args.source_id)
         origin = relink_source(store, source_id, str(args.path))
         print(_t("src.relinked", id=str(source_id), path=_one_line(origin)))
+    elif action == "relink-all":
+        return _cmd_relink_all(
+            store, int(args.notebook_id), str(args.old_directory), str(args.new_directory),
+        )
     elif action == "refresh":
         result = refresh_source(store, int(args.source_id), llm, reextract=args.reextract)
         print(

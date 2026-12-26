@@ -88,6 +88,11 @@ If you moved an original file, run `shoin source relink <source_id> <new_path>`.
 Shoin checks that the file is byte-identical and in the same format, then updates
 only the path. Existing citations, index edits, and revision history are preserved,
 and future `source refresh` commands read the new path.
+If you moved a whole folder, use
+`shoin source relink-all <notebook_id> <old_directory> <new_directory>`.
+Shoin matches files by their paths relative to the old folder, so keep the same
+subfolder structure. Missing or changed files are left untouched while matching
+files are relinked. If any file fails, the command exits with status 1.
 Check that any external drive is connected before moving an unwanted source to trash with
 `shoin source delete <source_id>`. To undo, find its trash ID with `shoin trash list` and run
 `shoin trash restore <trash_id>`.

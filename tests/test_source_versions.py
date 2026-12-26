@@ -31,6 +31,65 @@ class LocalLLM:
 
 
 class SourceVersionTest(unittest.TestCase):
+    def test_relink_all_matches_relative_paths_and_continues_after_failures(self) -> None:
+        text = "夜間の受付は守衛室です。"
+        edited = "夜間の受付は本館の守衛室です。"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            old = root / "旧台帳"
+            old.mkdir()
+            (old / "手順").mkdir()
+            db = str(root / "index.db")
+            with Store(db) as store:
+                nb = store.create_notebook("総務")
+                other = store.create_notebook("別台帳")
+
+                def add(notebook: int, relative: str, content: str) -> tuple[int, int]:
+                    path = root / relative
+                    path.write_text(content, encoding="utf-8")
+                    src = store.add_source(
+                        notebook, "txt", path.stem, str(path), extract_file(path).sha256,
+                    )
+                    [cid] = store.add_chunks(src.id, [content])
+                    return src.id, cid
+
+                missing, _ = add(nb.id, "旧台帳/見つからない.txt", "予備電源は中央倉庫です。")
+                changed, _ = add(nb.id, "旧台帳/変更済み.txt", "入館窓口は正面玄関です。")
+                kept, cid = add(nb.id, "旧台帳/手順/受付.txt", text)
+                store.update_chunk_text(cid, edited)
+                outside, _ = add(nb.id, "別の資料.txt", "作業票は管理課へ提出します。")
+                other_id, _ = add(other.id, "旧台帳/別台帳.txt", "別台帳の資料です。")
+                url = store.add_source(nb.id, "url", "Web資料", "https://example.org/", "url")
+
+            new = old.rename(root / "新台帳")
+            (new / "見つからない.txt").unlink()
+            (new / "変更済み.txt").write_text("入館窓口は南口です。", encoding="utf-8")
+            args = ["--db", db, "source", "relink-all", str(nb.id), str(old), str(new)]
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+                self.assertEqual(main(args, _NoEmbed()), 1)
+            lines = output.getvalue().splitlines()
+            self.assertTrue(any(
+                f"[{kept}]" in line and str(new / "手順/受付.txt") in line for line in lines
+            ))
+            for sid, code in (
+                (missing, "INGEST_FETCH_FAILED"), (changed, "VALIDATION_FIELD_FORMAT_INVALID"),
+            ):
+                self.assertTrue(any(f"[{sid}]" in line and code in line for line in lines))
+            for sid in (other_id, outside, url.id):
+                self.assertFalse(any(f"[{sid}]" in line for line in lines))
+            with Store(db) as store:
+                self.assertEqual(store.get_source(kept).origin, str(new / "手順/受付.txt"))
+                self.assertEqual(store.get_source(kept).content_rev, 1)
+                self.assertEqual(store.id_seq_text_chunks_for_source(kept), [(cid, 0, edited)])
+                self.assertEqual(store.source_revisions(kept), [0])
+                for sid, path in (
+                    (missing, old / "見つからない.txt"), (changed, old / "変更済み.txt"),
+                    (other_id, old / "別台帳.txt"), (outside, root / "別の資料.txt"),
+                ):
+                    self.assertEqual(store.get_source(sid).origin, str(path))
+                self.assertEqual(store.get_source(url.id).origin, url.origin)
+
     def test_relink_moved_original_keeps_citations_edits_and_history(self) -> None:
         old = "夜間の受付は守衛室です。"
         edited = "夜間の受付は本館の守衛室です。"

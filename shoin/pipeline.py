@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import sys
 import time
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -370,7 +371,10 @@ def rename_source(
 
 
 def relink_source(store: Store, source_id: int, path: str) -> str:
-    src = store.get_source(source_id)
+    return _relink_source(store, store.get_source(source_id), path)
+
+
+def _relink_source(store: Store, src: Source, path: str) -> str:
     if src.kind == "url" or is_http_url(src.origin):
         raise StoreError(
             "VALIDATION_FIELD_FORMAT_INVALID", "relink requires a local file source",
@@ -383,6 +387,31 @@ def relink_source(store: Store, source_id: int, path: str) -> str:
         )
     store.relink_source(src, origin)
     return origin
+
+
+def relink_all_sources(
+    store: Store, notebook_id: int, old_root: Path, new_root: Path,
+) -> Iterator[tuple[Source, Path, str | None]]:
+    with store.read_snapshot():
+        store.get_notebook(notebook_id)
+        sources = store.sources_for_notebook(notebook_id)
+    for src in sources:
+        path = Path(src.origin)
+        if src.kind == "url" or not path.is_absolute() or not path.is_relative_to(old_root):
+            continue
+        relative = path.relative_to(old_root)
+        if not relative.parts:
+            continue
+        target = new_root / relative
+        if ".." in relative.parts or "\x00" in src.origin:
+            yield src, target, "VALIDATION_FIELD_FORMAT_INVALID"
+            continue
+        try:
+            _relink_source(store, src, str(target))
+        except (IngestError, StoreError) as exc:
+            yield src, target, exc.code
+        else:
+            yield src, target, None
 
 
 def refresh_source(
