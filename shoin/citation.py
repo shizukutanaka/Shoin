@@ -61,6 +61,8 @@ import difflib
 import re
 import unicodedata
 from collections.abc import Iterator
+from decimal import Decimal
+from fractions import Fraction
 from types import MappingProxyType
 from typing import NotRequired, TypedDict
 
@@ -742,51 +744,76 @@ _WARI_RE = re.compile(rf"({_NUM_PART})割(?:({_NUM_PART})分)?(?:({_NUM_PART})�
 # the source text, so the presence check false-flagged. The conversion is
 # deterministic within each dimension family; months and years stay out
 # (28–31 days / 365–366 days are genuinely ambiguous).
-_SCALE_FAMILIES: list[dict[str, float]] = [
-    {"秒": 1 / 60, "分": 1.0, "時間": 60.0, "日": 1440.0, "週": 10080.0, "週間": 10080.0},
+_SCALE_FAMILIES: list[dict[str, int | Fraction]] = [
+    {"秒": Fraction(1, 60), "分": 1, "時間": 60, "日": 1440, "週": 10080, "週間": 10080},
     {
-        "mm": 0.001, "cm": 0.01, "m": 1.0, "km": 1000.0,
-        "ミリメートル": 0.001, "センチメートル": 0.01, "メートル": 1.0, "キロメートル": 1000.0,
+        "mm": Fraction(1, 1000), "cm": Fraction(1, 100), "m": 1, "km": 1000,
+        "ミリメートル": Fraction(1, 1000), "センチメートル": Fraction(1, 100),
+        "メートル": 1, "キロメートル": 1000,
     },
-    {"g": 1.0, "kg": 1000.0, "グラム": 1.0, "キログラム": 1000.0},
-    {"ml": 0.001, "cc": 0.001, "L": 1.0, "ミリリットル": 0.001, "リットル": 1.0},
+    {"g": 1, "kg": 1000, "グラム": 1, "キログラム": 1000},
+    {
+        "ml": Fraction(1, 1000), "cc": Fraction(1, 1000), "L": 1,
+        "ミリリットル": Fraction(1, 1000), "リットル": 1,
+    },
 ]
 _UNIT_SCALE = {u: (i, s) for i, fam in enumerate(_SCALE_FAMILIES) for u, s in fam.items()}
+_CONV_WORD_UNITS = MappingProxyType({
+    "second": "秒", "minute": "分", "hour": "時間", "day": "日", "week": "週",
+    "millimeter": "mm", "centimeter": "cm", "meter": "m", "kilometer": "km",
+    "millimetre": "mm", "centimetre": "cm", "metre": "m", "kilometre": "km",
+    "gram": "g", "kilogram": "kg", "milliliter": "ml", "liter": "L",
+    "millilitre": "ml", "litre": "L",
+})
 # Dedicated pair extractor — separate from _UNIT_NUM_RE because the unit check
-# deliberately excludes 時/分/秒/日 (indistinguishable from date chains), but
-# conversion pairs only ever SUPPRESS flags, and only same-family equality
-# suppresses, so the ambiguity that justified exclusion cannot cause a miss.
-_CONV_NUM_RE = re.compile(r"(\d+(?:\.\d+)?)(週間|時間|日|週|秒|分|[a-zA-Zμµ°%]+|[ァ-ヶー]+)")
+# deliberately excludes 時/分/秒/日 (ambiguous in date chains).
+_CONV_NUM_RE = re.compile(
+    r"((?<!\d)[+\-−])?(\d+(?:\.\d+)?)[ \t]*(週間|時間|日|週|秒|分|[a-zA-Zμµ°%]+|[ァ-ヶー]+)"
+)
 
 
-def _conv_values(text: str) -> set[tuple[int, float]]:
+def _conversion_pairs(text: str) -> Iterator[tuple[re.Match[str], int, Fraction]]:
+    for match in _CONV_NUM_RE.finditer(text):
+        sign, number, unit = match.groups()
+        alias = unit.casefold().removesuffix("s")
+        entry = _UNIT_SCALE.get(_CONV_WORD_UNITS.get(alias, unit))
+        if entry is None or (unit == "日" and text[:match.start()].rstrip().endswith("月")):
+            continue
+        family, scale = entry
+        value = Fraction(Decimal(number)) * scale
+        yield match, family, -value if sign in ("-", "−") else value
+
+
+def _conv_values(text: str) -> set[tuple[int, Fraction]]:
     """(family, canonical value) pairs extractable from text, including
     adjacent same-family sums — "1時間30分" yields (time, 60), (time, 30),
     and (time, 90)."""
     t = _NUM_COMMA_RE.sub("", unicodedata.normalize("NFKC", text))
-    ms = list(_CONV_NUM_RE.finditer(t))
-    vals: set[tuple[int, float]] = set()
-    for i, m in enumerate(ms):
-        ent = _UNIT_SCALE.get(m.group(2))
-        if ent is None:
-            continue
-        fam, sc = ent
-        acc = float(m.group(1)) * sc
+    ms = list(_conversion_pairs(t))
+    vals: set[tuple[int, Fraction]] = set()
+    for i, (_, fam, acc) in enumerate(ms):
         vals.add((fam, acc))
         for j in range(i + 1, len(ms)):
-            nxt = ms[j]
-            ent2 = _UNIT_SCALE.get(nxt.group(2))
+            nxt, next_family, value = ms[j]
             # Only whitespace or the additive conjunction 'と' may join a
             # same-family chain — '、', ',', '・', '/' enumerate separate
             # values: '1時間、30分' asserts 60 and 30, never 90.
-            gap = t[ms[j - 1].end():nxt.start()]
+            prev = ms[j - 1][0]
+            gap = t[prev.end():nxt.start()]
             if (
-                ent2 is None
-                or ent2[0] != fam
+                next_family != fam
+                or nxt.group(1) is not None
+                or (
+                    ("\n" in gap or "\r" in gap)
+                    and any(
+                        m.group(3) not in _UNIT_SCALE or m.end(2) != m.start(3)
+                        for m in (prev, nxt)
+                    )
+                )
                 or not set(gap) <= {" ", "\t", "\n", "\r", "　", "と"}
             ):
                 break
-            acc += float(nxt.group(1)) * ent2[1]
+            acc += -value if acc < 0 else value
             vals.add((fam, acc))
     return vals
 
@@ -1072,13 +1099,10 @@ def numeric_mismatches(text: str, source_texts: dict[int, str]) -> list[int]:
                 # same canonical value in the same family — "300円" against a
                 # source saying "5時間" (→300min) stays flagged because 円 is
                 # not a time unit.
-                conv_by_num: dict[str, set[tuple[int, float]]] = {}
-                for m in _CONV_NUM_RE.finditer(claim_n):
-                    ent = _UNIT_SCALE.get(m.group(2))
-                    if ent is not None:
-                        conv_by_num.setdefault(m.group(1), set()).add(
-                            (ent[0], float(m.group(1)) * ent[1])
-                        )
+                conv_by_num: dict[str, set[tuple[int, Fraction]]] = {}
+                conv_text = _NUM_COMMA_RE.sub("", claim_n)
+                for match, family, value in _conversion_pairs(conv_text):
+                    conv_by_num.setdefault(_digit_fold(match.group(2)), set()).add((family, value))
                 # Rate restatements (v0.2.214): a claim asserting "50%" matches a
                 # source writing the same rate as the bare fraction "0.5", and a
                 # bare-fraction claim "0.5" matches a source asserting "50%" — but
@@ -1091,14 +1115,14 @@ def numeric_mismatches(text: str, source_texts: dict[int, str]) -> list[int]:
                 def _num_missing(
                     num: str,
                     n: int,
-                    conv: dict[str, set[tuple[int, float]]],
+                    conv: dict[str, set[tuple[int, Fraction]]],
                     rate: set[str],
                 ) -> bool:
                     decimal_prefix = num if "." in num else num + "."
                     if (
                         num in src_nums[n]
                         or any(value.startswith(decimal_prefix) for value in src_decimals[n])
-                        or not conv.get(num, set()).isdisjoint(src_conv[n])
+                        or (num in conv and conv[num] <= src_conv[n])
                     ):
                         return False
                     f = float(num)

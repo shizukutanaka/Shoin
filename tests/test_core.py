@@ -11248,6 +11248,44 @@ class TestNumericMismatches(unittest.TestCase):
             [1],
         )
 
+    def test_numeric_unit_conversion_accepts_spaced_and_spelled_units_exactly(self) -> None:
+        from shoin.citation import make_report
+
+        for claim, source in (
+            ("The route is 1.25 kilometers long", "The route is 1,250 meters long."),
+            ("The crate weighs 0.75 kilograms", "The crate weighs 750 grams."),
+            ("It takes 75 minutes", "It takes 1.25 hours."),
+            ("The road is 1,001 m long", "The road is 1.001 km long."),
+            ("区間の長さは1,001メートルである", "区間の長さは1.001キロメートルである。"),
+            ("待ち時間は１５０秒である", "待ち時間は2.5分である。"),
+            ("作業時間の合計は90分だった", "所要は30分と1時間だった。"),
+            ("作業時間の合計は90分だった", "所要は40分と50分だった。"),
+        ):
+            with self.subTest(claim=claim):
+                report = make_report(f"{claim} [S1].", ["Source"], source_bodies=[source])
+                self.assertFalse(report.get("numeric_mismatch"))
+
+    def test_numeric_unit_conversion_does_not_excuse_different_values_or_families(self) -> None:
+        from shoin.citation import make_report
+
+        for claim, source in (
+            ("The road is 1,002 meters long", "The road is 1.001 kilometers long."),
+            ("The load weighs 290 kilograms", "The road is 0.29 kilometers long."),
+            ("The road is 1,001 meters long", "The road is -1.001 kilometers long."),
+            ("It takes 456 hours", "点検は4月19日に行われた。"),
+            ("The lot is 40 meters long", "North edge: 0.01 kilometers\nSouth edge: 30 meters."),
+            ("The lot is 40 meters long", "10 meters, 30 meters."),
+            ("The lot is 40 meters long", "0.01 kilometers\n30 meters."),
+            ("The reading was 350 grams", "The reading was 0.35 kilogrammesque units."),
+            (
+                "The cable is 1.25 kilometers long and the crate weighs 1.25 kilograms",
+                "The cable is 1250 meters long.",
+            ),
+        ):
+            with self.subTest(claim=claim):
+                report = make_report(f"{claim} [S1].", ["Source"], source_bodies=[source])
+                self.assertEqual(report["numeric_mismatch"], [1])
+
     def test_enumerated_durations_do_not_sum(self) -> None:
         """v0.2.570: '1時間、30分' lists two durations — the enumeration
         separator must break the same-family chain.  Summing it registered
@@ -22464,9 +22502,9 @@ _EXCEPT_CATALOG = {
 _DYNAMIC_COMPILE_CATALOG = {
     # +1 by the v0.2.750 accel import in chunk.py.
     "chunk.py:214",
-    "citation.py:671", "citation.py:675", "citation.py:687",
-    "citation.py:688", "citation.py:725", "citation.py:738",
-    "citation.py:1135", "citation.py:1542", "citation.py:1783",
+    "citation.py:673", "citation.py:677", "citation.py:689",
+    "citation.py:690", "citation.py:727", "citation.py:740",
+    "citation.py:1159", "citation.py:1566", "citation.py:1807",
     "qa.py:288",  # Escaped query spelling variants with fixed word boundaries.
     # +2 by the v0.2.750 import block (accel / sqlite3).
     "search.py:79",
@@ -28568,7 +28606,7 @@ class TestResidualGuards(unittest.TestCase):
         baseline: dict[str, list[int]] = {
             # +1 by the v0.2.750 accel import in chunk.py (212 -> 213).
             "chunk.py": [214],
-            "citation.py": [671, 675, 687, 688, 738, 1135, 1542, 1783],
+            "citation.py": [673, 677, 689, 690, 740, 1159, 1566, 1807],
             # +1: _CJK_RUN_RE interpolates _CJK_WORD_NEG_CLASS, a module
             # constant character class — same static-constant category as
             # the other sites (v0.2.650 suggestion oracle). Both search.py

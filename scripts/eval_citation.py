@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 from pathlib import Path
 
@@ -16,16 +17,22 @@ CHECKS = (
 
 
 def main() -> None:
-    cases = json.loads((FIXTURES / "cases.json").read_text(encoding="utf-8"))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--suite", choices=("cases", "numeric"), default="cases")
+    args = parser.parse_args()
+    cases = json.loads((FIXTURES / f"{args.suite}.json").read_text(encoding="utf-8"))
     sources = {path.stem: path.read_text(encoding="utf-8") for path in FIXTURES.glob("*.txt")}
-    counts = {check: [0, 0, 0] for check in CHECKS}
+    checks = CHECKS if args.suite == "cases" else ("numeric_mismatch",)
+    counts = {check: [0, 0, 0] for check in checks}
     for label, names, answer, expected_labels in cases:
         expected = set(expected_labels)
         if not expected <= counts.keys():
             raise ValueError(f"{label}: unknown expected checks {expected - counts.keys()}")
         report = make_report(answer, names, source_bodies=[sources[name] for name in names])
-        actual = {check for check in CHECKS if report.get(check)}
-        if set(report.get("uncited", [])) - set(report.get("uncited_supported", [])):
+        actual = {check for check in checks if report.get(check)}
+        if "uncited_unsupported" in counts and (
+            set(report.get("uncited", [])) - set(report.get("uncited_supported", []))
+        ):
             actual.add("uncited_unsupported")
         for idx, outcomes in enumerate((expected & actual, actual - expected, expected - actual)):
             for check in outcomes:
