@@ -766,7 +766,7 @@ _CONV_WORD_UNITS = MappingProxyType({
     "millilitre": "ml", "litre": "L",
 })
 # Dedicated pair extractor — separate from _UNIT_NUM_RE because the unit check
-# deliberately excludes 時/分/秒/日 (ambiguous in date chains).
+# needs stricter handling of ambiguous calendar and clock notation.
 _CONV_NUM_RE = re.compile(
     r"((?<!\d)[+\-−])?(\d+(?:\.\d+)?)[ \t]*(週間|時間|日|週|秒|分|[a-zA-Zμµ°%]+|[ァ-ヶー]+)"
 )
@@ -1147,9 +1147,7 @@ def numeric_mismatches(text: str, source_texts: dict[int, str]) -> list[int]:
 #   (% and ° included since 25%, 25°C read as single tokens)
 # - katakana units: キロ, メートル, ドル, パーセント — a >=1-char run
 # - a fixed counter-kanji set (persons/items/machines/currency/orders):
-#   time counters (年月日時分秒) are deliberately EXCLUDED — date chains like
-#   "2024年3月" make a bare 年 ambiguous between "year count" and "date part",
-#   so checking it would be noise, not signal.
+#   calendar counters 年月日 and clock marker 時 are excluded.
 _UNIT_ASCII = r"[a-zA-Zμµ°%]+"
 _UNIT_KANA = r"[ァ-ヶー]+"
 _UNIT_KANJI = (
@@ -1157,8 +1155,14 @@ _UNIT_KANJI = (
     "席便着足組粒錠滴羽匹杯両円倍億万千"
 )
 _UNIT_NUM_RE = re.compile(
-    rf"(\d+(?:\.\d+)?)([ \t]*)({_UNIT_ASCII}|{_UNIT_KANA}|[{_UNIT_KANJI}]+)"
+    rf"((?<!\d)[+\-−])?(\d+(?:\.\d+)?)([ \t]*)"
+    rf"((?i:percentage[ \t]+points?)(?![a-zA-Z])|{_UNIT_ASCII}|{_UNIT_KANA}"
+    rf"|時間|分|秒|[{_UNIT_KANJI}]+)"
 )
+_UNIT_WORDS = MappingProxyType({
+    "dollar": "ドル", "euro": "ユーロ", "yen": "円", "percent": "%",
+    "point": "ポイント", "percentage point": "ポイント",
+})
 
 # Same-unit spellings across scripts (v0.2.191). NFKC already folds the
 # composed forms (㎞→km, ℓ→l, ％→%), so what remains are genuine aliases:
@@ -1246,15 +1250,38 @@ _UNIT_ALIASES: dict[str, frozenset[str]] = {
 }
 
 
-def _unit_pairs(text: str) -> list[tuple[str, str]]:
-    """(number, unit) pairs for significant numbers (same threshold as _numbers)."""
+def _unit_pairs(text: str) -> list[tuple[str, str, bool]]:
+    """Significant (number, unit, negative) triples."""
     t = _NUM_COMMA_RE.sub("", unicodedata.normalize("NFKC", text))
-    return [
-        (m.group(1), m.group(3))
-        for m in _UNIT_NUM_RE.finditer(t)
-        if ("." in m.group(1) or len(m.group(1)) >= 2)
-        and (not m.group(2) or m.group(3) in _UNIT_SCALE or m.group(3) in _UNIT_ALIASES)
-    ]
+    pairs: list[tuple[str, str, bool]] = []
+    for match in _UNIT_NUM_RE.finditer(t):
+        sign, number, gap, raw_unit = match.groups()
+        if "." not in number and len(number) < 2:
+            continue
+        word = " ".join(raw_unit.casefold().split()).removesuffix("s")
+        unit = _CONV_WORD_UNITS.get(word, _UNIT_WORDS.get(word, raw_unit))
+        if unit in ("分", "秒"):
+            before = t[:match.start()].rstrip()
+            after = t[match.end():].lstrip()
+            if before.endswith(("時", "割", "分")) or (
+                unit == "分" and re.match(r"の[ \t]*(?:\d|[一二三四五六七八九十百千万〇零])", after)
+            ):
+                continue
+        if gap and unit not in _UNIT_SCALE and unit not in _UNIT_ALIASES and unit != "ポイント":
+            if not all(c in _UNIT_KANJI for c in unit) or re.match(r"[一-龯]", t[match.end():]):
+                continue
+        pairs.append((_digit_fold(number), unit, sign in ("-", "−")))
+    return pairs
+
+
+def _unit_quantity(pair: tuple[str, str, bool]) -> tuple[int, Fraction] | None:
+    num, unit, negative = pair
+    entry = _UNIT_SCALE.get(unit)
+    if entry is None:
+        return None
+    family, scale = entry
+    value = Fraction(Decimal(num)) * scale
+    return family, -value if negative else value
 
 
 def _units_compat(a: str, b: str) -> bool:
@@ -1322,11 +1349,17 @@ def unit_mismatches(text: str, source_texts: dict[int, str]) -> list[int]:
                 claims_n = [claim_text]
             for claim_n in claims_n:
                 flagged = False
-                for num, unit in _unit_pairs(claim_n):
-                    if num not in src_norm[n]:
-                        continue  # absent number — numeric_mismatches()' signal
-                    units_n = [v for num2, v in src_units[n] if num2 == num]
+                for pair in _unit_pairs(claim_n):
+                    num, unit, _ = pair
+                    units_n = [v for num2, v, _ in src_units[n] if num2 == num]
                     if units_n and not any(_units_compat(unit, v) for v in units_n):
+                        quantity = _unit_quantity(pair)
+                        if quantity is not None and any(
+                            _unit_quantity(other) == quantity
+                            for other in src_units[n]
+                            if other[1] != unit
+                        ):
+                            continue
                         out.add(n)
                         flagged = True
                         break
