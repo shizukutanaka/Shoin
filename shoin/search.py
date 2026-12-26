@@ -465,6 +465,16 @@ _SYNONYM_GROUPS: tuple[tuple[str, ...], ...] = (
     ("env", "environment"), ("info", "information"),
     ("stats", "statistics"), ("admin", "administrator"),
     ("bug", "defect"), ("dir", "directory"),
+    # Public buildings and visitor services.
+    ("入口", "entrance"), ("出口", "exit"), ("非常口", "emergency exit"),
+    ("階段", "staircase", "stairway"), ("エレベーター", "elevator"),
+    ("避難", "evacuation"), ("トイレ", "restroom"),
+    ("受付窓口", "reception desk"), ("案内所", "information desk"),
+    ("クローク", "cloakroom"), ("忘れ物", "lost property", "lost item"),
+    ("駐車場", "car park", "parking lot"), ("駐輪場", "bicycle parking"),
+    ("連絡先", "contact details", "contact number"),
+    ("閲覧室", "reading room"), ("返却箱", "return box"),
+    ("清掃", "cleaning"), ("授乳室", "nursing room"),
 )
 
 
@@ -703,7 +713,8 @@ def _fts_escape(term: str) -> str:
 
 
 def _search_terms(query: str) -> list[str]:
-    return query_terms(normalize_search(query)) + _numeric_query_terms(query)
+    normalized = normalize_search(query)
+    return query_terms(normalized) + _synonym_phrases(normalized) + _numeric_query_terms(query)
 
 
 def _search_variants(term: str) -> list[str]:
@@ -2210,3 +2221,26 @@ def _embedded_synonyms(term: str) -> list[str]:
     if runs == term:
         return []
     return [v for run in runs.split() for v in _SYNONYMS.get(run, ())]
+
+
+_SYNONYM_PHRASES = frozenset(term for term in _SYNONYMS if " " in term)
+_MAX_SYNONYM_WORDS = max((len(term.split()) for term in _SYNONYM_PHRASES), default=0)
+
+
+def _synonym_phrases(query: str) -> list[str]:
+    """Recognize dictionary phrases without treating their component words as synonyms."""
+    recent: list[str] = []
+    found: dict[str, None] = {}
+    end = 0
+    for word in _WORD_RE.finditer(query):
+        if not query[end:word.start()].isspace():
+            recent.clear()
+        recent.append(word[0].casefold())
+        if len(recent) > _MAX_SYNONYM_WORDS:
+            recent.pop(0)
+        for size in range(2, len(recent) + 1):
+            phrase = " ".join(recent[-size:])
+            if phrase in _SYNONYM_PHRASES:
+                found[phrase] = None
+        end = word.end()
+    return list(found)

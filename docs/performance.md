@@ -75,6 +75,39 @@ No labeled passage moved down in either set. The remaining miss is the
 English entrance instruction in an all-Japanese multi-source question;
 it was already absent from the lexical candidate pool.
 
+### Cross-language lexical retrieval
+
+The same `--set all` command now includes a separate
+[`crosslingual/`](retrieval-fixtures/crosslingual/) notebook: eight Japanese
+questions about an English gallery handbook and eight English questions
+about a Japanese library guide. The documents and labels were committed
+before the first run (`61a18cc`). No translation service or embeddings
+were used.
+
+| Set | Cases | Recall@8 before → after | MRR@8 before → after |
+|---|---:|---:|---:|
+| Development | 19 | 1.0000 → 1.0000 | 0.9737 → 0.9737 |
+| Earlier held-out | 44 | 0.9886 → 1.0000 | 0.9659 → 0.9659 |
+| Japanese → English | 8 | 0.0000 → 0.7500 | 0.0000 → 0.6875 |
+| English → Japanese | 8 | 0.0000 → 0.8750 | 0.0000 → 0.5625 |
+| Cross-language overall | 16 | 0.0000 → 0.8125 | 0.0000 → 0.6250 |
+
+On `e11fcbd`, the earlier held-out entrance passage did not enter the
+BM25 candidate pool. Adding the English search term manually recovered it;
+repeating the Japanese term did not. The offline synonym table now covers
+more vocabulary for public buildings and visitor services, and English
+dictionary phrases such as `return box` are recognized as units. A single
+word such as `box` does not trigger the phrase's Japanese equivalent.
+The entrance passage now ranks second, alongside the original Japanese
+power-outage passage at rank one. No previously retrieved labeled passage
+moved down in any set.
+
+This small corpus guided the dictionary update; it does not establish
+accuracy on unseen documents or arbitrary languages. The three remaining
+misses illustrate the limits: a paraphrase about a large-print guide, the
+Japanese spelling of lost property embedded within a phrase, and a
+library-card replacement question.
+
 ## Large local sources: ingest, indexing, and re-extraction
 
 ```sh

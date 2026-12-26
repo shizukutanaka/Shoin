@@ -21572,6 +21572,31 @@ class TestWidthVariants(unittest.TestCase):
             self.assertNotIn('"data"', fts_query("データベースはどこですか"))
             self.assertNotIn('"incident"', fts_query("障害者の窓口はどこですか"))
 
+    def test_bilingual_venue_terms_and_whole_phrases(self) -> None:
+        with Store() as store:
+            nb_id = store.create_notebook("Visitor guide").id
+            source = store.add_source(nb_id, "md", "Facilities", "facilities.md", "facilities")
+            entrance, parking, returns, exit_id = store.add_chunks(source.id, [
+                "The entrance is at the end of the courtyard.",
+                "The parking lot closes at sundown.",
+                "返却箱は外に置いてある。",
+                "出口は午後六時に閉鎖する。",
+            ])
+            for query, want in (
+                ("正面の入口はどこですか？", entrance),
+                ("来館者用の駐車場は何時に閉まりますか？", parking),
+                ("Where is the ｒｅｔｕｒｎ　ｂｏｘ?", returns),
+                ("When does the exit close?", exit_id),
+            ):
+                with self.subTest(query=query):
+                    hits = {h.chunk_id: h for h in retrieve(store, nb_id, query)}
+                    self.assertIn(want, hits)
+                    self.assertGreater(hits[want].detail["lex"], 0)
+            self.assertIn('"parking lot"', fts_query("駐車場はどこですか"))
+            self.assertIn('"返却箱"', fts_query("return box"))
+            self.assertNotIn('"返却箱"', fts_query("return? box"))
+            self.assertNotIn('"返却箱"', fts_query("box"))
+
     def test_term_variants_numeric_spellings(self) -> None:
         """v0.2.213: a digit term should also retrieve its shorthand spellings."""
         v = term_variants("32000")
@@ -22396,7 +22421,7 @@ _DYNAMIC_COMPILE_CATALOG = {
     # +21 by the v0.2.747 LIKE-score CTE comment block in bm25_search;
     # +72 by v0.2.750 (imports +2, the LIKE pool's move into
     # _like_pool_rows/_like_pool_accel below bm25_search).
-    "search.py:1131",
+    "search.py:1142",
     # +1: _CJK_RUN_RE — rf-string over the _CJK_WORD_NEG_CLASS constant
     # character class (v0.2.650 suggestion oracle; shifted to 1935 by
     # the v0.2.662 synonym-table block, to 1965 by the v0.2.742 mmr
@@ -22405,7 +22430,7 @@ _DYNAMIC_COMPILE_CATALOG = {
     # by the v0.2.745 import block + bigram-LRU cache block, to 2040
     # by the v0.2.747 LIKE-score CTE comment block, to 2191 by
     # v0.2.750 (the shifts above plus _vector_search_accel).
-    "search.py:2081",
+    "search.py:2092",
     "store.py:544",  # Escaped single-character class for the fallback pool.
 }
 _ERROR_CODE_CATALOG = {
@@ -25483,7 +25508,7 @@ class TestResidualGuards(unittest.TestCase):
         # +153 lines (702 -> 855); +3 more by v0.2.745's import block
         # (855 -> 858); +2 by v0.2.750's import block (858 -> 860).
         self.assertEqual(
-            sites, ["search.py:844"],
+            sites, ["search.py:855"],
             f"MATCH sites drifted: {sites}",
         )
 
@@ -28500,7 +28525,7 @@ class TestResidualGuards(unittest.TestCase):
             # by the v0.2.747 LIKE-score CTE comment block.
             # The vector scan uses nullcontext for an existing snapshot;
             # the single shared projection also moves the _CJK_RUN_RE site.
-            "search.py": [79, 2081],
+            "search.py": [79, 2092],
             "store.py": [544],
         }
         shoin_dir = Path(__file__).resolve().parent.parent / "shoin"
@@ -28592,7 +28617,7 @@ class TestResidualGuards(unittest.TestCase):
             "citation.py": 5,
             "export.py": 3,
             "ingest.py": 1,
-            "search.py": 6,
+            "search.py": 7,  # Dictionary phrases accept Unicode whitespace between words.
         }
         preds = {
             "isdigit", "isnumeric", "isdecimal",

@@ -49,9 +49,11 @@ def evaluate(fixtures: Path) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--set", choices=("dev", "heldout", "all"), default="dev")
+    sets = {"dev": FIXTURES, "heldout": FIXTURES / "heldout",
+            "crosslingual": FIXTURES / "crosslingual"}
+    parser.add_argument("--set", choices=(*sets, "all"), default="dev")
     selected = parser.parse_args().set
-    for label, fixtures in (("dev", FIXTURES), ("heldout", FIXTURES / "heldout")):
+    for label, fixtures in sets.items():
         if selected in (label, "all"):
             print(f"=== {label} ===")
             evaluate(fixtures)
