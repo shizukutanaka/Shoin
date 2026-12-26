@@ -21542,6 +21542,30 @@ class TestWidthVariants(unittest.TestCase):
         finally:
             st.close()
 
+    def test_embedded_synonyms_in_unspaced_japanese_queries(self) -> None:
+        with Store() as store:
+            nb_id = store.create_notebook("Handover").id
+            source = store.add_source(nb_id, "md", "Notes", "notes.md", "notes")
+            backup, incident, legacy = store.add_chunks(source.id, [
+                "The backup is retained for 45 days.",
+                "The incident log is in the red binder.",
+                "The legacy backup is retained for seven days.",
+            ])
+            for query, want in (
+                ("記録のﾊﾞｯｸｱｯﾌﾟは何日間残る？ -legacy", backup),
+                ("AI 記録のバックアップは何日間残る？ -legacy", backup),
+                ("障害の記録はどこに残す？", incident),
+            ):
+                with self.subTest(query=query):
+                    hits = retrieve(store, nb_id, query)
+                    self.assertEqual(hits[0].chunk_id, want)
+                    self.assertGreater(hits[0].detail["lex"], 0)
+                    self.assertNotIn(legacy, [hit.chunk_id for hit in hits])
+            self.assertIn('"backup"', fts_query("記録のバックアップは何日間残る"))
+            self.assertNotIn('"base"', fts_query("データベースはどこですか"))
+            self.assertNotIn('"data"', fts_query("データベースはどこですか"))
+            self.assertNotIn('"incident"', fts_query("障害者の窓口はどこですか"))
+
     def test_term_variants_numeric_spellings(self) -> None:
         """v0.2.213: a digit term should also retrieve its shorthand spellings."""
         v = term_variants("32000")
@@ -22366,7 +22390,7 @@ _DYNAMIC_COMPILE_CATALOG = {
     # +21 by the v0.2.747 LIKE-score CTE comment block in bm25_search;
     # +72 by v0.2.750 (imports +2, the LIKE pool's move into
     # _like_pool_rows/_like_pool_accel below bm25_search).
-    "search.py:1130",
+    "search.py:1131",
     # +1: _CJK_RUN_RE — rf-string over the _CJK_WORD_NEG_CLASS constant
     # character class (v0.2.650 suggestion oracle; shifted to 1935 by
     # the v0.2.662 synonym-table block, to 1965 by the v0.2.742 mmr
@@ -22375,7 +22399,7 @@ _DYNAMIC_COMPILE_CATALOG = {
     # by the v0.2.745 import block + bigram-LRU cache block, to 2040
     # by the v0.2.747 LIKE-score CTE comment block, to 2191 by
     # v0.2.750 (the shifts above plus _vector_search_accel).
-    "search.py:2080",
+    "search.py:2081",
     "store.py:544",  # Escaped single-character class for the fallback pool.
 }
 _ERROR_CODE_CATALOG = {
@@ -25453,7 +25477,7 @@ class TestResidualGuards(unittest.TestCase):
         # +153 lines (702 -> 855); +3 more by v0.2.745's import block
         # (855 -> 858); +2 by v0.2.750's import block (858 -> 860).
         self.assertEqual(
-            sites, ["search.py:843"],
+            sites, ["search.py:844"],
             f"MATCH sites drifted: {sites}",
         )
 
@@ -28470,7 +28494,7 @@ class TestResidualGuards(unittest.TestCase):
             # by the v0.2.747 LIKE-score CTE comment block.
             # The vector scan uses nullcontext for an existing snapshot;
             # the single shared projection also moves the _CJK_RUN_RE site.
-            "search.py": [79, 2080],
+            "search.py": [79, 2081],
             "store.py": [544],
         }
         shoin_dir = Path(__file__).resolve().parent.parent / "shoin"

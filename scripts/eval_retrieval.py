@@ -1,0 +1,49 @@
+"""Measure passage-level lexical retrieval on the checked-in offline corpus."""
+
+from __future__ import annotations
+
+import json
+from collections import defaultdict
+from pathlib import Path
+from statistics import mean
+
+from shoin.pipeline import index_source
+from shoin.search import retrieve
+from shoin.store import Store
+
+FIXTURES = Path(__file__).resolve().parents[1] / "docs" / "retrieval-fixtures"
+K = 8
+
+
+def main() -> None:
+    cases = json.loads((FIXTURES / "cases.json").read_text(encoding="utf-8"))
+    scores: dict[str, list[tuple[float, float]]] = defaultdict(list)
+    with Store() as store:
+        notebook = store.create_notebook("Offline retrieval evidence").id
+        sources = {}
+        for path in sorted(FIXTURES.glob("*.md")):
+            sources[path.stem] = index_source(store, notebook, str(path)).source.id
+        for category, question, evidence in cases:
+            expected = set()
+            for name, excerpt in evidence:
+                matching = [
+                    chunk.id for chunk in store.chunks_for_source(sources[name])
+                    if excerpt in chunk.text
+                ]
+                if len(matching) != 1:
+                    raise ValueError(f"{name}: expected one chunk containing {excerpt!r}")
+                expected.add(matching[0])
+            hits = retrieve(store, notebook, question, k=K)
+            ranks = [rank for rank, hit in enumerate(hits, 1) if hit.chunk_id in expected]
+            recall = len(ranks) / len(expected)
+            rr = 1 / ranks[0] if ranks else 0.0
+            scores[category].append((recall, rr))
+            print(f"{category:14} ranks={ranks!s:9} {question}")
+    overall = [score for group in scores.values() for score in group]
+    for label, group in [*scores.items(), ("overall", overall)]:
+        recalls, rrs = zip(*group, strict=True)
+        print(f"{label:14} n={len(group):2} recall@{K}={mean(recalls):.4f} MRR@{K}={mean(rrs):.4f}")
+
+
+if __name__ == "__main__":
+    main()

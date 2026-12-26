@@ -707,7 +707,8 @@ def _search_terms(query: str) -> list[str]:
 
 
 def _search_variants(term: str) -> list[str]:
-    return list(dict.fromkeys(normalize_search(v) for v in term_variants(term)))
+    variants = [*term_variants(term), *_embedded_synonyms(term)]
+    return list(dict.fromkeys(map(normalize_search, variants)))
 
 
 def fts_query(query: str) -> str:
@@ -727,7 +728,7 @@ def fts_query(query: str) -> str:
         # term — exploding one into trigrams would OR each gram as an
         # independent needle ('kata' in a context hits the 'ata' gram of
         # 'database'), so they emit whole only, like an ASCII term.
-        synonyms = set(_synonym_variants(raw_term))
+        synonyms = {*_synonym_variants(raw_term), *_embedded_synonyms(raw_term)}
         for variant in _search_variants(raw_term):
             # Shorter-than-trigram variants contribute nothing here (the gram
             # comprehension below is simply empty); bm25_search's coverage check
@@ -780,7 +781,7 @@ def _fallback_needles(query: str) -> list[str]:
             continue
         if not keep_stopwords and raw_term.lower() in _ASCII_STOPWORDS:
             continue
-        synonyms = set(_synonym_variants(raw_term))
+        synonyms = {*_synonym_variants(raw_term), *_embedded_synonyms(raw_term)}
         for term in _search_variants(raw_term):
             if term in synonyms:
                 # Whole-word needles only: a synonym's bigrams would substring-
@@ -1552,7 +1553,7 @@ def _cjk_fallback_grams(query: str) -> set[str]:
     for term in query_terms(normalize_search(query)):
         if not is_cjk(term[0]):
             continue
-        synonyms = set(_synonym_variants(term))
+        synonyms = {*_synonym_variants(term), *_embedded_synonyms(term)}
         for variant in _search_variants(term):
             if len(variant) > 3 and variant not in synonyms:
                 grams.update(_trigrams(variant.casefold()))
@@ -2191,3 +2192,21 @@ def suggest_corrections(
         if near is not None and near not in out:
             out.append(near)
     return out[:limit]
+
+
+_HIRAGANA_TO_SPACE = dict.fromkeys(range(0x3041, 0x3097), " ")
+
+
+def _embedded_synonyms(term: str) -> list[str]:
+    """Look up intact non-hiragana runs inside an unspaced Japanese term.
+
+    This is not a word segmenter: hiragana often surrounds key terms in
+    questions, but a shorter dictionary key inside a longer compound is
+    not evidence of the same meaning. Keep the original term and grams.
+    """
+    if not is_cjk(term[0]):
+        return []
+    runs = term.translate(_HIRAGANA_TO_SPACE)
+    if runs == term:
+        return []
+    return [v for run in runs.split() for v in _SYNONYMS.get(run, ())]
