@@ -204,6 +204,7 @@ _STRINGS: dict[str, dict[str, str]] = {
         "reindex.done": "✓ {n}/{total} チャンクを再埋め込みしました",
         "reindex.no_embed": "埋め込みモデル未設定 (SHOIN_EMBED_MODEL)。スキップ。",
         "note.added": "追加: [{id}] {title}",
+        "note.updated": "更新: [{id}] {title}",
         "note.deleted": "ノート削除完了",
         "note.empty": "ノートがありません。`shoin note add <書院ID> <題> <本文>` で追加。",
         "add.dir_empty": (
@@ -391,6 +392,7 @@ _STRINGS: dict[str, dict[str, str]] = {
         "help.watch.once": "1回だけ確認して終了",
         "help.reindex": "ノートブックの埋め込みを再構築",
         "help.note": "ノート管理",
+        "help.note.edit": "ノートの題と本文を更新",
         "help.source": "ソース管理",
         "help.source.refresh": "ソースの再取込 (URL、または元ファイルが残るファイルソース)",
         "help.source.reextract": (
@@ -546,6 +548,7 @@ _STRINGS: dict[str, dict[str, str]] = {
         "reindex.done": "✓ Re-embedded {n}/{total} chunks",
         "reindex.no_embed": "No embedding model set (SHOIN_EMBED_MODEL). Skipped.",
         "note.added": "Added: [{id}] {title}",
+        "note.updated": "Updated: [{id}] {title}",
         "note.deleted": "Note deleted",
         "note.empty": "No notes. Add one with `shoin note add <notebook_id> <title> <body>`.",
         "add.dir_empty": (
@@ -730,6 +733,7 @@ _STRINGS: dict[str, dict[str, str]] = {
         "help.watch.once": "Scan once and exit",
         "help.reindex": "Rebuild a notebook's embeddings",
         "help.note": "Manage notes",
+        "help.note.edit": "Update a note's title and body",
         "help.source": "Manage sources",
         "help.source.refresh": (
             "Re-fetch a source (URL, or a file source whose original file still exists)"
@@ -883,6 +887,10 @@ def _build_parser() -> argparse.ArgumentParser:
     note_add.add_argument("notebook_id", type=int)
     note_add.add_argument("title")
     note_add.add_argument("body")
+    note_edit = notesub.add_parser("edit", help=_t("help.note.edit"))
+    note_edit.add_argument("note_id", type=int)
+    note_edit.add_argument("title")
+    note_edit.add_argument("body")
     note_list = notesub.add_parser("list", help=_t("help.list"))
     note_list.add_argument("notebook_id", type=int)
     note_del = notesub.add_parser("delete", help=_t("help.delete"))
@@ -2271,13 +2279,19 @@ def _cmd_reindex(store: Store, llm: ChatBackend, args: argparse.Namespace) -> in
 
 def _cmd_note(store: Store, args: argparse.Namespace) -> int:
     action = str(args.action)
-    if action == "add":
-        # add_note() strips whitespace before persisting (store.py); echo the
+    if action in ("add", "edit"):
+        # The store strips whitespace before persisting; echo the
         # same stripped value here, not the raw CLI argument, matching the
         # v0.2.93/94/95/99 fix applied to this codebase's other echo sites.
         title = str(args.title).strip()
-        note_id = store.add_note(int(args.notebook_id), title, str(args.body))
-        print(_t("note.added", id=str(note_id), title=_one_line(title)))
+        body = str(args.body)
+        if action == "add":
+            note_id = store.add_note(int(args.notebook_id), title, body)
+            print(_t("note.added", id=str(note_id), title=_one_line(title)))
+        else:
+            note_id = int(args.note_id)
+            store.update_note(note_id, title, body)
+            print(_t("note.updated", id=str(note_id), title=_one_line(title)))
     elif action == "list":
         # Same empty-vs-nonexistent contract as `shoin messages list` above:
         # add_note() validates via get_notebook() but list_notes() does not.

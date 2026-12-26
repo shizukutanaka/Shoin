@@ -3440,7 +3440,8 @@ class Store:
 
     # --- notes / studio outputs ---
 
-    def add_note(self, notebook_id: int, title: str, body: str) -> int:
+    @staticmethod
+    def _validate_note(title: str, body: str) -> str:
         title = title.strip()
         if not title:
             raise StoreError("VALIDATION_REQUIRED_FIELD_MISSING", "note title is empty")
@@ -3456,6 +3457,10 @@ class Store:
             )
         _utf8(title, "title")
         _utf8(body, "body")
+        return title
+
+    def add_note(self, notebook_id: int, title: str, body: str) -> int:
+        title = self._validate_note(title, body)
         try:
             # Atomic INSERT+touch — same pending-leak guard as add_source
             # (v0.2.419): a failed touch must not leave the new note pending.
@@ -3485,6 +3490,18 @@ class Store:
                 f"notebook {notebook_id} was deleted during note insertion",
             ) from e
         return int(cur.lastrowid or 0)
+
+    def update_note(self, note_id: int, title: str, body: str) -> None:
+        title = self._validate_note(title, body)
+        with self.conn:
+            self.conn.execute("BEGIN IMMEDIATE")
+            row = self.conn.execute(
+                "SELECT notebook_id FROM notes WHERE id=?", (note_id,),
+            ).fetchone()
+            if row is None:
+                raise StoreError("NOTE_NOT_FOUND", f"note {note_id} not found")
+            self.conn.execute("UPDATE notes SET title=?, body=? WHERE id=?", (title, body, note_id))
+            self.touch_notebook(int(row["notebook_id"]))
 
     def list_notes(self, notebook_id: int) -> list[sqlite3.Row]:
         return list(
