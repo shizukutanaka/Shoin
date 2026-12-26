@@ -8091,6 +8091,26 @@ class TestIngest(unittest.TestCase):
 
 
 class TestSearch(unittest.TestCase):
+    def test_compound_retrieval_keeps_evidence_for_each_question(self) -> None:
+        from shoin.pipeline import index_source
+        from shoin.search import retrieve, retrieve_multi
+
+        fixtures = Path(__file__).resolve().parents[1] / "docs/retrieval-fixtures/compound"
+        query = (
+            "集会室の利用申請はいつまで？ What time does the harbor shuttle leave? "
+            "保存用冷蔵庫の警報はどこへ連絡する？"
+        )
+        with Store() as store:
+            notebook = store.create_notebook("Compound retrieval").id
+            for path in sorted(fixtures.glob("*.md")):
+                index_source(store, notebook, str(path))
+            hits = retrieve(store, notebook, query, k=8)
+            multi = retrieve_multi(store, notebook, [query], k=8)
+            self.assertEqual([hit.chunk_id for hit in hits], [hit.chunk_id for hit in multi])
+            self.assertLessEqual(len(hits), 8)
+            for excerpt in ("正午までに提出", "departs from Pier Seven", "内線１７５"):
+                self.assertTrue(any(excerpt in hit.text for hit in hits), excerpt)
+
     def test_bm25_and_vector_search_populate_hit_context(self) -> None:
         """bm25_search()/vector_search() must load each chunk's stored context
         onto the Hit so build_context() can surface the section (v0.2.130)."""
@@ -22656,7 +22676,7 @@ _DYNAMIC_COMPILE_CATALOG = {
     # by the v0.2.745 import block + bigram-LRU cache block, to 2040
     # by the v0.2.747 LIKE-score CTE comment block, to 2191 by
     # v0.2.750 (the shifts above plus _vector_search_accel).
-    "search.py:2092",
+    "search.py:2133",
     "store.py:544",  # Escaped single-character class for the fallback pool.
 }
 _ERROR_CODE_CATALOG = {
@@ -28751,7 +28771,7 @@ class TestResidualGuards(unittest.TestCase):
             # by the v0.2.747 LIKE-score CTE comment block.
             # The vector scan uses nullcontext for an existing snapshot;
             # the single shared projection also moves the _CJK_RUN_RE site.
-            "search.py": [79, 2092],
+            "search.py": [79, 2133],
             "store.py": [544],
         }
         shoin_dir = Path(__file__).resolve().parent.parent / "shoin"

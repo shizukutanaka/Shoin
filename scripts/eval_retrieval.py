@@ -44,13 +44,17 @@ def evaluate(fixtures: Path) -> None:
     overall = [score for group in scores.values() for score in group]
     for label, group in [*scores.items(), ("overall", overall)]:
         recalls, rrs = zip(*group, strict=True)
-        print(f"{label:14} n={len(group):2} recall@{K}={mean(recalls):.4f} MRR@{K}={mean(rrs):.4f}")
+        complete = mean(recall == 1 for recall in recalls)
+        print(
+            f"{label:14} n={len(group):2} all-evidence@{K}={complete:.4f} "
+            f"per-part@{K}={mean(recalls):.4f} MRR@{K}={mean(rrs):.4f}"
+        )
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     sets = {"dev": FIXTURES, "heldout": FIXTURES / "heldout",
-            "crosslingual": FIXTURES / "crosslingual"}
+            "crosslingual": FIXTURES / "crosslingual", "compound": FIXTURES / "compound"}
     parser.add_argument("--set", choices=(*sets, "all"), default="dev")
     selected = parser.parse_args().set
     for label, fixtures in sets.items():

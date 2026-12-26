@@ -30,10 +30,14 @@ BACKGROUND = (
     "The quarterly maintenance log records equipment inspections and repairs.",
     "Check inventory and coordination procedures before dispatching supplies.",
 )
+COMPOUND = (
+    "When does the evacuation generator start? What is the quarterly maintenance policy?",
+    "The quarterly maintenance policy requires a signed inspection report.",
+)
 
 
 def measure(
-    search: Callable[[], list[Hit]], expected: int, label: str, repeats: int, profile: bool,
+    search: Callable[[], list[Hit]], expected: set[int], label: str, repeats: int, profile: bool,
 ) -> None:
     hits = search()
     payload = json.dumps(
@@ -52,7 +56,7 @@ def measure(
     search()
     _, peak = tracemalloc.get_traced_memory()
     tracemalloc.stop()
-    recall = int(any(h.chunk_id == expected for h in hits))
+    recall = int(expected <= {h.chunk_id for h in hits})
     print(
         f"{label} {statistics.median(durations) * 1000:9.2f} ms"
         f"  {peak / 1024:8.1f} KiB  recall@8={recall}  {fingerprint}",
@@ -73,7 +77,7 @@ def run(chunks: int, repeats: int, profile: bool, embeddings: bool) -> None:
         } if embeddings else {}
         bodies = [
             f"{BACKGROUND[i % len(BACKGROUND)] * 8} 記録 {i}."
-            for i in range(chunks - len(CASES))
+            for i in range(chunks - len(CASES) - 1)
         ]
         for i in range(0, len(bodies), 500):
             source = store.add_source(nb.id, "txt", "Records", "local", f"records-{i}")
@@ -90,6 +94,8 @@ def run(chunks: int, repeats: int, profile: bool, embeddings: bool) -> None:
             if embeddings:
                 store.set_embedding(expected[name], queries[name])
         del bodies
+        source = store.add_source(nb.id, "txt", "Policy", "local", "policy")
+        policy = store.add_chunks(source.id, [COMPOUND[1]])[0]
 
         for name, query, _ in CASES:
             want_profile = profile and name == CASES[0][0]
@@ -97,17 +103,22 @@ def run(chunks: int, repeats: int, profile: bool, embeddings: bool) -> None:
                 query_vec = queries[name]
                 measure(
                     partial(vector_search, store, nb.id, query_vec, 8),
-                    expected[name], f"{chunks:6} {name:10} vector", repeats, want_profile,
+                    {expected[name]}, f"{chunks:6} {name:10} vector", repeats, want_profile,
                 )
                 measure(
                     partial(retrieve, store, nb.id, query, query_vec),
-                    expected[name], f"{chunks:6} {name:10} hybrid", repeats, want_profile,
+                    {expected[name]}, f"{chunks:6} {name:10} hybrid", repeats, want_profile,
                 )
             else:
                 measure(
                     partial(retrieve, store, nb.id, query),
-                    expected[name], f"{chunks:6} {name:10}", repeats, want_profile,
+                    {expected[name]}, f"{chunks:6} {name:10}", repeats, want_profile,
                 )
+        if not embeddings:
+            measure(
+                partial(retrieve, store, nb.id, COMPOUND[0]),
+                {expected["English"], policy}, f"{chunks:6} compound  ", repeats, False,
+            )
 
 
 def main() -> None:

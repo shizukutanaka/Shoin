@@ -294,6 +294,49 @@ misses illustrate the limits: a paraphrase about a large-print guide, the
 Japanese spelling of lost property embedded within a phrase, and a
 library-card replacement question.
 
+### Evidence coverage for compound questions
+
+```sh
+PYTHONPATH=. python scripts/eval_retrieval.py --set all
+python scripts/benchmark_retrieval.py --chunks 50000 --repeats 11
+```
+
+The 32 Japanese, English, and bilingual compound questions and their
+labeled passages were frozen in `e3e6cf1` before the first run. The cases
+include comparisons, three-part questions, and repetitive distractors.
+All-evidence Recall@8 counts a question only if every labeled chunk is
+retrieved. Per-part recall is the mean fraction of labeled chunks retrieved
+per question; MRR is the mean reciprocal rank of the first labeled chunk.
+Retrieval uses BM25 without embeddings or an LLM.
+
+| Set | All-evidence Recall@8 before → after | Per-part recall@8 before → after | MRR@8 before → after |
+|---|---:|---:|---:|
+| Development (19) | 1.0000 → 1.0000 | 1.0000 → 1.0000 | 0.9737 → 0.9737 |
+| Earlier held-out (44) | 1.0000 → 1.0000 | 1.0000 → 1.0000 | 0.9659 → 0.9659 |
+| Cross-language (16) | 0.8125 → 0.8125 | 0.8125 → 0.8125 | 0.6250 → 0.6250 |
+| Compound (32) | 0.9375 → 0.9688 | 0.9740 → 0.9844 | 0.9844 → 0.9844 |
+
+On `93d5b6c`, the English shuttle evidence for one three-part question
+entered the candidate pool at rank 23 but missed the final eight. The
+lexical path now reuses the existing pool to diversify across two or
+three visibly separated questions (question marks or English “and”
+followed by a question word). It uses lexical reranking and MMR per
+part and makes room at the end of the original selection for missing
+facet candidates. It does not issue additional database searches or
+change embedding retrieval. The shuttle evidence is now eighth, with
+the other two passages still first and fifth. One Japanese paraphrase
+of an English shuttle question remains unresolved.
+
+At 50,000 synthetic chunks on macOS arm64, the compound benchmark
+retrieved both labeled chunks after the change, versus one before.
+In 15 alternating measurements against the same notebook, the median
+was 531.55 ms with whole-query selection and 532.86 ms with facet
+selection (+0.25%, within run-to-run variability). In the standalone
+11-repeat runs (556.32 → 473.20 ms), the three unchanged single-part
+controls also ran faster, so the standalone decrease is not attributed
+to the patch. These synthetic cases informed the change and do not
+establish accuracy or latency on unseen notebooks.
+
 ## Large local sources: ingest, indexing, and re-extraction
 
 ```sh
