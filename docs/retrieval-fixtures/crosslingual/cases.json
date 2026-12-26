@@ -1,0 +1,18 @@
+[
+  ["JA-to-EN", "平日に使う入口はどこですか？", [["gallery", "glass doors facing Elm Street"]]],
+  ["JA-to-EN", "クロークはどの階にありますか？", [["gallery", "cloakroom is on the mezzanine"]]],
+  ["JA-to-EN", "エレベーターに一度に何人乗れますか？", [["gallery", "up to six passengers at a time"]]],
+  ["JA-to-EN", "避難したときどこに集合しますか？", [["gallery", "assemble at the fountain across the street"]]],
+  ["JA-to-EN", "車いすで使えるトイレはどこですか？", [["gallery", "accessible restroom is next to the ceramics room"]]],
+  ["JA-to-EN", "大きな文字の案内冊子はどこで借りられますか？", [["gallery", "Borrow a large-print guide from the information desk"]]],
+  ["JA-to-EN", "忘れ物は何日間保管されますか？", [["gallery", "hold lost property for thirty days"]]],
+  ["JA-to-EN", "来館者用の駐車場は何時に閉まりますか？", [["gallery", "public car park closes at 21:00"]]],
+  ["EN-to-JA", "When does the east exit close?", [["library", "東側の出口は閉館時刻の十五分前に閉鎖"]]],
+  ["EN-to-JA", "Where does the central staircase lead?", [["library", "中央の階段は二階の閲覧室"]]],
+  ["EN-to-JA", "What is the contact number for reporting damaged materials?", [["library", "連絡先の内線２４６"]]],
+  ["EN-to-JA", "What can I write with in the special reading room?", [["library", "筆記用具として鉛筆のみ使用"]]],
+  ["EN-to-JA", "Where is the book return box after closing?", [["library", "裏門脇の返却箱に入れる"]]],
+  ["EN-to-JA", "What do I need to replace a lost library card?", [["library", "身分証明書の提示が必要"]]],
+  ["EN-to-JA", "On which day is the library parking lot free?", [["library", "駐車場は日曜日のみ無料"]]],
+  ["EN-to-JA", "When does cleaning take place in the children's room?", [["library", "毎週木曜の午前中に清掃"]]]
+]
