@@ -1728,13 +1728,19 @@ _LIST_PREFIX_RE = re.compile(r"^\s*(?:[・•\-\*◦▪]|\d+[\.、\)）]|\([0-9]
 def _claim_sents(text: str) -> list[tuple[str, str]]:
     """(normalised, raw) sentence pairs for claim-vs-claim comparison."""
     sents: list[tuple[str, str]] = []
-    for raw in _sentence_parts(text):
+    prose = "\n".join(
+        line for line in text.split("\n")
+        if not _QUOTE_RE.fullmatch(line.strip().rstrip(" .!?。！？"))
+    )
+    for raw in _sentence_parts(prose):
         sentence = raw.strip()
         if not sentence:
             continue
         bare = _LIST_PREFIX_RE.sub(
             "", _BRACKET_RE.sub(" ", unicodedata.normalize("NFKC", sentence))
         )
+        if _QUOTE_RE.fullmatch(bare.strip().rstrip(" .!?。！？")):
+            continue
         norm = re.sub(r"\s+", " ", _match_fold(bare)).strip()
         if len(re.sub(r"\s+", "", norm)) < _MIN_CLAIM_CHARS:
             continue
@@ -1751,8 +1757,37 @@ def _claim_sents(text: str) -> list[tuple[str, str]]:
     return sents
 
 
+_DO_SUPPORT_RE = re.compile(r"\b(do|does|did) not ([a-z]+)\b")
+
+
+def _do_support_flip(negative: str, positive: str) -> bool:
+    if " not " not in negative and "n't " not in negative and "n’t " not in negative:
+        return False
+    if _QUOTE_RE.search(negative) or _QUOTE_RE.search(positive):
+        return False
+    negative = _expand_english_contractions(negative)
+    match = _DO_SUPPORT_RE.search(negative)
+    if match is None or not match.start():
+        return False
+    auxiliary, verb = match.groups()
+    consonant_y = len(verb) > 1 and verb.endswith("y") and verb[-2] not in "aeiou"
+    if auxiliary == "does":
+        if consonant_y:
+            verb = verb[:-1] + "ies"
+        elif verb.endswith(("s", "x", "z", "ch", "sh", "o")):
+            verb += "es"
+        else:
+            verb += "s"
+    elif auxiliary == "did":
+        if consonant_y:
+            verb = verb[:-1] + "ied"
+        else:
+            verb += "d" if verb.endswith("e") else "ed"
+    return negative[:match.start()] + verb + negative[match.end():] == positive
+
+
 def _single_diff_flip(a: str, b: str) -> bool:
-    """a and b differ in exactly one contiguous span carrying a flip —
+    """a and b differ in a single predicate flip or one contiguous span —
     the contradiction precision rule shared by the intra-answer and
     cross-turn comparisons."""
     if a == b:
@@ -1765,7 +1800,7 @@ def _single_diff_flip(a: str, b: str) -> bool:
         if op[0] != "equal"
     ]
     if len(ops) != 1:
-        return False  # multi-span difference — contrast, not a flip
+        return _do_support_flip(a, b) or _do_support_flip(b, a)
     if _neg_parity(a) != _neg_parity(b):
         return True
     ant_a, ant_b = _ant_signs(a), _ant_signs(b)
@@ -1796,13 +1831,15 @@ def self_contradictions(text: str, *, history: str = "") -> list[str]:
     (the later claim is the suspect, same convention as within a message).
     History sentences are never flagged — they are already emitted.
 
-    Pairwise comparison uses a strict precision rule — the sentences must
-    differ in EXACTLY ONE contiguous span (difflib opcodes: one non-equal
+    Pairwise comparison normally requires the sentences to differ in
+    EXACTLY ONE contiguous span (difflib opcodes: one non-equal
     block), so a different-subject contrast like
     "Aは効果がある。Bは効果がない。" (two differing spans: subject AND
     predicate) stays silent. Within that single difference a flag fires
     when the negation parity flips, a shared antonym class nets opposite
-    signs, or the swapped digits assert different values.
+    signs, or the swapped digits assert different values. English do-support
+    may change both the auxiliary and the regular verb ending; it counts as
+    one predicate flip only if the rest of the sentence matches exactly.
     """
     sents = _claim_sents(_strip_fences(text))
     # reassigned values inside code aren't contradictions

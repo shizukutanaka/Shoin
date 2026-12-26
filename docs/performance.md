@@ -103,6 +103,36 @@ an unrelated occurrence of the same number in the source. Other original
 citation metrics are unchanged. The new batch guided the fix; these scores
 do not establish precision or recall on unseen answers.
 
+### Self-contradictions within answers and across turns
+
+```sh
+PYTHONPATH=. python scripts/eval_citation.py --suite contradictions
+```
+
+The 36-case Japanese and English batch was frozen in `8f3082f` before
+measurement. It labels only `self_contradiction` and tests polarity flips,
+antonym swaps, conflicting numbers and dates, and prior assistant turns.
+Negatives include different subjects, time periods and conditions, list
+items, and quoted opposing views. For cross-turn cases the script passes the
+prior text via `make_report(..., history=...)`; only current claims can
+be flagged.
+
+| Fixture set and check | TP / FP / FN before → after | Precision before → after | Recall before → after |
+|---|---:|---:|---:|
+| New contradiction batch (36 answers), contradiction | 10 / 1 / 11 → 18 / 0 / 3 | 90.91% → 100% | 47.62% → 85.71% |
+| Original citation batch (37 answers), contradiction | 1 / 0 / 1 → 2 / 0 / 0 | 100% → 100% | 50% → 100% |
+| Numeric batch (29 answers), numeric | 10 / 2 / 0 → 10 / 2 / 0 | 83.33% → 83.33% | 100% → 100% |
+| Unit batch (33 answers), unit | 17 / 0 / 0 → 17 / 0 / 0 | 100% → 100% | 100% → 100% |
+
+Eight misses on `3d3d444` came from English do-support: “accepts” versus
+“does not accept” changes both the auxiliary and the verb ending, so the
+old single-span diff rejected it. The comparator now treats that as one
+change only when regular verb inflection reconstructs the entire opposite
+sentence exactly. Standalone quotations are not treated as claims of the
+assistant. Other original citation metrics are unchanged. One English
+antonym swap and two dates that differ in several spans remain undetected.
+These are results on the batch used to guide the fix, not on unseen answers.
+
 ## Offline retrieval evidence quality
 
 ```sh
