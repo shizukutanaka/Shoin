@@ -26051,6 +26051,7 @@ class TestResidualGuards(unittest.TestCase):
             ],
             "cli.py": [
                 "(IngestError,StoreError)",
+                "RuntimeError",  # relink-all path expansion
                 "(AudioError,IngestError,LLMError,StoreError)",
                 # wave 309: +2 LLMError — the serve branch and the backend
                 # construction both surface the endpoint-URL rejection
@@ -26195,6 +26196,7 @@ class TestResidualGuards(unittest.TestCase):
             ],
             "pipeline.py": [
                 "Exception", "Exception", "Exception", "KeyboardInterrupt",
+                "(IngestError,StoreError)",  # relink-all per-source failures
                 # v0.2.653: index_source's usage-metrics wrapper counts every
                 # escaping failure once (index.fail), then re-raises it.
                 "Exception",
