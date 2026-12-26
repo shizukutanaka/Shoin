@@ -12053,6 +12053,25 @@ class TestSelfContradictions(unittest.TestCase):
     Only fires on a single contiguous difference so different-subject
     contrasts stay silent."""
 
+    def test_single_date_slots_and_comparative_predicates(self) -> None:
+        from shoin.citation import self_contradictions
+
+        for first, second, conflicts in (
+            ("The recital is scheduled for July 8.",
+             "The recital is scheduled for May 26.", True),
+            ("The recital is scheduled for July 8.",
+             "The recital is scheduled for June 31.", False),
+            ("搬出日は３月８日です。", "搬出日は９月２６日です。", True),
+            ("搬出日は３月８日です。", "搬入日は９月２６日です。", False),
+            ("The new casing is wider.", "The new casing is narrower.", True),
+            ("The old casing was wider.", "The new casing is narrower.", False),
+            ("The office opens on July 8.", "The office opens on May 26.", False),
+        ):
+            with self.subTest(first=first, second=second):
+                self.assertEqual(
+                    self_contradictions(second, history=first), [second] if conflicts else [],
+                )
+
     def test_flags_negation_flip_within_answer(self) -> None:
         from shoin.citation import self_contradictions
 
@@ -22707,7 +22726,7 @@ _DYNAMIC_COMPILE_CATALOG = {
     "citation.py:677", "citation.py:678",
     "citation.py:788", "citation.py:792", "citation.py:804",
     "citation.py:805", "citation.py:842", "citation.py:855",
-    "citation.py:1361", "citation.py:1803", "citation.py:2081",
+    "citation.py:1361", "citation.py:1803", "citation.py:2144",
     "qa.py:288",  # Escaped query spelling variants with fixed word boundaries.
     # +2 by the v0.2.750 import block (accel / sqlite3).
     "search.py:79",
@@ -28809,7 +28828,7 @@ class TestResidualGuards(unittest.TestCase):
         baseline: dict[str, list[int]] = {
             # +1 by the v0.2.750 accel import in chunk.py (212 -> 213).
             "chunk.py": [214],
-            "citation.py": [677, 678, 788, 792, 804, 805, 855, 1361, 1803, 2081],
+            "citation.py": [677, 678, 788, 792, 804, 805, 855, 1361, 1803, 2144],
             # +1: _CJK_RUN_RE interpolates _CJK_WORD_NEG_CLASS, a module
             # constant character class — same static-constant category as
             # the other sites (v0.2.650 suggestion oracle). Both search.py

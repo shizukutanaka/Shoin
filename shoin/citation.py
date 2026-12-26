@@ -1990,6 +1990,67 @@ def _do_support_flip(negative: str, positive: str) -> bool:
     return negative[:match.start()] + verb + negative[match.end():] == positive
 
 
+_EN_POINT_DATE_RE = re.compile(
+    r"^((?:the|this) [a-z][a-z -]* (?:is scheduled for|is on|is) )"
+    r"(january|february|march|april|may|june|july|august|september|october|november|december)"
+    r" ([1-9]|[12][0-9]|3[01])$"
+)
+_JA_POINT_DATE_RE = re.compile(
+    r"^([^、,;]+(?:日|期限|締め切り|締切)は)"
+    r"(1[0-2]|[1-9])月([1-9]|[12][0-9]|3[01])日(です|だ|である)$"
+)
+_EN_MONTHS = (
+    "january", "february", "march", "april", "may", "june",
+    "july", "august", "september", "october", "november", "december",
+)
+_MONTH_DAYS = (31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
+_EN_COMPARATIVE_RE = re.compile(r"^(.+ (?:is|are|was|were) )([a-z]+)$")
+_EXTRA_COMPARATIVE_OPPOSITES = frozenset({
+    ("wider", "narrower"), ("taller", "shorter"),
+})
+
+
+def _date_slot(claim: str) -> tuple[tuple[str, str], tuple[int, int]] | None:
+    english = _EN_POINT_DATE_RE.fullmatch(claim)
+    if english:
+        prefix, month_name, day_text = english.groups()
+        month = next(i for i, name in enumerate(_EN_MONTHS, 1) if name == month_name)
+        day = int(day_text)
+        suffix = ""
+    else:
+        japanese = _JA_POINT_DATE_RE.fullmatch(claim)
+        if japanese is None:
+            return None
+        prefix, month_text, day_text, suffix = japanese.groups()
+        if re.search(r"[0-9]", prefix):
+            return None
+        month, day = int(month_text), int(day_text)
+    if day > _MONTH_DAYS[month - 1]:
+        return None
+    return (prefix, suffix), (month, day)
+
+
+def _structured_flip(a: str, b: str) -> bool:
+    a, b = a.rstrip(" .。"), b.rstrip(" .。")
+    if _QUOTE_RE.search(a) or _QUOTE_RE.search(b):
+        return False
+    if a and (a[-1] in "0123456789" or a.endswith(("です", "だ", "である"))):
+        a_date, b_date = _date_slot(a), _date_slot(b)
+        return a_date is not None and b_date is not None and (
+            a_date[0] == b_date[0] and a_date[1] != b_date[1]
+        )
+    if not a.isascii() or not b.isascii():
+        return False
+    first, second = _EN_COMPARATIVE_RE.fullmatch(a), _EN_COMPARATIVE_RE.fullmatch(b)
+    if first is None or second is None or first[1] != second[1]:
+        return False
+    x, y = first[2], second[2]
+    if (x, y) in _EXTRA_COMPARATIVE_OPPOSITES or (y, x) in _EXTRA_COMPARATIVE_OPPOSITES:
+        return True
+    left, right = _ANT.get(x), _ANT.get(y)
+    return bool(left and right and left[0] == right[0] and left[1] != right[1])
+
+
 def _single_diff_flip(a: str, b: str) -> bool:
     """a and b differ in a single predicate flip or one contiguous span —
     the contradiction precision rule shared by the intra-answer and
@@ -2004,7 +2065,7 @@ def _single_diff_flip(a: str, b: str) -> bool:
         if op[0] != "equal"
     ]
     if len(ops) != 1:
-        return _do_support_flip(a, b) or _do_support_flip(b, a)
+        return _do_support_flip(a, b) or _do_support_flip(b, a) or _structured_flip(a, b)
     if _neg_parity(a) != _neg_parity(b):
         return True
     ant_a, ant_b = _ant_signs(a), _ant_signs(b)
@@ -2044,6 +2105,8 @@ def self_contradictions(text: str, *, history: str = "") -> list[str]:
     signs, or the swapped digits assert different values. English do-support
     may change both the auxiliary and the regular verb ending; it counts as
     one predicate flip only if the rest of the sentence matches exactly.
+    Single date slots and sentence-final English comparative predicates
+    likewise count as one change when their surrounding text is identical.
     """
     sents = _claim_sents(_strip_fences(text))
     # reassigned values inside code aren't contradictions

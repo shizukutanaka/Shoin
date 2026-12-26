@@ -225,6 +225,34 @@ excerpts, 31 alternating runs gave a median of 2.16 → 2.55 ms for grounding
 and 18.83 → 19.48 ms for the full citation report. Apart from confirmation,
 all report fields matched across the seven suites (235 answers).
 
+### Self-contradiction: date slots and comparative predicates
+
+```sh
+PYTHONPATH=. python scripts/eval_citation.py --suite contradiction-transfer
+```
+
+The transfer suite has 32 Japanese and English answers (16 contradictory,
+16 controls), frozen in `fba9463` before measuring baseline `45ab7a9`.
+Controls include different subjects and comparison targets, ranges,
+revisions, recurring events, and quoted opposing views.
+
+| Suite | TP / FP / FN before → after | Precision | Recall before → after |
+|---|---:|---:|---:|
+| Transfer (32) | 4 / 0 / 12 → 16 / 0 / 0 | 100% | 25% → 100% |
+| Earlier contradictions (36) | 18 / 0 / 3 → 21 / 0 / 0 | 100% | 85.71% → 100% |
+| Original citation batch (37) | 2 / 0 / 0 → 2 / 0 / 0 | 100% | 100% → 100% |
+
+Character diffs can split a single changed date or predicate at shared
+characters. The new checks compare a valid month/day as one value in a
+singular date assertion, or compare a sentence-final English opposite
+after the same subject and copula. These rules do not infer conflicts
+across ranges, successive revisions, or differently worded claims, and
+the results do not establish performance on unseen answers.
+
+On a 2,015-character synthetic answer with 64 non-conflicting claims,
+the contradiction check took 69.71 → 72.32 ms (median of 31 alternating
+runs per version). The six other citation suites were unchanged.
+
 ## Offline retrieval evidence quality
 
 ```sh
