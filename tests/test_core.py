@@ -9052,6 +9052,12 @@ class TestSearch(unittest.TestCase):
             self.assertTrue({h.chunk_id for h in base} <= got,
                             "expansion hits must fill head-room only, never evict")
             self.assertLessEqual(len(hits), 4)
+            self.assertGreater(hits[-1].bm25, base[0].bm25)
+            self.assertEqual(
+                [(h.chunk_id, h.bm25) for h in hits[:len(base)]],
+                [(h.chunk_id, h.bm25) for h in base],
+            )
+            self.assertEqual(len(hits), 4)
 
     # --- term proximity (v0.2.183) -------------------------------------------
 

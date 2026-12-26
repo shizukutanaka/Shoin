@@ -43,6 +43,38 @@ passage is now first; the incident-log passage is second for
 `障害の記録はどこに残す？`. No other labeled ranks changed. This is a small
 regression corpus used to develop the fix, not a held-out accuracy benchmark.
 
+### Separate evaluation on four document genres
+
+```sh
+SHOIN_ACCEL=0 PYTHONPATH=. python scripts/eval_retrieval.py --set all
+```
+
+The development set above is unchanged. The separate
+[`heldout/`](retrieval-fixtures/heldout/) set contains 44 questions about a
+Japanese equipment manual, English committee minutes, bilingual archive
+regulations, and a CSV dispatch ledger. The questions and excerpts were
+committed before the first evaluation (`e804cc5`). Each set has its own
+notebook and index. The CSV labels identify row excerpts in retrieved chunks;
+they do not measure whether an answer uses the correct row. Because these
+results guided the fix below, this set is no longer an untouched test of it.
+
+| Set | Cases | Recall@8 before → after | MRR@8 before → after |
+|---|---:|---:|---:|
+| Development | 19 | 1.0000 → 1.0000 | 0.9474 → 0.9737 |
+| Held-out | 44 | 0.9773 → 0.9886 | 0.8214 → 0.9659 |
+| Held-out, multiple sources | 4 | 0.7500 → 0.8750 | 0.8000 → 1.0000 |
+
+On `1268076`, pseudo-relevance feedback (PRF) found extra chunks but
+compared their scores from the expanded query to scores from the original
+query. Repeated document breadcrumbs could then outrank direct matches.
+PRF now keeps the original candidate order and appends only new results
+in second-pass order; fusion, reranking, and diversity still run afterward.
+For the ramps-and-projector question, both passages enter the top eight
+(ranks 1 and 2), where previously only the ramps passage appeared (rank 5).
+No labeled passage moved down in either set. The remaining miss is the
+English entrance instruction in an all-Japanese multi-source question;
+it was already absent from the lexical candidate pool.
+
 ## Large local sources: ingest, indexing, and re-extraction
 
 ```sh

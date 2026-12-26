@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 from collections import defaultdict
 from pathlib import Path
@@ -15,14 +16,15 @@ FIXTURES = Path(__file__).resolve().parents[1] / "docs" / "retrieval-fixtures"
 K = 8
 
 
-def main() -> None:
-    cases = json.loads((FIXTURES / "cases.json").read_text(encoding="utf-8"))
+def evaluate(fixtures: Path) -> None:
+    cases = json.loads((fixtures / "cases.json").read_text(encoding="utf-8"))
     scores: dict[str, list[tuple[float, float]]] = defaultdict(list)
     with Store() as store:
         notebook = store.create_notebook("Offline retrieval evidence").id
         sources = {}
-        for path in sorted(FIXTURES.glob("*.md")):
-            sources[path.stem] = index_source(store, notebook, str(path)).source.id
+        for path in sorted(fixtures.iterdir()):
+            if path.suffix in {".md", ".csv"}:
+                sources[path.stem] = index_source(store, notebook, str(path)).source.id
         for category, question, evidence in cases:
             expected = set()
             for name, excerpt in evidence:
@@ -43,6 +45,16 @@ def main() -> None:
     for label, group in [*scores.items(), ("overall", overall)]:
         recalls, rrs = zip(*group, strict=True)
         print(f"{label:14} n={len(group):2} recall@{K}={mean(recalls):.4f} MRR@{K}={mean(rrs):.4f}")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--set", choices=("dev", "heldout", "all"), default="dev")
+    selected = parser.parse_args().set
+    for label, fixtures in (("dev", FIXTURES), ("heldout", FIXTURES / "heldout")):
+        if selected in (label, "all"):
+            print(f"=== {label} ===")
+            evaluate(fixtures)
 
 
 if __name__ == "__main__":
