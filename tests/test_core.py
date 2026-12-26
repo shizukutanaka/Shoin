@@ -22,7 +22,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from shoin import VERSION
-from shoin.chunk import _SENTENCE_SPLIT_RE, estimate_tokens, is_cjk, split_text
+from shoin.chunk import _sentence_parts, estimate_tokens, is_cjk, split_text
 from shoin.ingest import (
     Extracted,
     IngestError,
@@ -3890,14 +3890,14 @@ class TestChunk(unittest.TestCase):
             self.assertLessEqual(estimate_tokens(p), 50 + 10)  # small slack
 
     def test_sentence_split_ascii_period_space(self) -> None:
-        """_SENTENCE_SPLIT_RE must split English sentences at period-space boundaries.
+        """_sentence_parts must split English sentences at period-space boundaries.
 
         Without the fix, '. ' is not a split point and the entire English answer
         is treated as a single sentence in verify_grounding, making per-citation
         grounding checks less precise.
         """
         text = "Python is fast. Use it for data science."
-        parts = [p for p in _SENTENCE_SPLIT_RE.split(text) if p.strip()]
+        parts = [p for p in _sentence_parts(text) if p.strip()]
         self.assertGreater(len(parts), 1, "period-space must produce at least two pieces")
         # The period must stay with the first sentence, not be discarded
         self.assertIn(".", parts[0])
@@ -3905,7 +3905,7 @@ class TestChunk(unittest.TestCase):
     def test_sentence_split_period_space_cjk_unaffected(self) -> None:
         """CJK sentence splitting must be unaffected by the period-space addition."""
         text = "これは文章一。これは文章二。"
-        parts = [p for p in _SENTENCE_SPLIT_RE.split(text) if p.strip()]
+        parts = [p for p in _sentence_parts(text) if p.strip()]
         self.assertGreater(len(parts), 1)
         self.assertEqual(parts[0], "これは文章一。")
 
@@ -3930,13 +3930,13 @@ class TestChunk(unittest.TestCase):
             "כן׃ שתיים׃",                            # Hebrew sof pasuq
         ]
         for text in cases:
-            parts = [p for p in _SENTENCE_SPLIT_RE.split(text) if p.strip()]
+            parts = [p for p in _sentence_parts(text) if p.strip()]
             self.assertGreater(len(parts), 1, f"unsplit: {text!r}")
 
     def test_sentence_split_no_split_on_decimal(self) -> None:
         """A decimal number like 3.14 must not trigger a sentence split (no space after dot)."""
         text = "Pi is 3.14 approximately."
-        parts = [p for p in _SENTENCE_SPLIT_RE.split(text) if p.strip()]
+        parts = [p for p in _sentence_parts(text) if p.strip()]
         # No split should occur inside '3.14' because '4' is not whitespace
         self.assertEqual(len(parts), 1)
 
@@ -10762,7 +10762,7 @@ class TestCitation(unittest.TestCase):
     def test_verify_grounding_citation_after_period_space_confirmed(self) -> None:
         """Citation placed after '. ' must be verified, not silently dropped.
 
-        _SENTENCE_SPLIT_RE splits "Sentence. [S1]" at the period-space, producing
+        _sentence_parts splits "Sentence. [S1]" at the period-space, producing
         fragment " [S1]" whose claim (after bracket removal) is empty.  Before
         v0.2.44, the empty-claim guard silently dropped the citation — a correctly
         grounded [S1] received no 'confirmed' entry.  After v0.2.44, prev_claim
@@ -22354,7 +22354,7 @@ _EXCEPT_CATALOG = {
 }
 _DYNAMIC_COMPILE_CATALOG = {
     # +1 by the v0.2.750 accel import in chunk.py.
-    "chunk.py:213",
+    "chunk.py:214",
     "citation.py:671", "citation.py:675", "citation.py:687",
     "citation.py:688", "citation.py:725", "citation.py:738",
     "citation.py:1135", "citation.py:1542", "citation.py:1783",
@@ -28454,7 +28454,7 @@ class TestResidualGuards(unittest.TestCase):
 
         baseline: dict[str, list[int]] = {
             # +1 by the v0.2.750 accel import in chunk.py (212 -> 213).
-            "chunk.py": [213],
+            "chunk.py": [214],
             "citation.py": [671, 675, 687, 688, 738, 1135, 1542, 1783],
             # +1: _CJK_RUN_RE interpolates _CJK_WORD_NEG_CLASS, a module
             # constant character class — same static-constant category as

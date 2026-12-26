@@ -9,6 +9,7 @@ from __future__ import annotations
 import bisect
 import re
 import unicodedata
+from collections.abc import Iterator
 
 from . import accel
 from .config import CHUNK_OVERLAP, CHUNK_TOKENS
@@ -153,8 +154,8 @@ _HEADING_RE = re.compile(r"^ {0,3}(#{1,6})(?:\s|$)")
 # ።፧፨ Ethiopic full stop/question/paragraph, ᠃ Mongolian full stop,
 # ։ Armenian full stop, ׃ Hebrew sof pasuq.  Each is unambiguous like 。
 # (unlike ASCII '.', no space-guard needed — none appears mid-number).
-_SENTENCE_SPLIT_RE = re.compile(
-    r"(?<=[。．！？!?\n；｡।॥။។།༎۔؟።፧፨᠃։׃])|(?<=\.)(?=\s)"
+_SENTENCE_END_RE = re.compile(
+    r"[。．！？!?\n；｡।॥။។།༎۔؟።፧፨᠃։׃]|\.(?=\s)"
 )
 # A genuine ATX heading closing sequence per CommonMark: one or more '#'
 # preceded by at least one space, with optional trailing spaces only
@@ -255,9 +256,14 @@ def estimate_tokens(text: str) -> int:
     # 12.4 ms / 4.1 MB peak, re.findall is 96.3 ms / 70.5 MB (it materializes one
     # string object per matched character), and the previous per-character Python
     # loop was ~730 ms. Counting the same set either way.
-    cjk = len(_NON_CJK_RE.sub("", text))
-    words = sum(_run_token_cost(len(m)) for m in _WORD_RE.findall(text))
-    return cjk + words
+    cjk = 0 if text.isascii() else len(_NON_CJK_RE.sub("", text))
+    words = _WORD_RE.findall(text)
+    count = cjk + len(words)
+    for word in words:
+        size = len(word)
+        if size > _LONG_RUN_THRESHOLD:
+            count += _run_token_cost(size) - 1
+    return count
 
 
 # Inside a fenced code block every structural signal is content: a
@@ -350,12 +356,21 @@ def _window_split(text: str, limit: int) -> list[str]:
     return out
 
 
+def _sentence_parts(text: str) -> Iterator[str]:
+    start = 0
+    for match in _SENTENCE_END_RE.finditer(text):
+        end = match.end()
+        yield text[start:end]
+        start = end
+    yield text[start:]
+
+
 def _hard_split(block: str, limit: int) -> list[str]:
     """Split an oversize block by sentences, then by char windows as last resort."""
     parts: list[str] = []
     buf = ""
     buf_tokens = 0
-    for sent in _SENTENCE_SPLIT_RE.split(block):
+    for sent in _sentence_parts(block):
         if not sent:
             continue
         # Track the running total instead of estimate_tokens(buf + sent): the
@@ -537,20 +552,20 @@ def split_text_with_context(
     # ~16k of 36k calls on a 4.6MB Gutenberg text). Hard-split parts are
     # estimated once here, on the final stripped strings — the same values
     # the merge loop used to recompute — so chunk boundaries are unchanged.
-    pieces: list[tuple[str, str, int]] = []
-    for ctx, block in _context_blocks(text):
-        block_tokens = estimate_tokens(block)
-        if block_tokens > chunk_tokens:
-            parts = _hard_split(block, chunk_tokens)
-            pieces.extend((ctx, p, estimate_tokens(p)) for p in parts)
-        else:
-            pieces.append((ctx, block, block_tokens))
+    def pieces() -> Iterator[tuple[str, str, int]]:
+        for ctx, block in _context_blocks(text):
+            block_tokens = estimate_tokens(block)
+            if block_tokens > chunk_tokens:
+                for part in _hard_split(block, chunk_tokens):
+                    yield ctx, part, estimate_tokens(part)
+            else:
+                yield ctx, block, block_tokens
 
     chunks: list[tuple[str, str]] = []
     buf = ""
     buf_ctx = ""
     buf_tokens = 0
-    for ctx, piece, piece_tokens in pieces:
+    for ctx, piece, piece_tokens in pieces():
         # Running total rather than estimate_tokens(candidate): same rescans-
         # buf-per-piece stall as _hard_split above. ±1 boundary overestimate is
         # safe (errs toward emitting early).

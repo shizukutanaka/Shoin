@@ -65,9 +65,9 @@ from types import MappingProxyType
 from typing import NotRequired, TypedDict
 
 from .chunk import (
-    _SENTENCE_SPLIT_RE,  # single source of truth for sentence boundaries
     _digit_fold,
     _match_fold,
+    _sentence_parts,
 )
 
 # A citation lives inside square brackets and may combine several sources:
@@ -511,7 +511,7 @@ def verify_grounding(
     src_bg = {n: _bigrams(t) for n, t in source_texts.items()}
     src_wording = {n: _evidence_text(t) for n, t in source_texts.items()}
     src_sentences = {
-        n: {_evidence_text(s) for s in _SENTENCE_SPLIT_RE.split(t)}
+        n: {_evidence_text(s) for s in _sentence_parts(t)}
         for n, t in source_texts.items()
     }
     src_light = {
@@ -521,7 +521,7 @@ def verify_grounding(
     confirmed: set[int] = set()
     misattributed: set[int] = set()
     # Carry the most recent non-empty claim so that citation-only fragments
-    # (produced by the (?<=\.)(?=\s) split, e.g. "Sentence. [S1]" → " [S1]") can
+    # (produced by the period-space split, e.g. "Sentence. [S1]" → " [S1]") can
     # still be verified against the sentence they annotate.
     prev_claim = ""
     unconfirmed: set[int] = set()
@@ -1595,7 +1595,7 @@ def negation_mismatches(text: str, source_texts: dict[int, str]) -> list[int]:
     src_sents = {
         n: [
             re.sub(r"\s+", " ", _match_fold(s)).strip()
-            for s in _SENTENCE_SPLIT_RE.split(t)
+            for s in _sentence_parts(t)
             if s.strip()
         ]
         for n, t in source_texts.items()
@@ -1671,7 +1671,7 @@ _LIST_PREFIX_RE = re.compile(r"^\s*(?:[・•\-\*◦▪]|\d+[\.、\)）]|\([0-9]
 def _claim_sents(text: str) -> list[tuple[str, str]]:
     """(normalised, raw) sentence pairs for claim-vs-claim comparison."""
     sents: list[tuple[str, str]] = []
-    for raw in _SENTENCE_SPLIT_RE.split(text):
+    for raw in _sentence_parts(text):
         sentence = raw.strip()
         if not sentence:
             continue
@@ -1811,11 +1811,11 @@ def degenerate_spans(text: str, *, history: str = "") -> list[str]:
     low = _match_fold(re.sub(r"\s+", "", text))
     out: set[str] = set()
     counts: dict[str, int] = {}
-    for raw in _SENTENCE_SPLIT_RE.split(text):
+    for raw in _sentence_parts(text):
         s = _match_fold(re.sub(r"\s+", "", raw))
         if len(s) >= _DEGEN_SENT_MIN:
             counts[s] = counts.get(s, 0) + 1
-    for raw in _SENTENCE_SPLIT_RE.split(history):
+    for raw in _sentence_parts(history):
         s = _match_fold(re.sub(r"\s+", "", raw))
         if s in counts:
             counts[s] += 1
@@ -1857,7 +1857,7 @@ _FORWARD_BIND_RE = re.compile(r"^\s*(?:によると|によれば|では)")
 
 def _citation_fragments(text: str) -> Iterator[tuple[str, bool]]:
     line_start = True
-    for fragment in _SENTENCE_SPLIT_RE.split(text):
+    for fragment in _sentence_parts(text):
         yield fragment, line_start
         if fragment:
             line_start = fragment.endswith("\n")
