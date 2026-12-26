@@ -26602,6 +26602,7 @@ class TestResidualGuards(unittest.TestCase):
                 "RE-RAISE",
                 "RE-RAISE",  # re-raise Ctrl-C after rolling back the interrupted import
                 "StoreError",
+                "StoreError", "StoreError",  # relink: local source and matching fingerprint
             ],
             # +1 RE-RAISE: the metrics wrapper re-raises after counting
             # ask.fail (v0.2.653).
@@ -26691,7 +26692,8 @@ class TestResidualGuards(unittest.TestCase):
                 # Saved-question array, question and uniqueness checks
                 # use the same NOTEBOOK_IMPORT_INVALID boundary.
                 "ValueError", "ValueError", "ValueError",
-            ] + ["StoreError"] * 109,  # +3: set_embedding non-real/unpackable/non-finite guards
+            ] + ["StoreError"] * 111,  # +2: relink origin bounds and stale snapshot
+                                      # +3: set_embedding non-real/unpackable/non-finite guards
                                       # +4: saved-question validation and scoped lookup/delete
                                       # +1: missing historical revision
                                       # +1: missing or non-answer message lookup

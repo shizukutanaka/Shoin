@@ -1634,8 +1634,7 @@ def _csv_record_text(text: str) -> str:
     return "".join(output)
 
 
-def extract_file(path: Path | str) -> Extracted:
-    """Extract text from a local file (kind inferred from extension)."""
+def _read_local_file(path: Path | str) -> tuple[Path, str, bytes]:
     p = Path(path)
     kind = _EXT_KIND.get(p.suffix.lower())
     if kind is None:
@@ -1666,6 +1665,18 @@ def extract_file(path: Path | str) -> Extracted:
     except OSError as exc:
         raise IngestError("INGEST_FETCH_FAILED", f"cannot read file: {exc}") from exc
     _check_size(data)
+    return p, kind, data
+
+
+def local_file_fingerprint(path: Path | str) -> tuple[str, str, str]:
+    """Return (absolute path, kind, digest) without extracting text."""
+    p, kind, data = _read_local_file(path)
+    return os.path.abspath(os.fspath(p)), kind, _digest(data)
+
+
+def extract_file(path: Path | str) -> Extracted:
+    """Extract text from a local file (kind inferred from extension)."""
+    p, kind, data = _read_local_file(path)
     title = p.name
     pages_failed = 0
     sections: tuple[tuple[str, str], ...] = ()

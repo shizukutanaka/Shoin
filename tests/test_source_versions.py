@@ -31,6 +31,82 @@ class LocalLLM:
 
 
 class SourceVersionTest(unittest.TestCase):
+    def test_relink_moved_original_keeps_citations_edits_and_history(self) -> None:
+        old = "夜間の受付は守衛室です。"
+        edited = "夜間の受付は本館の守衛室です。"
+        revised = "夜間の受付は北口の防災室です。"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = str(root / "index.db")
+            original = root / "受付.txt"
+            original.write_text(old, encoding="utf-8")
+            with Store(db) as store:
+                nb = store.create_notebook("総務")
+                src = store.add_source(
+                    nb.id, "txt", "受付案内", str(original), extract_file(original).sha256,
+                )
+                [cid] = store.add_chunks(src.id, [old])
+                store.update_chunk_text(cid, edited)
+                result = ask(store, _NoEmbed(), nb.id, "守衛室")
+                self.assertEqual(result.report["source_chunk_ids"]["S1"], [cid])
+                messages = store.list_messages(nb.id)
+
+            moved = original.rename(root / "移動した受付.txt")
+            wrong = root / "別の受付.txt"
+            wrong.write_text(revised, encoding="utf-8")
+            wrong_kind = root / "受付.md"
+            wrong_kind.write_text(old, encoding="utf-8")
+
+            def source_command(action: str, *args: str) -> tuple[int, str]:
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+                    status = main(
+                        ["--db", db, "source", action, str(src.id), *args], _NoEmbed(),
+                    )
+                return status, output.getvalue()
+
+            self.assertEqual(source_command("refresh")[0], 1)
+            status, output = source_command("relink", str(moved))
+            self.assertEqual(status, 0, output)
+            self.assertIn(str(moved), output)
+            for candidate in (wrong, wrong_kind):
+                status, output = source_command("relink", str(candidate))
+                self.assertEqual(status, 1)
+                self.assertIn("VALIDATION_FIELD_FORMAT_INVALID", output)
+            with Store(db) as store:
+                current = store.get_source(src.id)
+                self.assertEqual(
+                    (current.origin, current.title, current.sha256, current.content_rev),
+                    (str(moved), src.title, src.sha256, 1),
+                )
+                self.assertEqual(store.id_seq_text_chunks_for_source(src.id), [(cid, 0, edited)])
+                self.assertEqual(
+                    store.source_revision_rows(src.id, 0, limit=1, offset=0), [(cid, 0, old)],
+                )
+                self.assertEqual(store.list_messages(nb.id), messages)
+            self.assertEqual(source_command("refresh")[0], 0)
+            moved.write_text(revised, encoding="utf-8")
+            self.assertEqual(source_command("refresh")[0], 0)
+            with Store(db) as store:
+                self.assertEqual(store.text_chunks_for_source(src.id), [(0, revised)])
+                self.assertEqual(store.get_source(src.id).content_rev, 2)
+
+    def test_relink_rejects_url_sources_without_opening_a_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = str(Path(tmp) / "index.db")
+            with Store(db) as store:
+                nb = store.create_notebook("総務")
+                src = store.add_source(nb.id, "url", "案内", "https://example.org/", "url")
+            with patch("shoin.pipeline.local_file_fingerprint") as read:
+                output = io.StringIO()
+                with contextlib.redirect_stderr(output):
+                    status = main(
+                        ["--db", db, "source", "relink", str(src.id), "案内.html"], _NoEmbed(),
+                    )
+                self.assertEqual(status, 1)
+                self.assertIn("VALIDATION_FIELD_FORMAT_INVALID", output.getvalue())
+                read.assert_not_called()
+
     def test_merge_keeps_same_live_text_separate_when_either_source_has_history(self) -> None:
         old = "夜間の避難経路は東階段です。"
         current = "夜間の避難経路は西階段です。"
