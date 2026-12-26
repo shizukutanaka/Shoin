@@ -13194,6 +13194,20 @@ class TestUncitedSentences(unittest.TestCase):
         )
 
 class TestStoreChunksForSource(unittest.TestCase):
+    def test_source_chunks_match_checks_count_order_and_context(self) -> None:
+        with Store(":memory:") as store:
+            notebook = store.create_notebook("test")
+            source = store.add_source(notebook.id, "txt", "manual", "local", "sha")
+            store.add_chunks(source.id, ["a", "b"], ["first", "second"])
+            self.assertTrue(store.source_chunks_match(source.id, ["a", "b"], ["first", "second"]))
+            for texts, contexts in (
+                (["a"], ["first"]),
+                (["a", "b", "c"], ["first", "second", "third"]),
+                (["b", "a"], ["second", "first"]),
+                (["a", "b"], ["first", "wrong"]),
+            ):
+                self.assertFalse(store.source_chunks_match(source.id, texts, contexts))
+
     def test_chunks_for_source_returns_correct_chunks(self) -> None:
         """chunks_for_source must return only chunks belonging to the given source."""
         with Store(":memory:") as s:
@@ -15979,6 +15993,33 @@ class TestPipelineTitle(unittest.TestCase):
 
 
 class TestPipeline(unittest.TestCase):
+    def test_offline_index_and_refresh_do_not_build_embedding_inputs(self) -> None:
+        from unittest.mock import patch
+
+        from shoin.ingest import Extracted
+        from shoin.pipeline import index_source, refresh_source
+
+        first = Extracted(
+            kind="url", title="Manual", origin="http://manual.test",
+            sha256="sha1", text="The evacuation generator starts automatically.",
+        )
+        second = Extracted(
+            kind="url", title=first.title, origin=first.origin,
+            sha256="sha2", text="The evacuation generator starts manually.",
+        )
+        with (
+            make_store() as store,
+            patch("shoin.pipeline.extract_url", side_effect=[first, second]),
+            patch("shoin.pipeline._embed_input") as embed_input,
+        ):
+            notebook = store.create_notebook("Offline manual")
+            indexed = index_source(store, notebook.id, first.origin)
+            refreshed = refresh_source(store, indexed.source.id)
+            self.assertEqual(indexed.n_embedded, 0)
+            self.assertEqual(refreshed.n_embedded, 0)
+            self.assertEqual(store.text_chunks_for_source(indexed.source.id), [(0, second.text)])
+            embed_input.assert_not_called()
+
     def test_noembed_chat_raises_service_unavailable(self) -> None:
         """_NoEmbed.chat() must raise LLMError so the 'no LLM' path is explicit."""
         from shoin.llm import LLMError

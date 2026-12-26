@@ -556,6 +556,62 @@ The regression tests also compare the previous and current writers, check
 the FTS index against the live rows, and inject a failure mid-replacement
 to check that rows, vectors, postings, and revisions roll back together.
 
+## Peak process memory on large offline notebooks
+
+```sh
+python scripts/benchmark_memory.py --chunks 50000 200000 --repeats 3
+```
+
+Use `--root` to select a volume with room for two copies of the benchmark
+database (allow at least 3 GiB at 200,000 chunks). On macOS and Linux, each
+operation runs in a fresh subprocess on file-backed SQLite, with fixture
+creation excluded from both RSS and timing. The script reports the medians of
+per-worker peak RSS (`ru_maxrss`, including imports and SQLite) and wall time
+(excluding imports, DB open, and result hashing). It exercises local TXT
+ingest, same-byte re-extraction that repairs a stale indexed chunk, BM25,
+hybrid with deterministic 768-dimensional vectors, retrieval-only `ask` with
+its citation report, and web notebook payload construction and JSON encoding
+without starting an HTTP server. Native hybrid is reported only when the
+optional extension is already built; no endpoint is contacted.
+
+The notebook stress test doesn't raise Shoin's production cap. Only the
+benchmark workers override the shipping 50,000-chunk limit to exercise
+200,000 chunks. Both sizes use the same 8.8 MiB local source (6,333 chunks)
+against an already populated notebook; `--chunks` counts the total after
+ingest, not the size of the individual file.
+
+Ingest and re-extraction were the largest memory consumers. The embedding
+path now formats contextualized text one batch at a time, after checking
+whether an embedding backend should run. Previously it built a second copy
+of every chunk's text even in offline mode. Refresh also uses a SQL count and
+compares old chunk text and context through a cursor instead of collecting
+all old rows to detect a no-op. The extractors and chunk boundaries are
+unchanged; a single large source still needs memory for the decoded text
+and new chunks.
+
+Measured against `62c2837` on macOS arm64 (16 GiB RAM, Python 3.11.18,
+SQLite 3.53.1). Values are baseline → updated:
+
+| Flow | 50k peak RSS (MiB) | 50k time (ms) | 200k peak RSS (MiB) | 200k time (ms) |
+|---|---:|---:|---:|---:|
+| Local ingest | 145.1 → 122.7 | 1496.3 → 1297.3 | 145.0 → 122.7 | 2219.1 → 1729.8 |
+| Re-extraction with repair | 142.6 → 112.8 | 976.4 → 704.5 | 142.6 → 112.7 | 825.7 → 685.4 |
+| BM25 | 41.7 → 41.8 | 437.2 → 360.4 | 42.8 → 42.8 | 10528.2 → 3705.3 |
+| Hybrid (Python) | 41.9 → 41.9 | 951.9 → 871.4 | 43.0 → 43.0 | 4307.4 → 3592.7 |
+| Hybrid (native) | 40.7 → 40.7 | 353.3 → 284.0 | 40.8 → 40.8 | 1377.4 → 1110.3 |
+| Retrieval-only ask | 42.0 → 41.9 | 423.7 → 367.6 | 43.1 → 43.0 | 1617.0 → 1331.1 |
+| Notebook JSON | 37.6 → 37.6 | 2.2 → 2.0 | 39.6 → 39.6 | 8.5 → 8.2 |
+
+All 14 output fingerprints matched, including ordered hit contents and
+scores, citation reports, and repaired chunks. No median increased in these
+runs, but timings on unchanged search paths also moved substantially,
+especially BM25 at 200k. These separate batches do not isolate disk/cache
+or machine-load effects; they are not evidence that search became faster.
+This single-worker synthetic benchmark does not measure OS cache, concurrent
+requests, long-running server caches, document-specific parsers/OCR, or an
+LLM/embedding backend's memory. It is not a system-wide memory estimate for
+a 4–8 GB machine.
+
 ## Large-notebook vector and hybrid retrieval
 
 At the same three scales, add deterministic dense 768-dimensional fake

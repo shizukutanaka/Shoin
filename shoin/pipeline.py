@@ -86,6 +86,7 @@ def _embed_chunks(
     *,
     force: bool = False,
     expected_texts: list[str] | None = None,
+    contexts: list[str] | None = None,
 ) -> int:
     """Best-effort batch embedding. Returns the number of embedded chunks.
 
@@ -128,7 +129,13 @@ def _embed_chunks(
     try:
         for i in range(0, len(texts), batch_size):
             batch_ids = chunk_ids[i : i + batch_size]
-            vectors = embed(texts[i : i + batch_size])
+            batch = texts[i : i + batch_size]
+            if contexts is not None:
+                batch = [
+                    _embed_input(context, text)
+                    for context, text in zip(contexts[i : i + batch_size], batch, strict=True)
+                ]
+            vectors = embed(batch)
             if len(vectors) != len(batch_ids):
                 # Vectors pair positionally with texts, so a short list
                 # still pairs correctly — but a count mismatch was
@@ -286,12 +293,9 @@ def index_source(
         context_for = section_chunk_context if extracted.sections else _chunk_context
         full_contexts = [context_for(source.title, c) for c in contexts]
         chunk_ids = store.add_chunks(source.id, texts, full_contexts)
-        embed_texts = [
-            _embed_input(fc, t) for fc, t in zip(full_contexts, texts, strict=True)
-        ]
         n_embedded = _embed_chunks(
-            store, llm or _NoEmbed(), chunk_ids, embed_texts,
-            expected_texts=texts,
+            store, llm or _NoEmbed(), chunk_ids, texts,
+            expected_texts=texts, contexts=full_contexts,
         )
     except KeyboardInterrupt:
         _rollback_index_source(store, source)
@@ -363,10 +367,10 @@ def rename_source(
     chunk_ids = [r[0] for r in rows]
     # The context column now holds the rewritten title prefix, so this reproduces
     # exactly the string index_source would have embedded for the new title.
-    texts = [_embed_input(r[1], r[2]) for r in rows]
+    texts = [r[2] for r in rows]
     return _embed_chunks(
         store, llm or _NoEmbed(), chunk_ids, texts,
-        expected_texts=[r[2] for r in rows],
+        expected_texts=texts, contexts=[r[1] for r in rows],
     )
 
 
@@ -468,7 +472,7 @@ def _replace_source(
         # Keep indexed text edits and embeddings when the origin has not changed.
         return IndexResult(
             src,
-            len(store.text_chunks_for_source(source_id)),
+            store.count_chunks_for_source(source_id),
             0,
             # The no-op path still performed a full extraction — a partial
             # one (a PDF whose page objects stayed corrupt) is equally partial
@@ -490,7 +494,7 @@ def _replace_source(
     # replaced, or a same-size (or shrinking) refresh at/near the cap would be
     # wrongly rejected.
     notebook_chunks = store.counts(src.notebook_id)["chunks"]
-    this_source_chunks = len(store.text_chunks_for_source(source_id))
+    this_source_chunks = store.count_chunks_for_source(source_id)
     if notebook_chunks - this_source_chunks + len(texts) > MAX_CHUNKS_PER_NOTEBOOK:
         raise IngestError(
             "INGEST_NOTEBOOK_FULL",
@@ -525,21 +529,14 @@ def _replace_source(
     context_for = section_chunk_context if extracted.sections else _chunk_context
     full_contexts = [context_for(current.title, c) for c in contexts]
     if reextract and extracted.sha256 == current.sha256:
-        rows = store.id_context_text_chunks_for_source(source_id)
-        if len(rows) == len(texts) and all(
-            old_context == context and old_text == text
-            for (_, old_context, old_text), context, text in zip(
-                rows, full_contexts, texts, strict=True,
-            )
-        ):
-            return IndexResult(current, len(rows), 0, pages_failed=extracted.pages_failed)
+        if store.source_chunks_match(source_id, texts, full_contexts):
+            return IndexResult(current, len(texts), 0, pages_failed=extracted.pages_failed)
     chunk_ids = store.replace_chunks_for_source(
         source_id, texts, sha256=extracted.sha256, contexts=full_contexts
     )
-    embed_texts = [_embed_input(fc, t) for fc, t in zip(full_contexts, texts, strict=True)]
     n_embedded = _embed_chunks(
-        store, llm or _NoEmbed(), chunk_ids, embed_texts,
-        expected_texts=texts,
+        store, llm or _NoEmbed(), chunk_ids, texts,
+        expected_texts=texts, contexts=full_contexts,
     )
     updated_src = store.get_source(source_id)
     return IndexResult(
@@ -612,9 +609,9 @@ def reindex_notebook(store: Store, llm: ChatBackend, notebook_id: int) -> tuple[
     # Re-embed the SAME context+text string index_source used, so a reindexed
     # notebook never mixes context-aware and text-only vectors. The stored context
     # column already holds the full title+breadcrumb, so no reconstruction needed.
-    embed_texts = [_embed_input(r[1], r[2]) for r in rows]
+    texts = [r[2] for r in rows]
     n_embedded = _embed_chunks(
-        store, llm, chunk_ids, embed_texts, force=True,
-        expected_texts=[r[2] for r in rows],
+        store, llm, chunk_ids, texts, force=True,
+        expected_texts=texts, contexts=[r[1] for r in rows],
     )
     return n_embedded, len(rows)
