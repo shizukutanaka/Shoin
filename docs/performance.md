@@ -193,6 +193,38 @@ report fields are unchanged on all five suites. Reordering, nominalization,
 and other broader paraphrases are still often inconclusive; these scores
 are for the fixtures used to guide the change, not unseen answers.
 
+### Grounding confirmation for narrow paraphrases
+
+```sh
+PYTHONPATH=. python scripts/eval_citation.py --suite paraphrase-transfer
+```
+
+The new transfer suite contains 32 bilingual answers (16 supported and
+16 unsupported), labeled in `e3682d2` before measuring baseline `95e60f0`.
+It is reported separately from the earlier grounding suite.
+
+| Suite | TP / FP / FN before → after | Precision before → after | Recall before → after |
+|---|---:|---:|---:|
+| Transfer (32), per citation | 0 / 1 / 16 → 13 / 0 / 3 | 0% → 100% | 0% → 81.25% |
+| Earlier grounding (37), per citation | 16 / 0 / 8 → 17 / 0 / 7 | 100% → 100% | 66.67% → 70.83% |
+| Original (37), per answer | 9 / 0 / 4 → 9 / 0 / 4 | 100% → 100% | 69.23% → 69.23% |
+
+Confirmation compares whole sentences for two narrow constructions:
+moving an English calendar-day phrase between sentence edges, and
+Japanese action-noun endings such as `点検する` and `点検を行う`.
+The remaining text must match. The weekday rule abstains on
+subordinate clauses and conjunctions, and neither rule relaxes quotes.
+The old sentence splitter treated `a.m.` as a sentence end and could
+lose an immediately following condition; confirmation now checks that
+scope with the condition attached. Free synonyms and arbitrary clause
+reordering remain inconclusive. These synthetic results do not establish
+precision on unseen prose.
+
+On a 2,143-character synthetic answer with 64 citations and eight source
+excerpts, 31 alternating runs gave a median of 2.16 → 2.55 ms for grounding
+and 18.83 → 19.48 ms for the full citation report. Apart from confirmation,
+all report fields matched across the seven suites (235 answers).
+
 ## Offline retrieval evidence quality
 
 ```sh

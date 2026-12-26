@@ -495,7 +495,7 @@ def _drops_explicit_scope(wording: str, sentences: set[str]) -> bool:
             matched = True
             if not (
                 _SCOPE_HEAD_RE.match(sentence[:match.start()])
-                or _SCOPE_TAIL_RE.match(sentence[match.end():])
+                or _SCOPE_TAIL_RE.match(sentence[match.end():].removeprefix("."))
             ):
                 return False
     return matched
@@ -535,7 +535,7 @@ def verify_grounding(
 
     Reports use *require_wording*: overlap alone can hide a swapped entity or
     qualifier, so positive evidence requires contiguous matching wording or a
-    full sentence equivalent under narrow spelling and register changes.
+    full sentence equivalent under narrow spelling, register, or phrasing changes.
     A standalone quote must match an entire source sentence. Confirmation
     also abstains when a substring drops an explicit source qualifier.
 
@@ -551,13 +551,20 @@ def verify_grounding(
     src_wording = {n: _evidence_text(t) for n, t in source_texts.items()}
     src_parts = {n: list(_sentence_parts(t)) for n, t in source_texts.items()}
     src_sentences = {n: {_evidence_text(s) for s in parts} for n, parts in src_parts.items()}
-    src_quotes = {
-        n: {_quote_wording(s) for s in parts} for n, parts in src_parts.items()
-    } if require_wording else {}
     src_light = {
         n: {_light_wording(s) for s in sentences}
         for n, sentences in src_sentences.items()
     } if require_wording else {}
+    confirmation_parts = {
+        n: list(_confirmation_parts(parts))
+        for n, parts in src_parts.items()
+    } if require_wording else {}
+    src_quotes = {n: {_quote_wording(s) for s in parts} for n, parts in confirmation_parts.items()}
+    src_scope = {n: {_evidence_text(s) for s in parts} for n, parts in confirmation_parts.items()}
+    src_paraphrases = {
+        n: {key for s in sentences if (key := _paraphrase_key(s)) is not None}
+        for n, sentences in src_scope.items()
+    }
     confirmed: set[int] = set()
     misattributed: set[int] = set()
     # Carry the most recent non-empty claim so that citation-only fragments
@@ -630,8 +637,11 @@ def verify_grounding(
                         suggested[n] = exact_elsewhere
                     continue
                 confirm_here = not require_wording or _confirmation_matches(
-                    claim_n, wording, supported_here, src_sentences[n], src_quotes[n],
+                    claim_n, wording, supported_here, src_scope[n], src_quotes[n],
                 )
+                if require_wording and not confirm_here:
+                    key = _paraphrase_key(wording)
+                    confirm_here = key is not None and key in src_paraphrases[n]
                 if not confirm_here:
                     unconfirmed.add(n)
                 claim_bg = _bigrams(claim_n)
@@ -660,6 +670,70 @@ def verify_grounding(
                         suggested[n] = best_k
             # otherwise inconclusive (possibly a valid paraphrase) — stay silent
     return sorted(confirmed - unconfirmed), sorted(misattributed)
+
+
+_DAY_WORD = r"(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|weekend)"
+_DAY_ADJUNCT = rf"(?:on (?:{_DAY_WORD}s?|weekdays)|every {_DAY_WORD})"
+_DAY_FRONT_RE = re.compile(rf"^({_DAY_ADJUNCT}), ([a-z][^,;]*)$")
+_DAY_BACK_RE = re.compile(rf"^([a-z][^,;]*) ({_DAY_ADJUNCT})$")
+_TIME_ABBREVIATION_RE = re.compile(r"\b[ap]\.m\.$", re.IGNORECASE)
+_JA_ACTION_RE = re.compile(r"(?<=[一-龯]{2})(?:する|します|を行う|を行います)$")
+_DAY_SCOPE_WORDS = frozenset({
+    "that", "because", "before", "after", "until", "although", "whether", "and", "or", "but",
+})
+_DAY_EMBEDDING_RE = re.compile(
+    r"\b(?:say|says|said|tell|tells|told|think|thinks|thought|know|knows|knew|"
+    r"(?:announc|believ|decid|expect|promis|report|claim|confirm|suggest|assum|"
+    r"learn|notic|predict|requir|recommend|warn)[a-z]*|who|whom|whose|which|"
+    r"where|what|how|why|to)\b"
+)
+_SIMPLE_CLOCK_RE = re.compile(r"\b(?:before|after|until) (?:noon|midnight)$")
+
+
+def _confirmation_parts(parts: list[str]) -> Iterator[str]:
+    """Keep a scope clause attached when the splitter stops at a clock abbreviation."""
+    pending = ""
+    for part in parts:
+        if pending:
+            if _SCOPE_TAIL_RE.match(part.lstrip().casefold()):
+                yield f"{pending} {part.lstrip()}"
+                pending = ""
+                continue
+            yield pending
+        pending = ""
+        if _TIME_ABBREVIATION_RE.search(part.rstrip()):
+            pending = part.rstrip()
+        else:
+            yield part
+    if pending:
+        yield pending
+
+
+def _paraphrase_key(wording: str) -> tuple[str, ...] | None:
+    """Match only whole sentences with the same day and clause or action stem."""
+    if any(mark in wording for mark in ('"', "「", "」", "『", "』", "“", "”")):
+        return None
+    front = _DAY_FRONT_RE.fullmatch(wording)
+    back = _DAY_BACK_RE.fullmatch(wording) if front is None else None
+    if front is not None:
+        day, clause = front[1], front[2]
+    elif back is not None:
+        day, clause = back[2], back[1]
+    else:
+        day = clause = ""
+    if day:
+        words = _SIMPLE_CLOCK_RE.sub("", clause).split()
+        if (
+            not _SCOPE_HEAD_RE.match(clause)
+            and not _DAY_EMBEDDING_RE.search(clause)
+            and not _DAY_SCOPE_WORDS.intersection(words)
+            and not any(_SCOPE_TAIL_RE.fullmatch(word) for word in words)
+        ):
+            return ("day", day, clause)
+    action = _JA_ACTION_RE.search(wording)
+    if action:
+        return ("ja-action", wording[:action.start()])
+    return None
 
 
 # --- numeric consistency (v0.2.184) ------------------------------------------

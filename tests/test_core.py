@@ -10822,6 +10822,33 @@ class TestCitation(unittest.TestCase):
         self.assertEqual(same_line["confirmed"], [1, 2])
         self.assertNotIn("uncited", same_line)
 
+    def test_paraphrase_confirmation_preserves_claim_and_scope(self) -> None:
+        from shoin.citation import make_report
+
+        sources = [
+            "On Mondays, the service desk accepts requests until noon.",
+            "西側の窓は夕方に閉鎖する。",
+            "The gate opens before 10 a.m. only when the light is green.",
+            "The board announced that the office closes on Mondays.",
+            "The board announced the office closes on Mondays.",
+        ]
+        for answer, expected in (
+            ("The service desk accepts requests until noon on Mondays [S1].", [1]),
+            ("The service desk accepts requests on Mondays [S1].", []),
+            ("The service desk accepts requests until noon on Tuesdays [S1].", []),
+            ("西側の窓は夕方に閉鎖を行います[S2]。", [2]),
+            ("東側の窓は夕方に閉鎖を行います[S2]。", []),
+            ("「西側の窓は夕方に閉鎖を行います」[S2]。", []),
+            ("The gate opens before 10 a.m. [S3].", []),
+            ('"The gate opens before 10 a.m." [S3].', []),
+            ("On Mondays, the board announced that the office closes [S4].", []),
+            ("On Mondays, the board announced the office closes [S5].", []),
+        ):
+            with self.subTest(answer=answer):
+                report = make_report(answer, ["desk", "window", "gate", "board", "notice"],
+                                     source_bodies=sources)
+                self.assertEqual(report["confirmed"], expected)
+
     def test_verify_grounding_citation_after_period_space_confirmed(self) -> None:
         """Citation placed after '. ' must be verified, not silently dropped.
 
@@ -22677,9 +22704,10 @@ _EXCEPT_CATALOG = {
 _DYNAMIC_COMPILE_CATALOG = {
     # +1 by the v0.2.750 accel import in chunk.py.
     "chunk.py:214",
-    "citation.py:714", "citation.py:718", "citation.py:730",
-    "citation.py:731", "citation.py:768", "citation.py:781",
-    "citation.py:1287", "citation.py:1729", "citation.py:2007",
+    "citation.py:677", "citation.py:678",
+    "citation.py:788", "citation.py:792", "citation.py:804",
+    "citation.py:805", "citation.py:842", "citation.py:855",
+    "citation.py:1361", "citation.py:1803", "citation.py:2081",
     "qa.py:288",  # Escaped query spelling variants with fixed word boundaries.
     # +2 by the v0.2.750 import block (accel / sqlite3).
     "search.py:79",
@@ -28781,7 +28809,7 @@ class TestResidualGuards(unittest.TestCase):
         baseline: dict[str, list[int]] = {
             # +1 by the v0.2.750 accel import in chunk.py (212 -> 213).
             "chunk.py": [214],
-            "citation.py": [714, 718, 730, 731, 781, 1287, 1729, 2007],
+            "citation.py": [677, 678, 788, 792, 804, 805, 855, 1361, 1803, 2081],
             # +1: _CJK_RUN_RE interpolates _CJK_WORD_NEG_CLASS, a module
             # constant character class — same static-constant category as
             # the other sites (v0.2.650 suggestion oracle). Both search.py
