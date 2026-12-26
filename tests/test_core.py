@@ -10593,6 +10593,43 @@ class TestQA(unittest.TestCase):
 
 
 class TestCitation(unittest.TestCase):
+    def test_report_confirms_complete_standalone_quotes_for_each_source(self) -> None:
+        from shoin.citation import make_report
+
+        report = make_report(
+            '「会議室は予約制です」[S1]、“The foyer seats 64 people” [S2].',
+            ["Meeting room", "Foyer"],
+            source_bodies=["会議室は予約制です。", "The foyer seats 64 people."],
+        )
+        self.assertEqual(report["confirmed"], [1, 2])
+
+    def test_report_does_not_confirm_quotes_or_substrings_that_drop_context(self) -> None:
+        from shoin.citation import make_report
+
+        for claim, source in (
+            ('“The kiosk opens at noon”', "The kiosk opens at noon only on weekdays."),
+            ("The kiosk opens at noon", "The kiosk opens at noon only on weekdays."),
+            ("The kiosk opens at noon", "On weekdays, the kiosk opens at noon."),
+            (
+                '“The workshop books the hall”',
+                'A former manager said “The workshop books the hall.”',
+            ),
+            ('“The gate opens at noon”', "The gate opens at noon?"),
+            ("「通行できない」", "東門は関係者以外は通行できない。"),
+        ):
+            with self.subTest(claim=claim):
+                report = make_report(f"{claim} [S1].", ["Source"], source_bodies=[source])
+                self.assertEqual(report["confirmed"], [])
+
+    def test_a_valid_quote_does_not_confirm_an_unsupported_reuse_of_its_citation(self) -> None:
+        from shoin.citation import make_report
+
+        report = make_report(
+            '“The foyer seats 64 people” [S1]. The foyer also has bikes [S1].',
+            ["Foyer"], source_bodies=["The foyer seats 64 people."],
+        )
+        self.assertEqual(report["confirmed"], [])
+
     def test_verify_grounding_fullwidth_brackets_do_not_poison_claim_bigrams(self) -> None:
         """verify_grounding must handle full-width citation brackets ［Ｓ１］ correctly.
 
@@ -22567,9 +22604,9 @@ _EXCEPT_CATALOG = {
 _DYNAMIC_COMPILE_CATALOG = {
     # +1 by the v0.2.750 accel import in chunk.py.
     "chunk.py:214",
-    "citation.py:673", "citation.py:677", "citation.py:689",
-    "citation.py:690", "citation.py:727", "citation.py:740",
-    "citation.py:1157", "citation.py:1599", "citation.py:1877",
+    "citation.py:714", "citation.py:718", "citation.py:730",
+    "citation.py:731", "citation.py:768", "citation.py:781",
+    "citation.py:1198", "citation.py:1640", "citation.py:1918",
     "qa.py:288",  # Escaped query spelling variants with fixed word boundaries.
     # +2 by the v0.2.750 import block (accel / sqlite3).
     "search.py:79",
@@ -28671,7 +28708,7 @@ class TestResidualGuards(unittest.TestCase):
         baseline: dict[str, list[int]] = {
             # +1 by the v0.2.750 accel import in chunk.py (212 -> 213).
             "chunk.py": [214],
-            "citation.py": [673, 677, 689, 690, 740, 1157, 1599, 1877],
+            "citation.py": [714, 718, 730, 731, 781, 1198, 1640, 1918],
             # +1: _CJK_RUN_RE interpolates _CJK_WORD_NEG_CLASS, a module
             # constant character class — same static-constant category as
             # the other sites (v0.2.650 suggestion oracle). Both search.py

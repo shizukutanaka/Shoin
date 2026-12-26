@@ -133,6 +133,36 @@ assistant. Other original citation metrics are unchanged. One English
 antonym swap and two dates that differ in several spans remain undetected.
 These are results on the batch used to guide the fix, not on unseen answers.
 
+### Grounding confirmation on cited claims
+
+```sh
+PYTHONPATH=. python scripts/eval_citation.py --suite grounding
+```
+
+This 37-answer Japanese and English batch uses three source excerpts and was
+frozen in `46d82b5` before measurement. Unlike the original answer-level
+suite, it scores each citation number separately, so confirming only one
+of two supported citations counts as a miss on the other. Positives include
+verbatim quotes, paraphrases, register and spelling changes, and partial-
+and multi-source citations. Negatives include dropped qualifications,
+wrong numbers, polarity changes, and wrong sources.
+
+| Fixture set | TP / FP / FN before → after | Precision before → after | Recall before → after |
+|---|---:|---:|---:|
+| New grounding batch (37 answers), per citation | 8 / 1 / 16 → 16 / 0 / 8 | 88.89% → 100% | 33.33% → 66.67% |
+| Original citation batch (37 answers), per answer | 7 / 0 / 6 → 9 / 0 / 4 | 100% → 100% | 53.85% → 69.23% |
+
+On `21f5552`, the largest miss class was complete quotations whose
+delimiters kept them from matching otherwise identical wording. A
+standalone quote now needs a whole source sentence with matching wording;
+a fragment that omits context is not enough. Confirmation also rejects
+literal substrings if all their source occurrences drop an explicit
+qualifier, such as “only when the partition is open.” A valid quote does not
+rescue an unsupported second use of the same citation number. The other
+report fields are unchanged on all five suites. Reordering, nominalization,
+and other broader paraphrases are still often inconclusive; these scores
+are for the fixtures used to guide the change, not unseen answers.
+
 ## Offline retrieval evidence quality
 
 ```sh
