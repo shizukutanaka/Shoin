@@ -76,6 +76,36 @@ unchanged. The two remaining false positives are explicit upward rounding
 tolerance. The new batch guided the fix, so these results do not measure
 accuracy on unseen answers.
 
+### Explicitly hedged rounding
+
+```sh
+PYTHONPATH=. python scripts/eval_citation.py --suite rounding
+```
+
+This 31-answer Japanese and English batch was frozen in `3cbbc0e`
+before measurement. It covers symmetric and directional hedges, decimals,
+negative values, rates, and yen written with 万 or 億. Negative cases
+include wrong units, excessive precision, wrong direction, and values
+belonging to a different assertion or source.
+
+| Fixture set | TP / FP / FN before → after | Precision before → after | Recall before → after |
+|---|---:|---:|---:|
+| New rounding batch (31 answers) | 10 / 9 / 5 → 15 / 0 / 0 | 52.63% → 100% | 66.67% → 100% |
+| Numeric batch (29 answers) | 10 / 2 / 0 → 10 / 0 / 0 | 83.33% → 100% | 100% → 100% |
+| Original citation batch (37 answers) | 2 / 0 / 0 → 2 / 0 / 0 | 100% → 100% | 100% → 100% |
+
+On `79d95f5`, the check missed explicit rounding such as `28.76` →
+“about 29” and also accepted some incorrect hedged values as decimal
+prefixes. The exemption now requires matching source wording around the
+quantity and exact agreement with rounding to the precision shown
+(ties away from zero). “Nearly” and 弱 require a source value below the
+claim, and 強 requires one above it. The existing unhedged decimal
+truncation rule still applies when the surrounding wording matches, and
+dropping trailing zeros remains an exact restatement. Rounding across
+unit conversions or broader paraphrases is not inferred. On all six
+fixture sets, no report field other than numeric mismatch changed. The
+new batch guided the fix, so these scores do not measure unseen answers.
+
 ### Wrong units on otherwise matching numbers
 
 ```sh

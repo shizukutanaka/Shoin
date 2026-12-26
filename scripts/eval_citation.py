@@ -20,6 +20,7 @@ def main() -> None:
     suites = {
         "cases": CHECKS, "numeric": ("numeric_mismatch",), "units": ("unit_mismatch",),
         "contradictions": ("self_contradiction",), "grounding": ("confirmed",),
+        "rounding": ("numeric_mismatch",),
     }
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--suite", choices=tuple(suites), default="cases")
