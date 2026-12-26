@@ -20092,6 +20092,45 @@ class TestCLINoteSourceParity(unittest.TestCase):
         with tempfile.NamedTemporaryFile(suffix=".sqlite3", delete=False) as f:
             return f.name
 
+    def test_source_list_reports_ids_and_local_paths_for_one_notebook(self) -> None:
+        import io
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+
+        from shoin.cli import main
+
+        with TemporaryDirectory() as tmp:
+            db = str(Path(tmp) / "notebooks.db")
+            path = Path(tmp) / "受付.txt"
+            with Store(db) as store:
+                nb = store.create_notebook("現場資料")
+                other = store.create_notebook("別の資料")
+                empty = store.create_notebook("空")
+                local = store.add_source(nb.id, "txt", "受付\n夜間", str(path), "local")
+                url = store.add_source(
+                    nb.id, "url", "運用情報", "https://example.com/hidden", "url"
+                )
+                store.add_source(other.id, "txt", "別の資料", str(path), "other")
+            args = ["--db", db, "source", "list"]
+            out = io.StringIO()
+            with patch("sys.stdout", out):
+                self.assertEqual(main([*args, str(nb.id)]), 0)
+            self.assertEqual(
+                out.getvalue().splitlines(),
+                [
+                    f"[{local.id}] (txt) 受付\\n夜間: {path}",
+                    f"[{url.id}] (url) 運用情報",
+                ],
+            )
+            out = io.StringIO()
+            with patch("sys.stdout", out):
+                self.assertEqual(main([*args, str(empty.id)]), 0)
+            self.assertIn("ソースがありません", out.getvalue())
+            err = io.StringIO()
+            with patch("sys.stderr", err):
+                self.assertEqual(main([*args, str(empty.id + 1)]), 1)
+            self.assertIn("NOTEBOOK_NOT_FOUND", err.getvalue())
+
     def test_note_add_list_delete_roundtrip(self) -> None:
         import io
         import os
