@@ -379,13 +379,15 @@ def _evidence_text(text: str) -> str:
     return re.sub(r"\s+", " ", _match_fold(text)).strip(" .。!?！？、,;；")
 
 
-def _contains_wording(claim: str, source: str) -> bool:
-    if not claim:
-        return False
+def _wording_pattern(claim: str) -> str:
     ascii_word = "abcdefghijklmnopqrstuvwxyz0123456789"
     left = r"(?<![a-z0-9])" if claim[0] in ascii_word else ""
     right = r"(?![a-z0-9])" if claim[-1] in ascii_word else ""
-    return re.search(left + re.escape(claim) + right, source) is not None
+    return left + re.escape(claim) + right
+
+
+def _contains_wording(claim: str, source: str) -> bool:
+    return bool(claim) and re.search(_wording_pattern(claim), source) is not None
 
 
 _EN_CONTRACTIONS = MappingProxyType({
@@ -480,6 +482,39 @@ def _segment_claims(norm: str, valid: list[int]) -> dict[int, list[str]]:
     return out
 
 
+_SCOPE_HEAD_RE = re.compile(r"^(?:only|if|when|unless|during)\b|^(?:in|on) [^,]+,")
+_SCOPE_TAIL_RE = re.compile(r"^[ ,;]*(?:only|if|when|while|unless|until|except|during|provided)\b")
+
+
+def _drops_explicit_scope(wording: str, sentences: set[str]) -> bool:
+    matched = False
+    for sentence in sentences:
+        if wording not in sentence:
+            continue
+        for match in re.finditer(_wording_pattern(wording), sentence):
+            matched = True
+            if not (
+                _SCOPE_HEAD_RE.match(sentence[:match.start()])
+                or _SCOPE_TAIL_RE.match(sentence[match.end():])
+            ):
+                return False
+    return matched
+
+
+def _quote_wording(text: str) -> str:
+    return " ".join(_match_fold(text).split()).strip(" .。、,;；")
+
+
+def _confirmation_matches(
+    claim: str, wording: str, supported: bool, sentences: set[str], quote_sentences: set[str],
+) -> bool:
+    quote = _QUOTE_RE.fullmatch(_quote_wording(claim))
+    if quote is not None:
+        payload = _quote_wording(next(group for group in quote.groups() if group is not None))
+        return bool(payload) and not payload.endswith("?") and payload in quote_sentences
+    return supported and not _drops_explicit_scope(wording, sentences)
+
+
 def verify_grounding(
     text: str,
     source_texts: dict[int, str],
@@ -501,6 +536,8 @@ def verify_grounding(
     Reports use *require_wording*: overlap alone can hide a swapped entity or
     qualifier, so positive evidence requires contiguous matching wording or a
     full sentence equivalent under narrow spelling and register changes.
+    A standalone quote must match an entire source sentence. Confirmation
+    also abstains when a substring drops an explicit source qualifier.
 
     Sentences whose overlap with the cited source is merely low (no other source
     matches either) are left unflagged: that is the inconclusive case a lexical
@@ -512,10 +549,11 @@ def verify_grounding(
     """
     src_bg = {n: _bigrams(t) for n, t in source_texts.items()}
     src_wording = {n: _evidence_text(t) for n, t in source_texts.items()}
-    src_sentences = {
-        n: {_evidence_text(s) for s in _sentence_parts(t)}
-        for n, t in source_texts.items()
-    }
+    src_parts = {n: list(_sentence_parts(t)) for n, t in source_texts.items()}
+    src_sentences = {n: {_evidence_text(s) for s in parts} for n, parts in src_parts.items()}
+    src_quotes = {
+        n: {_quote_wording(s) for s in parts} for n, parts in src_parts.items()
+    } if require_wording else {}
     src_light = {
         n: {_light_wording(s) for s in sentences}
         for n, sentences in src_sentences.items()
@@ -591,12 +629,15 @@ def verify_grounding(
                     if suggested is not None:
                         suggested[n] = exact_elsewhere
                     continue
-                if require_wording and not supported_here:
+                confirm_here = not require_wording or _confirmation_matches(
+                    claim_n, wording, supported_here, src_sentences[n], src_quotes[n],
+                )
+                if not confirm_here:
                     unconfirmed.add(n)
                 claim_bg = _bigrams(claim_n)
                 overlap_n = _overlap(claim_bg, src_bg[n])
                 if overlap_n >= CONFIRM_MIN:
-                    if supported_here or not require_wording:
+                    if confirm_here:
                         confirmed.add(n)
                     continue
                 # A different source — including co-cited ones — may match far better,

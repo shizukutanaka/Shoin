@@ -19,7 +19,7 @@ CHECKS = (
 def main() -> None:
     suites = {
         "cases": CHECKS, "numeric": ("numeric_mismatch",), "units": ("unit_mismatch",),
-        "contradictions": ("self_contradiction",),
+        "contradictions": ("self_contradiction",), "grounding": ("confirmed",),
     }
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--suite", choices=tuple(suites), default="cases")
@@ -30,12 +30,22 @@ def main() -> None:
     counts = {check: [0, 0, 0] for check in checks}
     for label, names, answer, expected_labels, *prior in cases:
         expected = set(expected_labels)
-        if not expected <= counts.keys():
-            raise ValueError(f"{label}: unknown expected checks {expected - counts.keys()}")
+        valid_labels = set(range(1, len(names) + 1)) if args.suite == "grounding" else counts.keys()
+        if not expected <= valid_labels:
+            raise ValueError(f"{label}: invalid labels {expected - valid_labels}")
         report = make_report(
             answer, names, source_bodies=[sources[name] for name in names],
             history=prior[0] if prior else "",
         )
+        if args.suite == "grounding":
+            confirmed = set(report.get("confirmed", []))
+            for idx, outcomes in enumerate((expected & confirmed, confirmed - expected,
+                                            expected - confirmed)):
+                counts["confirmed"][idx] += len(outcomes)
+            if expected != confirmed:
+                print(f"{label}: unexpected={sorted(confirmed - expected)} "
+                      f"missed={sorted(expected - confirmed)}")
+            continue
         actual = {check for check in checks if report.get(check)}
         if "uncited_unsupported" in counts and (
             set(report.get("uncited", [])) - set(report.get("uncited_supported", []))
