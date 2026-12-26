@@ -10948,6 +10948,38 @@ class TestNumericMismatches(unittest.TestCase):
     source never contains — the fabricated-statistic failure shape the
     citation literature flags as dominant (arXiv:2510.20303, CiteFix)."""
 
+    def test_hedged_rounding_uses_the_written_precision(self) -> None:
+        from shoin.citation import numeric_mismatches
+
+        for claim, source, expected in (
+            ("It weighs nearly 43 kg", "It weighs 42.51 kg.", []),
+            ("It weighs nearly 42 kg", "It weighs 42.12 kg.", [1]),
+            ("The rate is about 19.3%", "The rate is 19.39%.", [1]),
+            ("The rate is about 19.4%", "The rate is 19.35%.", []),
+            ("The rate is 18.6%", "The rate is 18.60 percent.", []),
+            ("The offset is about -13 mV", "The offset is -12.5 mV.", []),
+            ("建設費は約2.5億円", "建設費は247,800,000円。", []),
+            ("建設費は約2.50億円", "建設費は247,800,000円。", [1]),
+            ("棚は26キログラム弱", "棚は25.98キログラム。", []),
+            ("棚は26キログラム強", "棚は25.98キログラム。", [1]),
+        ):
+            with self.subTest(claim=claim, source=source):
+                self.assertEqual(numeric_mismatches(f"{claim} [S1].", {1: source}), expected)
+
+    def test_rounding_does_not_borrow_a_number_from_another_assertion(self) -> None:
+        from shoin.citation import numeric_mismatches
+
+        sources = {1: "The rope is 37.72 m long. The hallway is 38.86 m wide."}
+        for claim, expected in (
+            ("The rope is about 38 m long [S1].", []),
+            ("The rope is 38 m long [S1].", [1]),
+            ("The rope is about 38 cm long [S1].", [1]),
+            ("The chain is about 38 m long [S1].", [1]),
+            ("The rope is about 38 m long [S1]. The chain is 38 m long [S1].", [1]),
+        ):
+            with self.subTest(claim=claim):
+                self.assertEqual(numeric_mismatches(claim, sources), expected)
+
     def test_flags_number_absent_from_source(self) -> None:
         from shoin.citation import numeric_mismatches
 
@@ -22606,7 +22638,7 @@ _DYNAMIC_COMPILE_CATALOG = {
     "chunk.py:214",
     "citation.py:714", "citation.py:718", "citation.py:730",
     "citation.py:731", "citation.py:768", "citation.py:781",
-    "citation.py:1198", "citation.py:1640", "citation.py:1918",
+    "citation.py:1287", "citation.py:1729", "citation.py:2007",
     "qa.py:288",  # Escaped query spelling variants with fixed word boundaries.
     # +2 by the v0.2.750 import block (accel / sqlite3).
     "search.py:79",
@@ -28708,7 +28740,7 @@ class TestResidualGuards(unittest.TestCase):
         baseline: dict[str, list[int]] = {
             # +1 by the v0.2.750 accel import in chunk.py (212 -> 213).
             "chunk.py": [214],
-            "citation.py": [714, 718, 730, 731, 781, 1198, 1640, 1918],
+            "citation.py": [714, 718, 730, 731, 781, 1287, 1729, 2007],
             # +1: _CJK_RUN_RE interpolates _CJK_WORD_NEG_CLASS, a module
             # constant character class — same static-constant category as
             # the other sites (v0.2.650 suggestion oracle). Both search.py

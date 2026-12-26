@@ -1079,6 +1079,77 @@ def _rate_values(t: str) -> set[str]:
     return out
 
 
+_ROUND_NUMBER_RE = re.compile(r"[+\-−]?\d+(?:\.\d+)?(?:(?:万|億)(?=円))?")
+_ROUND_PREFIX_RE = re.compile(
+    r"(?:\b(about|approximately|roughly|nearly|around)[ \t]+|(約|およそ|ほぼ)[ \t]*)$",
+    re.IGNORECASE,
+)
+_ROUND_SUFFIX_RE = re.compile(
+    r"([ \t]*(?:[a-zA-Z%°]+|[ァ-ヶー]+|時間|[分秒円人件台個])?)(程度|前後|強|弱)"
+    r"(?![度力化調いさくめ])"
+)
+_ROUND_HEDGE_RE = re.compile(
+    r"[約強弱]|およそ|ほぼ|程度|前後|\b(?:about|approximately|roughly|nearly|around)\b",
+    re.IGNORECASE,
+)
+
+
+def _rounding_slots(
+    sentence: str, *, claim: bool,
+) -> Iterator[tuple[str, str, Fraction, Fraction, str]]:
+    for match in _ROUND_NUMBER_RE.finditer(sentence):
+        before, after = sentence[:match.start()], sentence[match.end():]
+        prefix = _ROUND_PREFIX_RE.search(before) if claim else None
+        suffix = _ROUND_SUFFIX_RE.match(after) if claim else None
+        hedge = ""
+        if prefix:
+            before = before[:prefix.start()]
+            hedge = (prefix.group(1) or prefix.group(2)).casefold()
+        elif suffix:
+            after = suffix.group(1) + after[suffix.end():]
+            hedge = suffix.group(2)
+        written = match.group()
+        scale = _MAG_SUFFIX.get(written[-1], 1)
+        numeral = written[:-1] if scale != 1 else written
+        number = Decimal(numeral.replace("−", "-"))
+        value = Fraction(number) * scale
+        quantum = Fraction(scale, 10 ** len(numeral.partition(".")[2]))
+        key = _digit_fold(numeral.lstrip("+-−")) if scale == 1 else str(abs(value))
+        yield key, _quote_wording(before + " # " + after), value, quantum, hedge
+
+
+def _numeric_precision_exemptions(
+    claim: str, source: str, decimal_prefixes: set[str],
+) -> set[str]:
+    evidence: dict[str, list[tuple[str, Fraction]]] = {}
+    for sentence in _sentence_parts(source):
+        for key, context, value, _, _ in _rounding_slots(sentence, claim=False):
+            evidence.setdefault(context, []).append((key, value))
+    supported: set[str] = set()
+    unsupported: set[str] = set()
+    for key, context, value, quantum, hedge in _rounding_slots(claim, claim=True):
+        for source_key, actual in evidence.get(context, ()):
+            if not hedge:
+                prefix = key if "." in key else key + "."
+                if (
+                    key in decimal_prefixes
+                    and source_key.startswith(prefix)
+                    and actual * value >= 0
+                ):
+                    break
+                continue
+            delta = actual - value
+            if (hedge in ("nearly", "弱") and delta >= 0) or (hedge == "強" and delta <= 0):
+                continue
+            if abs(delta) < quantum / 2 or (abs(delta) == quantum / 2 and abs(value) > abs(actual)):
+                break
+        else:
+            unsupported.add(key)
+            continue
+        supported.add(key)
+    return supported - unsupported
+
+
 def numeric_mismatches(text: str, source_texts: dict[int, str]) -> list[int]:
     """S-numbers whose cited claim asserts a number absent from that source.
 
@@ -1105,6 +1176,10 @@ def numeric_mismatches(text: str, source_texts: dict[int, str]) -> list[int]:
     }
     src_nums = {n: _numbers_expanded(t) for n, t in src_norm.items()}
     src_decimals = {n: [value for value in nums if "." in value] for n, nums in src_nums.items()}
+    src_decimal_values = {
+        n: {value.rstrip("0").rstrip(".") for value in decimals}
+        for n, decimals in src_decimals.items()
+    }
     src_conv = {n: _conv_values(t) for n, t in src_norm.items()}
     src_rate = {n: _rate_values(t) for n, t in src_norm.items()}
     out: set[int] = set()
@@ -1134,7 +1209,7 @@ def numeric_mismatches(text: str, source_texts: dict[int, str]) -> list[int]:
                 claims_n = [claim_text]
             for claim_n in claims_n:
                 # Exact set membership catches expanded magnitudes (32000 ↔ 3.2万);
-                # Dropping trailing decimal precision is allowed (63 vs 63.5),
+                # Dropping trailing decimal digits is allowed in matching context (63 vs 63.5),
                 # but matching part of the integer isn't (25 vs 125). The conversion
                 # check suppresses only when the claim's OWN unit pairs with the
                 # same canonical value in the same family — "300円" against a
@@ -1152,6 +1227,20 @@ def numeric_mismatches(text: str, source_texts: dict[int, str]) -> list[int]:
                 # claim only bridges to a RATE-marked source value (claim "0.5" vs
                 # source "50個" keeps flagging — 50 was not asserted as a rate).
                 claim_rate = _rate_values(claim_n)
+                claim_nums = _numbers_expanded(claim_n)
+                missing = claim_nums - src_nums[n]
+                decimal_prefixes = {
+                    num for num in missing
+                    if any(
+                        value.startswith(num if "." in num else num + ".")
+                        for value in src_decimals[n]
+                    )
+                }
+                precision_exemptions = (
+                    _numeric_precision_exemptions(conv_text, src_norm[n], decimal_prefixes)
+                    if missing and (decimal_prefixes or _ROUND_HEDGE_RE.search(conv_text))
+                    else set()
+                )
 
                 def _num_missing(
                     num: str,
@@ -1159,10 +1248,9 @@ def numeric_mismatches(text: str, source_texts: dict[int, str]) -> list[int]:
                     conv: dict[str, set[tuple[int, Fraction]]],
                     rate: set[str],
                 ) -> bool:
-                    decimal_prefix = num if "." in num else num + "."
                     if (
                         num in src_nums[n]
-                        or any(value.startswith(decimal_prefix) for value in src_decimals[n])
+                        or num in src_decimal_values[n]
                         or (num in conv and conv[num] <= src_conv[n])
                     ):
                         return False
@@ -1174,8 +1262,9 @@ def numeric_mismatches(text: str, source_texts: dict[int, str]) -> list[int]:
                     return True
 
                 if any(
-                    _num_missing(num, n, conv_by_num, claim_rate)
-                    for num in _numbers_expanded(claim_n)
+                    num not in precision_exemptions
+                    and _num_missing(num, n, conv_by_num, claim_rate)
+                    for num in claim_nums
                 ):
                     out.add(n)
                     break
