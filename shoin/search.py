@@ -1946,6 +1946,45 @@ def _apply_source_weights(
         h.score *= weights.get(h.source_id, 1.0)
 
 
+_FACET_BOUNDARY_RE = re.compile(
+    r"[?？]\s*|\band\s+(?=(?:what|where|when|which|who|how|why)\b)", re.IGNORECASE,
+)
+
+
+def _facet_coverage(query: str, ranked: list[Hit], k: int) -> list[Hit]:
+    selected = mmr(_tail_cut(ranked), k)
+    if k < 4 or not _FACET_BOUNDARY_RE.search(query):
+        return selected
+    facets = [part.strip() for part in _FACET_BOUNDARY_RE.split(query) if part.strip()]
+    if not 2 <= len(facets) <= 3:
+        return selected
+
+    # Reserve up to two distinct candidates per facet. The second can carry
+    # the answer when the first is a heading or a repetitive overview.
+    lanes: list[list[int]] = []
+    by_id = {hit.chunk_id: hit for hit in ranked}
+    for facet in facets:
+        candidates = [
+            Hit(h.chunk_id, h.source_id, h.text, 0.0, context=h.context) for h in ranked
+        ]
+        matching = [hit for hit in rerank(facet, candidates, weight=1.0) if hit.score > 0]
+        lanes.append([hit.chunk_id for hit in mmr(matching, 2)])
+    if sum(bool(lane) for lane in lanes) < 2:
+        return selected
+    protected = {cid for lane in lanes for cid in lane}
+    selected_ids = {hit.chunk_id for hit in selected}
+    missing = list(dict.fromkeys(
+        cid for lane in lanes for cid in lane if cid not in selected_ids
+    ))
+    if not missing:
+        return selected
+    keep = max(1, k - len(missing))
+    removable = [h.chunk_id for h in reversed(selected[1:]) if h.chunk_id not in protected]
+    drop = set(removable[:max(0, len(selected) - keep)])
+    retained = [h for h in selected if h.chunk_id not in drop]
+    return (retained + [by_id[cid] for cid in missing])[:k]
+
+
 def retrieve(
     store: Store,
     notebook_id: int | None,
@@ -2000,7 +2039,8 @@ def retrieve(
     # trade-off on the surviving candidates — and lets the final list end
     # below k when fewer than k chunks are actually relevant, instead of
     # padding context with the tail.
-    result = mmr(_tail_cut(rerank(clean, fused)), k)
+    ranked = rerank(clean, fused)
+    result = mmr(_tail_cut(ranked), k) if query_vec else _facet_coverage(clean, ranked, k)
     if _debug_enabled():
         _debug_print("retrieve", query, negs, len(bm25_hits), len(vec_hits), result)
     return result
@@ -2074,7 +2114,8 @@ def retrieve_multi(
             h.score = n
     # Same pool cut as retrieve(): multi-query fusion produces a deeper pool,
     # so the tail is longer and the clip more valuable.
-    result = mmr(_tail_cut(rerank(clean, fused)), k)
+    ranked = rerank(clean, fused)
+    result = mmr(_tail_cut(ranked), k) if any(vecs) else _facet_coverage(clean, ranked, k)
     if _debug_enabled():
         _debug_print(
             f"retrieve_multi({len(queries)} queries)",
