@@ -46,6 +46,36 @@ the numbers do not establish accuracy on unseen answers. Cited loose
 paraphrases, unit conversion, and one English contradiction remain among
 the uncorrected cases.
 
+### Numeric restatements and fabricated values
+
+```sh
+PYTHONPATH=. python scripts/eval_citation.py --suite numeric
+```
+
+On top of the original citation evaluation, a separate batch of 29
+Japanese and English answers against two fixture sources was frozen in
+`7900509` before measuring. This batch labels only `numeric_mismatch`.
+It covers separators, full-width digits, ranges, percentages, calendar
+dates and era years, kanji numerals, unit conversions, explicit rounding,
+and fabricated values. The numeric checker reads reports at answer level,
+as in the original evaluation.
+
+| Fixture set | TP / FP / FN before → after | Precision before → after | Recall before → after |
+|---|---:|---:|---:|
+| New numeric batch (29 answers) | 10 / 5 / 0 → 10 / 2 / 0 | 66.67% → 83.33% | 100% → 100% |
+| Original citation batch (37 answers) | 2 / 1 / 0 → 2 / 0 / 0 | 66.67% → 100% | 100% → 100% |
+
+The largest false-positive class on `eb6a4ac` was exact unit conversions:
+the old parser missed spaced or spelled-out units such as `750 grams`,
+and used floating-point products for equality. The numeric check now
+recognizes common English unit names and optional spacing between the
+number and unit, and compares exact rational values within each unit
+family. All other check metrics on the original citation batch are
+unchanged. The two remaining false positives are explicit upward rounding
+(`28.76` to “about 29” or `約29`); this change does not broaden rounding
+tolerance. The new batch guided the fix, so these results do not measure
+accuracy on unseen answers.
+
 ## Offline retrieval evidence quality
 
 ```sh
