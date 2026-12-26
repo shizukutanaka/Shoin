@@ -163,6 +163,7 @@
 | `shoin note show NOTE_ID` | `_cmd_note()` → `Store.get_note()` | 指定したノートの題と複数行の本文を表示 |
 | `shoin note edit NOTE_ID TITLE BODY` | `_cmd_note()` → `Store.update_note()` | 同じ ID のままノートの題と本文を更新 |
 | `shoin note delete NOTE_ID` | `_cmd_note()` → `Store.delete_note()` | ノート削除（trash へ） |
+| `shoin source list NB` | `_cmd_source()` → `Store.sources_for_notebook()` | ソース ID・形式・題名・保存済みのローカル絶対パスを表示 |
 | `shoin source delete SOURCE_ID` | `_cmd_source()` → `Store.delete_source()` | ソース削除（chunks/embeddings ごと trash へ） |
 | `shoin source rename SOURCE_ID TITLE` | `_cmd_source()` → `pipeline.rename_source()` | title と chunk context/embedding を更新 |
 | `shoin source refresh SOURCE_ID [--reextract]` | `_cmd_source()` → `pipeline.refresh_source()` | URL 再取得または記録済みファイル再読込。source id を維持して chunk 差し替え。`--reextract` は元データが同一でも再抽出し、索引側の手動編集を現行版で置き換える |

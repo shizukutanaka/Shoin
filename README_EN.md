@@ -88,6 +88,10 @@ To read a saved note, find its ID with `shoin note list 1`, then use
 title and body, for example: `shoin note edit 3 "Night contacts" "Use the security desk."`.
 The note keeps its ID and creation time. Future Markdown exports include the revised note.
 
+`shoin source list 1` shows source IDs, formats, titles, and recorded absolute
+paths for local files in the selected notebook. It reads the index even if an
+original file has moved or is missing, and does not fetch URLs.
+
 `source missing` checks original paths under the selected folder without changing the index.
 If you moved an original file, run `shoin source relink <source_id> <new_path>`.
 Shoin checks that the file is byte-identical and in the same format, then updates

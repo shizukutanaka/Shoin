@@ -219,6 +219,7 @@ _STRINGS: dict[str, dict[str, str]] = {
             "重複 {duplicate} / 失敗 {failed})"
         ),
         "src.deleted": "ソース削除完了",
+        "src.empty": "ソースがありません。",
         "src.renamed": "改名完了: [{id}] {title}",
         "src.relinked": "元ファイルのパスを変更: [{id}] {path}",
         "src.relink_all.failed": "元ファイルを再接続できません: [{id}] {path} ({code})",
@@ -564,6 +565,7 @@ _STRINGS: dict[str, dict[str, str]] = {
             "{unchanged} unchanged / {duplicate} duplicate / {failed} failed)"
         ),
         "src.deleted": "Source deleted",
+        "src.empty": "No sources.",
         "src.renamed": "Renamed: [{id}] {title}",
         "src.relinked": "Original file path updated: [{id}] {path}",
         "src.relink_all.failed": "Could not reconnect original file: [{id}] {path} ({code})",
@@ -902,6 +904,8 @@ def _build_parser() -> argparse.ArgumentParser:
 
     src = sub.add_parser("source", help=_t("help.source"))
     srcsub = src.add_subparsers(dest="action", required=True)
+    src_list = srcsub.add_parser("list", help=_t("help.list"))
+    src_list.add_argument("notebook_id", type=int)
     src_del = srcsub.add_parser("delete", help=_t("help.delete"))
     src_del.add_argument("source_id", type=int)
     src_ren = srcsub.add_parser("rename", help=_t("help.rename"))
@@ -2385,7 +2389,19 @@ def _cmd_relink_all(store: Store, notebook_id: int, old_dir: str, new_dir: str) 
 
 def _cmd_source(store: Store, llm: ChatBackend, args: argparse.Namespace) -> int:
     action = str(args.action)
-    if action == "delete":
+    if action == "list":
+        notebook_id = int(args.notebook_id)
+        with store.read_snapshot():
+            store.get_notebook(notebook_id)
+            sources = store.sources_for_notebook(notebook_id)
+        if not sources:
+            print(_t("src.empty"))
+        for source in sources:
+            line = f"[{source.id}] ({source.kind}) {_one_line(source.title)}"
+            if source.kind != "url" and Path(source.origin).is_absolute():
+                line += f": {_one_line(source.origin)}"
+            print(line)
+    elif action == "delete":
         store.delete_source(int(args.source_id))
         print(_t("src.deleted"))
     elif action == "rename":
