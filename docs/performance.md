@@ -7,6 +7,45 @@ throttled shared VM and are inflated by contention — treat ratios and
 same-process A/B comparisons as the reliable signal, not the raw
 milliseconds.
 
+## Offline citation-verification accuracy
+
+```sh
+PYTHONPATH=. python scripts/eval_citation.py
+```
+
+The [citation fixtures](citation-fixtures/) contain 37 labeled Japanese and
+English answers and four short source excerpts, frozen before measurement
+(`b9d2841`). The script calls the production `make_report` with those
+excerpts, without retrieval, an LLM, or network access. Each check is scored
+once per answer, not once per sentence or citation number. An uncovered
+claim is labeled `uncited_unsupported` if it is present in `uncited` and
+absent from `uncited_supported`. The script prints false and missed labels
+per answer, and true/false positives and false negatives per check.
+
+| Check | Precision before → after | Recall before → after |
+|---|---:|---:|
+| Confirmed | 100% → 100% | 53.85% → 53.85% |
+| Misattributed | 100% → 100% | 100% → 100% |
+| Quote mismatch | 100% → 100% | 100% → 100% |
+| Numeric mismatch | 66.67% → 66.67% | 100% → 100% |
+| Unit mismatch | 100% → 100% | 50% → 50% |
+| Negation mismatch | 100% → 100% | 100% → 100% |
+| Supported but uncited | 100% → 100% | 40% → 100% |
+| Unsupported and uncited | 50% → 100% | 100% → 100% |
+| Self-contradiction | 100% → 100% | 50% → 50% |
+
+On `416eccb`, six supported claims without citation markers were
+classified as unsupported because only literal containment was checked.
+The verifier now also accepts a whole sentence under the same narrow
+contraction, date-comma, and Japanese register normalization used for
+cited claims. It accepts a standalone quotation only if its wording is
+present in the source, without applying the paraphrase normalization
+inside the quote. The citation is still reported missing. All six
+unsupported positives remain flagged. This fixture set guided the fix:
+the numbers do not establish accuracy on unseen answers. Cited loose
+paraphrases, unit conversion, and one English contradiction remain among
+the uncorrected cases.
+
 ## Offline retrieval evidence quality
 
 ```sh
