@@ -67,6 +67,35 @@ context, fake embeddings, and retrieved citation excerpts and provenance.
 This is an equivalence check on synthetic sources, not a real-world
 retrieval-accuracy or OCR benchmark.
 
+### Follow-up: skip FTS writes for identical rows on refresh
+
+The same benchmark now also repairs the latest 1,108-chunk CSV source
+after changing one indexed passage. The previous replacement deleted every
+row and inserted it again, even when a row would get the same SQLite ID,
+text, and heading. The new path retains only those exact matches at the
+IDs a full replacement would allocate. Changed or moved rows still go
+through the normal FTS triggers. All old rows are archived first, and
+retained rows still have their embeddings cleared and regenerated.
+
+On the same macOS arm64 / Python 3.11 / SQLite 3.53 setup, alternating
+the old (`2f3f69b`) and new replacement logic in one process (four
+trials each) gave these median wall times:
+
+| Workload | Insert/FTS before → after | End-to-end before → after |
+|---|---:|---:|
+| Repair one passage in latest CSV | 244.7 → 75.6 ms | 736.9 → 551.4 ms |
+| Repair all four sources in notebook order | 957.3 → 962.4 ms | 2260.1 → 2284.2 ms |
+
+In the four-source case, preceding repairs moved each source's chunks to
+new IDs. The FTS postings could not be reused, so there was no speedup.
+In separate `tracemalloc` trials, the latest-CSV replacement stage's
+incremental Python peak fell from 3.16 to 0.16 MiB; the subsequent embedding
+stage increased from 0.23 to 3.25 MiB. These stage-local peaks are not
+additive. All four chunk counts and all three notebook fingerprints matched.
+The regression tests also compare the previous and current writers, check
+the FTS index against the live rows, and inject a failure mid-replacement
+to check that rows, vectors, postings, and revisions roll back together.
+
 ## Large-notebook vector and hybrid retrieval
 
 At the same three scales, add deterministic dense 768-dimensional fake

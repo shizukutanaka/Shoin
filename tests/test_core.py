@@ -23978,6 +23978,7 @@ class TestResidualGuards(unittest.TestCase):
             "touch_notebook": 1,  # callee — docstring: callers must commit
             "_rewrite_chunk_context_titles": 1,  # runs inside caller's with
             "_archive_source": 1,  # runs inside the revision writer's with
+            "_replace_live_chunks": 4,  # runs inside the same transaction as the archive
             "_insert_source_history": 1,  # caller owns the trash restore transaction
             "_insert_saved_question_rows": 1,  # caller owns the notebook transaction
             # v0.2.729: +1 for the guarded-write branch — `expected_text`
@@ -24059,7 +24060,8 @@ class TestResidualGuards(unittest.TestCase):
     def test_callee_transaction_contract_call_sites_covered(self) -> None:
         """Callee-transacted helpers (`touch_notebook`,
         `_rewrite_chunk_context_titles`, `_set_embedding_pair`,
-        `_insert_tree_rows`, `_optimize_fts`, `_archive_source`, `_insert_source_history`,
+        `_insert_tree_rows`, `_optimize_fts`, `_archive_source`, `_replace_live_chunks`,
+        `_insert_source_history`,
         `_insert_saved_question_rows`) contain
         bare write-executes by design — their docstrings make the CALLER
         own the transaction. The C250 pin checks the callees' statements
@@ -24077,7 +24079,8 @@ class TestResidualGuards(unittest.TestCase):
         call = re.compile(
             r"self\.(touch_notebook|_rewrite_chunk_context_titles|"
             r"_set_embedding_pair|_insert_tree_rows|_optimize_fts|"
-            r"_archive_source|_insert_source_history|_insert_saved_question_rows)\s*\("
+            r"_archive_source|_replace_live_chunks|_insert_source_history|"
+            r"_insert_saved_question_rows)\s*\("
         )
         method = ""
         in_sig = False  # multi-line signatures close at `) -> T:` (indent 4)
@@ -24149,6 +24152,7 @@ class TestResidualGuards(unittest.TestCase):
         self.assertTrue(sites.get("_set_embedding_pair"), "non-vacuous")
         self.assertTrue(sites.get("_optimize_fts"), "non-vacuous")  # v0.2.664
         self.assertTrue(sites.get("_archive_source"), "non-vacuous")
+        self.assertTrue(sites.get("_replace_live_chunks"), "non-vacuous")
         self.assertTrue(sites.get("_insert_source_history"), "non-vacuous")
         self.assertTrue(sites.get("_insert_saved_question_rows"), "non-vacuous")
 

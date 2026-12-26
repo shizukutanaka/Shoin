@@ -33,6 +33,114 @@ class LocalLLM:
 
 
 class SourceVersionTest(unittest.TestCase):
+    def test_fts_replacement_matches_full_rebuild_with_and_without_reusable_ids(self) -> None:
+        def rebuild(
+            store: Store, sid: int, texts: list[str], contexts: list[str] | None,
+        ) -> list[int]:
+            store.conn.execute("DELETE FROM chunks WHERE source_id=?", (sid,))
+            return [
+                int(store.conn.execute(
+                    "INSERT INTO chunks(source_id, seq, text, context) VALUES (?,?,?,?)",
+                    (sid, seq, text, contexts[seq] if contexts is not None else ""),
+                ).lastrowid)
+                for seq, text in enumerate(texts)
+            ]
+
+        def replace(store: Store, move_ids: bool) -> tuple[object, ...]:
+            nb = store.create_notebook("Test").id
+            other = store.create_notebook("Other").id
+            src = store.add_source(nb, "txt", "Manual", "local", "original")
+            first = store.add_source(other, "txt", "Before", "local", "before")
+            store.add_chunks(first.id, ["unrelatedbefore"])
+            ids = store.add_chunks(
+                src.id, ["保守点検 stayanchor", "staleanchor", "same body", "removedanchor"],
+                ["Manual > 設備 > 夜間", "", "Manual > oldheading", ""],
+            )
+            for cid in ids:
+                store.set_embedding(cid, [1.0, 2.0])
+            if move_ids:
+                later = store.add_source(other, "txt", "Later", "local", "later")
+                store.add_chunks(later.id, ["unrelatedlater"])
+
+            store.conn.executescript(
+                "CREATE TEMP TABLE deleted_ids(id INTEGER);"
+                "CREATE TEMP TRIGGER replacement_deletes AFTER DELETE ON chunks BEGIN"
+                " INSERT INTO deleted_ids VALUES(old.id); END;"
+            )
+            new_ids = store.replace_chunks_for_source(
+                src.id, ["保守点検 stayanchor", "freshanchor", "same body"],
+                contexts=["Manual > 設備 > 夜間", "", "Manual > newheading"], sha256="replacement",
+            )
+            deletes = [row[0] for row in store.conn.execute("SELECT id FROM deleted_ids")]
+            self.assertTrue(all(i not in new_ids for i in ids) if move_ids else new_ids == ids[:3])
+            self.assertEqual(store.source_revisions(src.id), [0])
+            rows = store.source_revision_rows(src.id, 0, limit=20, offset=0)
+            self.assertEqual([r[0] for r in rows], ids)
+            self.assertIsNone(store.get_chunk(new_ids[0]).embedding)
+            store.conn.execute(
+                "INSERT INTO chunks_fts(chunks_fts, rank) VALUES('integrity-check', 1)",
+            )
+            results = {
+                query: build_context(store, retrieve(store, nb, query), query=query)
+                for query in (
+                    "stayanchor", "staleanchor", "freshanchor", "removedanchor",
+                    "oldheading", "newheading",
+                )
+            }
+            self.assertEqual(results["stayanchor"].source_chunk_ids, [[new_ids[0]]])
+            self.assertEqual(results["stayanchor"].source_contexts, ["設備 > 夜間"])
+            for missing in ("staleanchor", "removedanchor", "oldheading"):
+                self.assertIsNone(store.conn.execute(
+                    "SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH ?", (missing,),
+                ).fetchone())
+            self.assertEqual(results["newheading"].source_chunk_ids, [[new_ids[2]]])
+            return new_ids, deletes, rows, store.chunks_for_source(src.id), results
+
+        for move_ids in (False, True):
+            with self.subTest(move_ids=move_ids), Store() as legacy, Store() as updated:
+                with patch.object(Store, "_replace_live_chunks", rebuild):
+                    old_ids, old_deletes, *old_result = replace(legacy, move_ids)
+                ids, deletes, *result = replace(updated, move_ids)
+                self.assertEqual((ids, result), (old_ids, old_result))
+                self.assertEqual(deletes, old_deletes if move_ids else old_deletes[1:])
+
+    def test_fts_replacement_rolls_back_retained_vectors_deleted_postings_and_history(self) -> None:
+        with Store() as store:
+            nb = store.create_notebook("Test").id
+            src = store.add_source(nb, "txt", "Manual", "local", "original")
+            kept, changed, failed = store.add_chunks(
+                src.id, ["keepanchor", "changeanchor", "failanchor"],
+            )
+            store.set_embedding(kept, [1.0, 2.0])
+            old = store.chunks_for_source(src.id)
+            store.conn.executescript(
+                "CREATE TEMP TRIGGER fail_replacement BEFORE INSERT ON chunks"
+                " WHEN new.text='breakanchor' BEGIN SELECT RAISE(ABORT, 'injected failure'); END;"
+            )
+            with self.assertRaises(StoreError) as exc:
+                store.replace_chunks_for_source(
+                    src.id, ["keepanchor", "newanchor", "breakanchor"], sha256="replacement",
+                )
+            self.assertEqual(exc.exception.code, "SYSTEM_INTERNAL_ERROR")
+            self.assertEqual(store.get_source(src.id), src)
+            self.assertEqual(store.source_revisions(src.id), [])
+            self.assertEqual(store.chunks_for_source(src.id), old)
+            row = store.conn.execute("SELECT embedding_norm FROM chunks WHERE id=?", (kept,))
+            self.assertAlmostEqual(row.fetchone()[0], 5**0.5)
+            for term, cid in (
+                ("keepanchor", kept), ("changeanchor", changed), ("failanchor", failed),
+            ):
+                [row] = store.conn.execute(
+                    "SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH ?", (term,),
+                )
+                self.assertEqual(row[0], cid)
+            self.assertIsNone(store.conn.execute(
+                "SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH 'newanchor'",
+            ).fetchone())
+            store.conn.execute(
+                "INSERT INTO chunks_fts(chunks_fts, rank) VALUES('integrity-check', 1)",
+            )
+
     def test_chunking_matches_previous_boundaries_and_citations_after_reextract(self) -> None:
         old_cuts = re.compile(
             r"(?<=[。．！？!?\n；｡।॥။។།༎۔؟።፧፨᠃։׃])|(?<=\.)(?=\s)"

@@ -175,6 +175,20 @@ def trial(
             if status == "refreshed":
                 assert all(r["n_chunks"] == r["n_embedded"] for r in results)
             out[label] = (meter, wall, fingerprint(store, nb.id))
+        # Move the CSV source to the rowid tail before timing a second repair
+        # of just that source, where the replacement can reuse its old IDs.
+        latest = store.sources_for_notebook(nb.id)[2]
+        for timed in (False, True):
+            cid = store.chunks_for_source(latest.id)[0].id
+            store.update_chunk_text(cid, "Stale indexed text.")
+            refresh = partial(pipeline.refresh_source, store, latest.id, embedder, reextract=True)
+            if timed:
+                meter = Measurement(memory)
+                res, wall = meter.run(refresh)
+                assert res.n_chunks == res.n_embedded
+                out["refresh latest CSV"] = (meter, wall, fingerprint(store, nb.id))
+            else:
+                refresh()
         if profile:
             profiler = cProfile.Profile()
             profiler.runcall(pipeline.refresh_all_sources, store, nb.id, embedder, reextract=True)
