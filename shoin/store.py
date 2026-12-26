@@ -3503,6 +3503,14 @@ class Store:
             self.conn.execute("UPDATE notes SET title=?, body=? WHERE id=?", (title, body, note_id))
             self.touch_notebook(int(row["notebook_id"]))
 
+    def get_note(self, note_id: int) -> sqlite3.Row:
+        row: sqlite3.Row | None = self.conn.execute(
+            "SELECT * FROM notes WHERE id=?", (note_id,),
+        ).fetchone()
+        if row is None:
+            raise StoreError("NOTE_NOT_FOUND", f"note {note_id} not found")
+        return row
+
     def list_notes(self, notebook_id: int) -> list[sqlite3.Row]:
         return list(
             self.conn.execute(
@@ -3536,9 +3544,7 @@ class Store:
             # the write lock — an update committed between read and
             # delete used to be archived stale and removed fresh.
             self.conn.execute("BEGIN IMMEDIATE")
-            row = self.conn.execute("SELECT * FROM notes WHERE id=?", (note_id,)).fetchone()
-            if row is None:
-                raise StoreError("NOTE_NOT_FOUND", f"note {note_id} not found")
+            row = self.get_note(note_id)
             # Same parent-identity capture as delete_source (v0.2.689).
             nb_row = self.conn.execute(
                 "SELECT created_at FROM notebooks WHERE id=?",

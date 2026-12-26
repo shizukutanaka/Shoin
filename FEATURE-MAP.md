@@ -160,6 +160,7 @@
 | `shoin messages export NB MESSAGE_ID [--format md\|docx]` | `_cmd_messages()` → `export.export_answer()` | 1件の回答を質問・検証・References 付きで出力 |
 | `shoin note add NB TITLE BODY` | `_cmd_note()` → `Store.add_note()` | ノート追加 |
 | `shoin note list NB` | `_cmd_note()` → `Store.list_notes()` | ノート一覧 |
+| `shoin note show NOTE_ID` | `_cmd_note()` → `Store.get_note()` | 指定したノートの題と複数行の本文を表示 |
 | `shoin note edit NOTE_ID TITLE BODY` | `_cmd_note()` → `Store.update_note()` | 同じ ID のままノートの題と本文を更新 |
 | `shoin note delete NOTE_ID` | `_cmd_note()` → `Store.delete_note()` | ノート削除（trash へ） |
 | `shoin source delete SOURCE_ID` | `_cmd_source()` → `Store.delete_source()` | ソース削除（chunks/embeddings ごと trash へ） |
