@@ -18,9 +18,10 @@ import re
 import sqlite3
 import time
 import unicodedata
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, TypedDict, TypeVar
 
@@ -524,6 +525,43 @@ def normalize_search(text: str) -> str:
 
 def _search_pattern_matches(pattern: str, text: str) -> bool:
     return re.search(pattern, normalize_search(text).casefold()) is not None
+
+
+@lru_cache(maxsize=32)
+def _pool_needles(
+    encoded: str,
+) -> tuple[tuple[bytes, ...], re.Pattern[str] | None, dict[str, list[bytes]]]:
+    needles: list[str] = json.loads(encoded)
+    direct: list[bytes] = []
+    groups: dict[str, list[bytes]] = {}
+    for needle in needles:
+        folded = needle.encode().lower()
+        # A non-ASCII first character is unchanged by SQLite's case folding.
+        if len(needles) < 8 or needle[0].isascii():
+            direct.append(folded)
+        else:
+            groups.setdefault(needle[0], []).append(folded)
+    return tuple(direct), re.compile(f"[{re.escape(''.join(groups))}]") if groups else None, groups
+
+
+def _search_pool_score(text: str, context: str, encoded: str, context_weight: float) -> float:
+    # Match SQLite's ASCII-only LOWER/LIKE and its NUL-terminated LENGTH/LIKE.
+    text = text.partition("\0")[0]
+    context = context.partition("\0")[0]
+    body = text.encode().lower()
+    heading = context.encode().lower()
+    direct, starts, groups = _pool_needles(encoded)
+    needles: Iterable[bytes] = direct
+    if starts is not None:
+        present = set(starts.findall(text))
+        present.update(starts.findall(context))
+        needles = (*direct, *(n for start in present for n in groups[start]))
+    score = 0.0
+    for needle in needles:
+        score += body.count(needle)
+        if needle in heading:
+            score += context_weight
+    return score
 
 
 def _now() -> str:
@@ -1055,6 +1093,7 @@ class Store:
         self.conn.create_function(
             "shoin_search_matches", 2, _search_pattern_matches, deterministic=True,
         )
+        self.conn.create_function("shoin_pool_score", 4, _search_pool_score, deterministic=True)
         self.conn.row_factory = sqlite3.Row
         # busy_timeout MUST be set before any statement that can block on a lock —
         # including journal_mode itself. Switching a brand-new file to WAL mode

@@ -82,11 +82,6 @@ _NEG_RE = re.compile(
 )
 
 
-def _esc_like(s: str) -> str:
-    """Escape SQL LIKE special characters using '|' as the escape sentinel."""
-    return s.replace("|", "||").replace("%", "|%").replace("_", "|_")
-
-
 def neg_terms(query: str) -> list[str]:
     """Extract negated terms from a query (`-word`, `-日本語`).
 
@@ -1014,46 +1009,34 @@ def _like_pool_rows(
 ) -> list[sqlite3.Row]:
     """Candidate rows for bm25_search's LIKE fallback, best first.
 
-    The Rust kernel is tried first (see _like_pool_accel); the SQL below
-    is the original selector and the standing fallback — accel absent,
-    disabled, or failed all land here, with identical results.
+    The Rust kernel is tried first (see _like_pool_accel); when absent,
+    disabled, or failed, score each row with a single SQLite callback.
     """
     like_cap = max(k * 10, 2000)
     if accel.available():
         pooled = _like_pool_accel(store, notebook_id, scope_params, needles, like_cap, exclusion)
         if pooled is not None:
             return pooled
-    # Bind needles as data so kana/bigram expansion cannot exceed SQLite's
-    # expression-depth or bind-variable limits. Rank by the combined score
-    # before applying the pool cap, not by the score from any subset of terms.
-    needle_params = json.dumps([(n, f"%{_esc_like(n)}%") for n in needles])
+    # Materialize only scores and IDs, not normalized copies of the notebook.
+    # Rank by the combined score before applying the pool cap.
     return store.conn.execute(
-        "WITH terms AS MATERIALIZED ("
-        " SELECT LOWER(json_extract(value, '$[0]')) AS needle,"
-        " LENGTH(json_extract(value, '$[0]')) AS needle_len,"
-        " json_extract(value, '$[1]') AS pattern FROM json_each(?)),"
-        " norm AS MATERIALIZED ("
-        " SELECT n.id, n.context, LOWER(n.text) AS lt FROM chunks_search n"
+        "WITH scored AS MATERIALIZED ("
+        " SELECT n.id, shoin_pool_score(n.text, n.context, ?, ?) AS score"
+        " FROM chunks_search n"
         " JOIN sources s ON s.id = n.source_id"
         " WHERE (? IS NULL OR s.notebook_id = ?)"
         " AND (json_array_length(?) = 0"
         " OR s.id IN (SELECT value FROM json_each(?)))"
         " AND (? IS NULL OR NOT (shoin_search_matches(?, n.text)"
         " OR shoin_search_matches(?, n.context))))"
-        ", scored AS MATERIALIZED ("
-        " SELECT id, (SELECT SUM("
-        " CASE WHEN instr(lt, needle) > 0"
-        " THEN (LENGTH(lt) - LENGTH(REPLACE(lt, needle, ''))) / needle_len ELSE 0 END"
-        " + CASE WHEN context LIKE pattern ESCAPE '|' THEN ? ELSE 0 END"
-        " ) FROM terms) AS score FROM norm)"
         ", ranked AS (SELECT id, score FROM scored WHERE score > 0"
         " ORDER BY score DESC, id LIMIT ?)"
         " SELECT c.id, c.source_id, c.text, c.context, c.seq"
         " FROM ranked JOIN chunks c ON c.id = ranked.id"
         " ORDER BY ranked.score DESC, c.id",
         [
-            needle_params, notebook_id, notebook_id, *scope_params,
-            exclusion, exclusion, exclusion, _CTX_BM25_WEIGHT, like_cap,
+            json.dumps(needles), _CTX_BM25_WEIGHT, notebook_id, notebook_id, *scope_params,
+            exclusion, exclusion, exclusion, like_cap,
         ],
     ).fetchall()
 

@@ -7,6 +7,42 @@ throttled shared VM and are inflated by contention — treat ratios and
 same-process A/B comparisons as the reliable signal, not the raw
 milliseconds.
 
+## Large-notebook lexical retrieval
+
+Run the offline benchmark from the repository root:
+
+```sh
+SHOIN_ACCEL=0 python scripts/benchmark_retrieval.py --chunks 5000 20000 50000
+```
+
+The script builds deterministic Japanese/English notebooks through Store,
+warms each query once, and reports the median of five searches. It checks the
+known evidence chunk in the top eight and fingerprints ordered hit IDs, text,
+context, sequence and scores. Python allocation peaks are measured in a separate
+traced search, not during latency sampling. Use `--profile` for a breakdown.
+
+On macOS arm64 (Python 3.11.18, SQLite 3.53.1), against `027c369`:
+
+| Query | 5,000 chunks | 20,000 chunks | 50,000 chunks |
+|---|---:|---:|---:|
+| 令和6年の予算 | 165.88 → 86.67 ms | 601.17 → 200.56 ms | 1688.57 → 420.46 ms |
+| 免疫 | 13.49 → 12.78 ms | 68.33 → 56.14 ms | 175.09 → 143.95 ms |
+| evacuation generator | 0.37 → 0.52 ms | 0.36 → 0.50 ms | 0.35 → 0.33 ms |
+
+The fallback pool took 587 ms of the profiled 20,000-chunk era query before
+the change. Each row used to evaluate a correlated SQL aggregate over 65
+needles. The fallback now scores a row in a single callback, skips non-ASCII
+needles whose first character occurs in neither field, and materializes only
+IDs and scores. It keeps the same literal counting, heading bonus, scope,
+tie-break and cap. The FTS and optional native paths are unchanged.
+
+Recall@8 was 1 in all nine query/size combinations before and after, and all
+nine ordered-hit fingerprints matched. At 50,000 chunks the era query's
+traced Python peak was effectively unchanged (1800.0 → 1799.3 KiB); macOS
+process peak RSS across the entire three-size run including fixture creation
+was 122.7 → 121.0 MiB. These are synthetic lexical results, not a measurement
+of real-document recall, embeddings, or the optional native accelerator.
+
 ## Method
 
 - **Paths measured**: startup (`import shoin.cli`), ingest

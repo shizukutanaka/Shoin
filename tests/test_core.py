@@ -9422,14 +9422,41 @@ class TestSearch(unittest.TestCase):
                 "densest chunk beyond the row cap must still win",
             )
 
+    def test_fallback_pool_score_matches_sqlite(self) -> None:
+        import json
+
+        needles = ["猫", "猫猫", "aa", "a_", "a%", "a|", "É", "é", "免疫", "２０"]
+        fields = [
+            ("猫猫猫 AAAA a_", "a% A| 猫"),
+            ("Éé Ａ＿ ２０", "免疫"),
+            ("aX aY", "aZ"),
+            ("aa\x00aa猫", "免疫\x00猫"),
+            ("é", "É"),
+            ("", ""),
+        ]
+        with make_store() as store:
+            for text, context in fields:
+                for terms in (needles[:3], needles):
+                    expected = 0.0
+                    for term in terms:
+                        pattern = term.replace("|", "||").replace("%", "|%").replace("_", "|_")
+                        expected += store.conn.execute(
+                            "SELECT (length(lower(?)) - length(replace(lower(?), lower(?), '')))"
+                            " / length(?) + CASE WHEN ? LIKE ? ESCAPE '|' THEN 2.0 ELSE 0 END",
+                            (text, text, term, term, context, f"%{pattern}%"),
+                        ).fetchone()[0]
+                    actual = store.conn.execute(
+                        "SELECT shoin_pool_score(?, ?, ?, 2.0)",
+                        (text, context, json.dumps(terms)),
+                    ).fetchone()[0]
+                    with self.subTest(text=text, context=context, terms=terms):
+                        self.assertEqual(actual, expected)
+
     def test_fallback_like_wildcards_escaped(self) -> None:
-        """Underscore in a needle must be escaped so LIKE treats it as a literal.
+        """Underscore in a needle is a literal, not a SQL LIKE wildcard.
 
         query_terms() includes '_' in its [A-Za-z0-9_]+ word pattern, so identifiers
-        like "exact_match" produce a needle with a literal underscore.  Without
-        _esc_like(), LIKE '%exact_match%' treats '_' as "any single character" and
-        returns "exactXmatch" as a false positive.  With '|' as the ESCAPE sentinel
-        the needle becomes '%exact|_match%' ESCAPE '|', matching only literal '_'.
+        like "exact_match" must not match "exactXmatch" or "exactmatch".
         """
         with make_store() as s:
             nb_id = s.create_notebook("escape-test").id
@@ -22339,7 +22366,7 @@ _DYNAMIC_COMPILE_CATALOG = {
     # +21 by the v0.2.747 LIKE-score CTE comment block in bm25_search;
     # +72 by v0.2.750 (imports +2, the LIKE pool's move into
     # _like_pool_rows/_like_pool_accel below bm25_search).
-    "search.py:1151",
+    "search.py:1134",
     # +1: _CJK_RUN_RE — rf-string over the _CJK_WORD_NEG_CLASS constant
     # character class (v0.2.650 suggestion oracle; shifted to 1935 by
     # the v0.2.662 synonym-table block, to 1965 by the v0.2.742 mmr
@@ -22348,7 +22375,8 @@ _DYNAMIC_COMPILE_CATALOG = {
     # by the v0.2.745 import block + bigram-LRU cache block, to 2040
     # by the v0.2.747 LIKE-score CTE comment block, to 2191 by
     # v0.2.750 (the shifts above plus _vector_search_accel).
-    "search.py:2101",
+    "search.py:2084",
+    "store.py:544",  # Escaped single-character class for the fallback pool.
 }
 _ERROR_CODE_CATALOG = {
     # store.py raises (StoreError)
@@ -25421,7 +25449,7 @@ class TestResidualGuards(unittest.TestCase):
         # +153 lines (702 -> 855); +3 more by v0.2.745's import block
         # (855 -> 858); +2 by v0.2.750's import block (858 -> 860).
         self.assertEqual(
-            sites, ["search.py:848"],
+            sites, ["search.py:843"],
             f"MATCH sites drifted: {sites}",
         )
 
@@ -26978,6 +27006,11 @@ class TestResidualGuards(unittest.TestCase):
                     for dec in node.decorator_list:
                         n_seen += 1
                         name = ast.unparse(dec)
+                        # Pool query preparation is pure and retains at most 32 entries.
+                        if (path.name, node.name, name) == (
+                            "store.py", "_pool_needles", "lru_cache(maxsize=32)",
+                        ):
+                            continue
                         if name not in allowed:
                             problems.append(
                                 f"{path.name}:{node.lineno}: "
@@ -27039,7 +27072,8 @@ class TestResidualGuards(unittest.TestCase):
             # URI schemes are ASCII-case-insensitive by RFC 3986 §3.1
             # (v0.2.676).
             "llm.py": 1,
-            "server.py": 3, "store.py": 2,
+            # Pool scoring folds UTF-8 bytes to mirror SQLite's ASCII-only LOWER/LIKE.
+            "server.py": 3, "store.py": 5,
         }
         actual: dict[str, int] = {}
         sites: list[str] = []
@@ -28432,7 +28466,8 @@ class TestResidualGuards(unittest.TestCase):
             # by the v0.2.747 LIKE-score CTE comment block.
             # The vector scan uses nullcontext for an existing snapshot;
             # the single shared projection also moves the _CJK_RUN_RE site.
-            "search.py": [79, 2101],
+            "search.py": [79, 2084],
+            "store.py": [544],
         }
         shoin_dir = Path(__file__).resolve().parent.parent / "shoin"
         actual: dict[str, list[int]] = {}
@@ -28483,8 +28518,8 @@ class TestResidualGuards(unittest.TestCase):
         # +21 by the v0.2.747 LIKE-score CTE comment block (1108 -> 1129);
         # +72 by v0.2.750 (imports + the LIKE-pool helper move, 1129 -> 1201).
         self.assertEqual(
-            escaped_interps, [],
-            "no re.* call directly interpolates runtime values",
+            escaped_interps, ["store.py:544"],
+            "only the fallback pool's escaped character class interpolates runtime values",
         )
         self.assertEqual(
             actual, baseline,
