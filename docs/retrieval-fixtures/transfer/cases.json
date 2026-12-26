@@ -1,0 +1,12 @@
+[
+  ["JA-to-EN","忘れ物の傘は何週間預かりますか？",[["terminal","The lost property office keeps umbrellas for two weeks."]]],
+  ["JA-to-EN","駐輪場は市場のどちら側ですか？",[["terminal","Bicycle parking is behind the market."]]],
+  ["JA-to-EN","エレベーター点検の曜日は？",[["terminal","The elevator inspection takes place on Tuesday."]]],
+  ["JA-to-EN","シャトル便の乗り場は？",[["terminal","The shuttle leaves from North Pier."]]],
+  ["JA-to-EN","授乳室はどの店舗の隣ですか？",[["terminal","The nursing room is beside the pharmacy."]]],
+  ["EN-to-JA","Where are lost items kept in the clinic?",[["clinic","忘れ物は診察室ではなく受付で預かります。"]]],
+  ["EN-to-JA","Who can use the meeting room at night?",[["clinic","夜間の会議室は看護師だけが使用できます。"]]],
+  ["EN-to-JA","Which entrance is for emergency transports?",[["clinic","東側の出入口は救急搬送専用です。"]]],
+  ["EN-to-JA","Where are the staff parking lots?",[["clinic","職員用の駐車場は南側です。"]]],
+  ["EN-to-JA","Which document is needed for a replacement library card?",[["clinic","利用証の再発行には診察券が必要です。"]]]
+]
