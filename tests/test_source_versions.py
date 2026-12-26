@@ -1,15 +1,17 @@
 import contextlib
 import io
 import json
+import re
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from shoin import chunk
 from shoin.cli import main
 from shoin.ingest import extract_file
-from shoin.pipeline import _NoEmbed
-from shoin.qa import ask
+from shoin.pipeline import _NoEmbed, index_source, refresh_all_sources
+from shoin.qa import ask, build_context
 from shoin.search import retrieve
 from shoin.store import Store, StoreError
 
@@ -31,6 +33,81 @@ class LocalLLM:
 
 
 class SourceVersionTest(unittest.TestCase):
+    def test_chunking_matches_previous_boundaries_and_citations_after_reextract(self) -> None:
+        old_cuts = re.compile(
+            r"(?<=[。．！？!?\n；｡।॥။។།༎۔؟።፧፨᠃։׃])|(?<=\.)(?=\s)"
+        )
+
+        def old_estimate(text: str) -> int:
+            return sum(map(chunk.is_cjk, text)) + sum(
+                1 + max(0, (len(word) - 37) // 4)
+                for word in re.findall(r"[A-Za-z0-9_]+", text)
+            )
+
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(
+            "os.environ", {"SHOIN_CHUNK_TOKENS": "128", "SHOIN_CHUNK_OVERLAP": "16"},
+        ):
+            root = Path(tmp)
+            md = root / "manual.md"
+            md.write_text(
+                "# Response manual\n\n## 夜間\n\n"
+                "守衛室は避難集合場所です。!\n"
+                + ("設備点検。 Check 3.14 units.\u3000Then report.\n" * 60)
+                + "X" * 909
+                + "\n\n## 日中\n\n受付窓口は管理課です。\n",
+                encoding="utf-8",
+            )
+            csv = root / "records.csv"
+            csv.write_text(
+                'item,detail\n0,"非常電源は中央倉庫です。\nUse backup power."\n'
+                + "1,設備台帳。:: token_123!!\n" * 80,
+                encoding="utf-8",
+            )
+
+            def snapshot(store: Store, notebook: int) -> tuple[object, object]:
+                rows = [tuple(row) for row in store.conn.execute(
+                    "SELECT c.id, c.source_id, c.seq, c.context, c.text FROM chunks c "
+                    "JOIN sources s ON s.id=c.source_id WHERE s.notebook_id=? "
+                    "ORDER BY c.source_id, c.seq", (notebook,),
+                )]
+                self.assertGreater(len(rows), 10)
+                contexts = []
+                for query in ("避難集合場所", "非常電源"):
+                    context = build_context(store, retrieve(store, notebook, query), query=query)
+                    self.assertTrue(context.source_chunk_ids)
+                    contexts.append(context)
+                return rows, contexts
+
+            with Store() as previous, Store() as current:
+                old_nb = previous.create_notebook("Test").id
+                new_nb = current.create_notebook("Test").id
+                with (
+                    patch.object(chunk, "_sentence_parts", lambda text: iter(old_cuts.split(text))),
+                    patch.object(chunk, "estimate_tokens", old_estimate),
+                ):
+                    for path in (md, csv):
+                        index_source(previous, old_nb, str(path))
+                    before = snapshot(previous, old_nb)
+                with patch.object(chunk.accel, "_ENABLED", False):
+                    for path in (md, csv):
+                        index_source(current, new_nb, str(path))
+                    self.assertEqual(snapshot(current, new_nb), before)
+                    for store, nb in ((previous, old_nb), (current, new_nb)):
+                        for src in store.sources_for_notebook(nb):
+                            store.update_chunk_text(store.chunks_for_source(src.id)[0].id, "Stale")
+                    with (
+                        patch.object(chunk, "_sentence_parts",
+                                     lambda text: iter(old_cuts.split(text))),
+                        patch.object(chunk, "estimate_tokens", old_estimate),
+                    ):
+                        old_result = refresh_all_sources(previous, old_nb, reextract=True)
+                        old_snapshot = snapshot(previous, old_nb)
+                    self.assertEqual(
+                        refresh_all_sources(current, new_nb, reextract=True), old_result,
+                    )
+                    self.assertEqual([r["status"] for r in old_result], ["refreshed"] * 2)
+                    self.assertEqual(snapshot(current, new_nb), old_snapshot)
+
     def test_relink_all_matches_relative_paths_and_continues_after_failures(self) -> None:
         text = "夜間の受付は守衛室です。"
         edited = "夜間の受付は本館の守衛室です。"

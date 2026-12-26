@@ -7,6 +7,66 @@ throttled shared VM and are inflated by contention — treat ratios and
 same-process A/B comparisons as the reliable signal, not the raw
 milliseconds.
 
+## Large local sources: ingest, indexing, and re-extraction
+
+```sh
+SHOIN_ACCEL=0 python scripts/benchmark_ingest.py --rows 12000 --pages 360 --repeats 3 --profile
+```
+
+The script generates bilingual TXT, Markdown, and CSV files (about 2.9 MB
+each) and a 360-page text PDF (0.94 MB) with the existing pypdf dependency.
+It runs the production ingest path against on-disk SQLite, using a
+deterministic fake 768-dimensional embedder. Then it calls the pipeline
+behind `source refresh-all --reextract` twice: once with unchanged chunks
+and once after editing the first indexed chunk of each source. The latter
+rebuilds FTS and embeddings even though the local files haven't changed.
+No network, embedding server, or OCR is needed.
+
+On macOS arm64 with CPython 3.11.18, SQLite 3.53.1, and pypdf 4.3.1,
+the four sources yielded 4,303 chunks. These are medians of three trials
+before (`713f1ad`) and after, with a new database per trial. Wall time also
+includes work outside the four instrumented stages; differences in
+unmodified stages are not attributed to the chunker changes.
+
+| Case | Wall ms | Extract ms | Chunk ms | Insert/FTS ms | Embed ms |
+|---|---:|---:|---:|---:|---:|
+| TXT | 450.7 → 388.4 | 6.4 → 6.2 | 116.6 → 100.9 | 169.1 → 135.9 | 164.2 → 145.8 |
+| Markdown | 476.3 → 417.5 | 6.8 → 6.4 | 118.8 → 99.1 | 176.2 → 149.4 | 172.1 → 156.8 |
+| CSV | 676.6 → 537.5 | 21.3 → 17.9 | 362.8 → 258.2 | 154.4 → 135.1 | 139.6 → 126.5 |
+| PDF | 308.8 → 273.5 | 182.3 → 171.0 | 22.9 → 8.3 | 72.1 → 62.7 | 35.4 → 31.8 |
+| Refresh unchanged | 933.2 → 746.0 | 216.4 → 202.2 | 615.0 → 465.5 | — | — |
+| Refresh edited | 2393.2 → 2120.5 | 218.6 → 202.6 | 626.1 → 465.7 | 946.6 → 889.2 | 516.2 → 483.6 |
+
+Peak incremental Python allocations (MiB), measured in a separate
+`tracemalloc` trial without using its timings. Each cell is the largest
+increase above live Python allocations at entry to any call of that stage;
+these figures are not additive and exclude native allocations (e.g. SQLite).
+
+| Case | Extract peak | Chunk peak | Insert/FTS peak | Embed peak |
+|---|---:|---:|---:|---:|
+| TXT | 11.54 → 11.54 | 11.36 → 11.10 | 3.24 → 3.24 | 0.22 → 0.22 |
+| Markdown | 11.56 → 11.56 | 12.76 → 12.59 | 3.28 → 3.28 | 0.22 → 0.22 |
+| CSV | 16.03 → 16.03 | 21.12 → 21.12 | 3.15 → 3.15 | 0.23 → 0.23 |
+| PDF | 10.00 → 10.00 | 0.76 → 0.76 | 0.03 → 0.03 | 0.23 → 0.23 |
+| Refresh unchanged | 16.04 → 16.03 | 21.12 → 21.12 | — | — |
+| Refresh edited | 16.03 → 16.03 | 21.12 → 21.12 | 3.28 → 3.28 | 0.23 → 0.23 |
+
+Chunking was the largest stage across the cases measured, and dominated
+CSV ingest and unchanged refresh. In the unchanged-refresh profile,
+token estimation accounted for 0.98 s of 1.41 s in chunking; after the
+change it took 0.53 s of 0.92 s. The Python chunker counts ordinary word
+runs without a per-word function call, skips the CJK pass for ASCII, and
+yields sentence slices and merge pieces instead of collecting all of them
+up front. The CSV peak was unchanged; the optimization primarily saves CPU.
+FTS replacement remains the largest cost when a refresh rebuilds the
+index, and PDF extraction remains the largest PDF-specific cost.
+
+All chunk counts and both notebook fingerprints matched the baseline.
+The fingerprints cover ordered chunk IDs, boundaries, text, heading/page
+context, fake embeddings, and retrieved citation excerpts and provenance.
+This is an equivalence check on synthetic sources, not a real-world
+retrieval-accuracy or OCR benchmark.
+
 ## Large-notebook vector and hybrid retrieval
 
 At the same three scales, add deterministic dense 768-dimensional fake
