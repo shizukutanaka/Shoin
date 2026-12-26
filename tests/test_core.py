@@ -59,6 +59,11 @@ JA = "書院は知の書斎である。引用付きで文書と対話する。"
 EN = "Shoin is a local notebook. Citations are machine verified."
 
 
+class _StubHTTPResponse:
+    def close(self) -> None:
+        pass
+
+
 def make_store() -> Store:
     return Store(":memory:")
 
@@ -4984,7 +4989,7 @@ class TestIngest(unittest.TestCase):
 
         calls = [0]
 
-        class Resp:
+        class Resp(_StubHTTPResponse):
             def __init__(self, status: int) -> None:
                 self.status = status
 
@@ -5877,6 +5882,36 @@ class TestIngest(unittest.TestCase):
                 self.assertIn("malformed Connection field", str(result))
                 self.assertEqual(len(requests), 1)
 
+    def test_fetch_url_closes_response_with_retained_error(self) -> None:
+        import http.client
+
+        import shoin.ingest as ing
+
+        responses: list[http.client.HTTPResponse] = []
+        base = ing._PinnedHTTPConnection
+
+        class ObservedConnection(base):
+            def getresponse(self) -> http.client.HTTPResponse:
+                response = super().getresponse()
+                responses.append(response)
+                return response
+
+        wire = (
+            b"HTTP/1.1 404 Not Found\r\nConnection: close\r\n"
+            b"Content-Length: 4\r\n\r\nbody"
+        )
+        with patch.object(ing, "_PinnedHTTPConnection", ObservedConnection):
+            outcome, requests, _, _ = fetch_with_raw_responses(
+                lambda _port: (wire,), ing.fetch_url
+            )
+        kind, result = outcome
+        self.assertEqual(kind, "error")
+        self.assertIsInstance(result, IngestError)
+        self.assertEqual(result.code, "INGEST_FETCH_FAILED")
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(len(responses), 1)
+        self.assertTrue(responses[0].isclosed())
+
     def test_extract_url_unrelated_hop_by_hop_field_positive_control(self) -> None:
         """A valid custom hop-by-hop field is not over-blocked when nothing consumes it."""
         import shoin.ingest as ing
@@ -6696,7 +6731,7 @@ class TestIngest(unittest.TestCase):
         def fake_getaddrinfo(host: str, *a: object, **k: object) -> list[object]:
             return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))]
 
-        class Resp:
+        class Resp(_StubHTTPResponse):
             def __init__(self, status: int) -> None:
                 self.status = status
 
@@ -6742,7 +6777,7 @@ class TestIngest(unittest.TestCase):
         def fake_getaddrinfo(host: str, *a: object, **k: object) -> list[object]:
             return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))]
 
-        class Resp:
+        class Resp(_StubHTTPResponse):
             def __init__(self, status: int) -> None:
                 self.status = status
 
@@ -6795,7 +6830,7 @@ class TestIngest(unittest.TestCase):
         def fake_getaddrinfo(host: str, *a: object, **k: object) -> list[object]:
             return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))]
 
-        class Resp:
+        class Resp(_StubHTTPResponse):
             status = 500
 
             def getheader(self, name: str) -> str | None:
@@ -6841,7 +6876,7 @@ class TestIngest(unittest.TestCase):
         def fake_getaddrinfo(host: str, *a: object, **k: object) -> list[object]:
             return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))]
 
-        class Resp:
+        class Resp(_StubHTTPResponse):
             status = 200
 
             def getheader(self, name: str) -> str | None:
@@ -6884,7 +6919,7 @@ class TestIngest(unittest.TestCase):
         def fake_getaddrinfo(host: str, *a: object, **k: object) -> list[object]:
             return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))]
 
-        class Resp:
+        class Resp(_StubHTTPResponse):
             status = 200
 
             def getheader(self, name: str) -> str | None:
@@ -6924,7 +6959,7 @@ class TestIngest(unittest.TestCase):
         def fake_getaddrinfo(host: str, *a: object, **k: object) -> list[object]:
             return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))]
 
-        class Resp:
+        class Resp(_StubHTTPResponse):
             def __init__(self, status: int) -> None:
                 self.status = status
 
@@ -7039,7 +7074,7 @@ class TestIngest(unittest.TestCase):
         def fake_getaddrinfo(host: str, *a: object, **k: object) -> list[object]:
             return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))]
 
-        class FakeResp:
+        class FakeResp(_StubHTTPResponse):
             status = 301
 
             def getheader(self, name: str, default: str = "") -> str:
@@ -7086,7 +7121,7 @@ class TestIngest(unittest.TestCase):
         def fake_getaddrinfo(host: str, *a: object, **k: object) -> list[object]:
             return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))]
 
-        class FakeResp:
+        class FakeResp(_StubHTTPResponse):
             def __init__(self, encoding: str, body: bytes) -> None:
                 self.status = 200
                 self._enc = encoding
@@ -7360,7 +7395,7 @@ class TestIngest(unittest.TestCase):
         def fake_getaddrinfo(host: str, *a: object, **k: object) -> list[object]:
             return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))]
 
-        class FakeResp:
+        class FakeResp(_StubHTTPResponse):
             status = 200
 
             def getheader(self, name: str, default: str = "") -> str:
@@ -7406,7 +7441,7 @@ class TestIngest(unittest.TestCase):
         def fake_getaddrinfo(host: str, *a: object, **k: object) -> list[object]:
             return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))]
 
-        class FakeResp:
+        class FakeResp(_StubHTTPResponse):
             status = 200
 
             def getheader(self, name: str, default: str = "") -> str:
@@ -7801,7 +7836,7 @@ class TestIngest(unittest.TestCase):
         def fake_getaddrinfo(host: str, *a: object, **k: object) -> list[object]:
             return [(None, None, None, None, ("1.2.3.4", 0))]
 
-        class FakeResp:
+        class FakeResp(_StubHTTPResponse):
             status = 301
             def getheader(self, name: str, default: str = "") -> str:
                 return default  # no Location
@@ -7832,7 +7867,7 @@ class TestIngest(unittest.TestCase):
         def fake_getaddrinfo(host: str, *a: object, **k: object) -> list[object]:
             return [(None, None, None, None, ("1.2.3.4", 0))]
 
-        class FakeResp:
+        class FakeResp(_StubHTTPResponse):
             status = 404
             def getheader(self, name: str, default: str = "") -> str:
                 return default
@@ -7863,7 +7898,7 @@ class TestIngest(unittest.TestCase):
         def fake_getaddrinfo(host: str, *a: object, **k: object) -> list[object]:
             return [(None, None, None, None, ("1.2.3.4", 0))]
 
-        class FakeResp:
+        class FakeResp(_StubHTTPResponse):
             status = 200
             def getheader(self, name: str, default: str = "") -> str:
                 return "text/plain" if name == "Content-Type" else default
@@ -7895,7 +7930,7 @@ class TestIngest(unittest.TestCase):
 
         hop = [0]
 
-        class FakeResp:
+        class FakeResp(_StubHTTPResponse):
             status = 301
             def getheader(self, name: str, default: str = "") -> str:
                 if name == "Location":
@@ -8065,7 +8100,7 @@ class TestIngest(unittest.TestCase):
         def fake_getaddrinfo(host: str, *a: object, **k: object) -> list[object]:
             return [(None, None, None, None, ("1.2.3.4", 0))]
 
-        class FakeResp:
+        class FakeResp(_StubHTTPResponse):
             status = 200
             def getheader(self, name: str, default: str = "") -> str:
                 return "text/html" if name == "Content-Type" else default
@@ -13844,6 +13879,7 @@ class TestLLMClient(unittest.TestCase):
         # The read limit must have been set (not None, meaning uncapped read was not called)
         self.assertIsNotNone(fake_body.max_read, "read() must be called with a size limit")
         self.assertLessEqual(fake_body.max_read, 300)
+        self.assertTrue(fake_body.closed)
 
     def test_http_error_detail_scrubs_sent_secrets(self) -> None:
         """v0.2.678 (product-review #62): an HTTP error body is server-produced
@@ -15663,6 +15699,18 @@ class TestLLMClient(unittest.TestCase):
         self.assertIsInstance(result, LLMError)
         self.assertEqual(result.code, "SYSTEM_LLM_BAD_RESPONSE")
         self.assertIn("Content-Length", str(result))
+
+    def test_http_error_health_check_closes_response(self) -> None:
+        body = b"unavailable"
+        response = self._http_error_response(
+            ((b"Content-Length", str(len(body)).encode()),), body
+        )
+        outcome, requests, observation = llm_with_raw_response_close_observation(
+            response, lambda client: client.available()
+        )
+        self.assertEqual(outcome, ("success", False))
+        self.assertEqual(len(requests), 1)
+        self.assertIn(observation, {"eof-client-closed", "reset-client-closed"})
 
 
 class TestServerSSE(unittest.TestCase):
@@ -26820,6 +26868,7 @@ class TestResidualGuards(unittest.TestCase):
                 # JSONDecodeError — same malformed-response mapping.
                 "(RecursionError,json.JSONDecodeError)",
                 "urllib.error.HTTPError", "urllib.error.HTTPError",
+                "urllib.error.HTTPError",  # health probe closes the error response
             ],
             "log.py": [
                 # v0.2.652: emit() must never break the operation it reports —

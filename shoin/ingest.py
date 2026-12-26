@@ -1519,6 +1519,7 @@ def fetch_url(url: str) -> tuple[bytes, str, str]:
             )
         else:
             conn = _PinnedHTTPConnection(host, port, pinned, URL_TIMEOUT_SEC)
+        resp: http.client.HTTPResponse | None = None
         try:
             conn.request(
                 "GET",
@@ -1570,7 +1571,13 @@ def fetch_url(url: str) -> tuple[bytes, str, str]:
         except (OSError, http.client.HTTPException) as exc:
             raise IngestError("INGEST_FETCH_FAILED", f"fetch failed: {exc}") from exc
         finally:
-            conn.close()
+            try:
+                # A connection-close response can own the socket's file
+                # independently of the HTTPConnection after getresponse().
+                if resp is not None:
+                    resp.close()
+            finally:
+                conn.close()
     raise IngestError("INGEST_URL_BLOCKED", "too many redirects")
 
 

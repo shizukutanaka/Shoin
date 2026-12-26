@@ -19,6 +19,7 @@ import sys
 import tempfile
 import threading
 import urllib.parse
+from collections import OrderedDict
 from collections.abc import Callable, Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -109,6 +110,8 @@ from .studio import (
     questions_fingerprint,
     suggest_questions_fingerprinted,
 )
+
+_QUESTIONS_CACHE_SIZE = 32
 
 # Startup-log strings for serve(). Kept module-local (same minimal pattern as
 # export.py) rather than imported from cli.py, which imports THIS module.
@@ -386,7 +389,7 @@ class _Handler(BaseHTTPRequestHandler):
 
     llm: ChatBackend  # set by make_server
     db: str
-    questions_cache: dict[
+    questions_cache: OrderedDict[
         int, tuple[tuple[object, ...], list[str]]
     ]  # set by make_server; fingerprint = questions_fingerprint() (v0.2.701)
     questions_cache_lock: threading.Lock  # guards questions_cache across threads
@@ -1744,6 +1747,8 @@ class _Handler(BaseHTTPRequestHandler):
             fingerprint = questions_fingerprint(store, nb_id)
             with self.questions_cache_lock:
                 cached = self.questions_cache.get(nb_id)
+                if cached is not None and cached[0] == fingerprint:
+                    self.questions_cache.move_to_end(nb_id)
             if cached is not None and cached[0] == fingerprint:
                 self._json({"questions": cached[1]})
                 return
@@ -1769,6 +1774,9 @@ class _Handler(BaseHTTPRequestHandler):
                 existing = self.questions_cache.get(nb_id)
                 if existing is None or existing[0] == gen_fp:
                     self.questions_cache[nb_id] = (gen_fp, questions)
+                    self.questions_cache.move_to_end(nb_id)
+                    if len(self.questions_cache) > _QUESTIONS_CACHE_SIZE:
+                        self.questions_cache.popitem(last=False)
             self._json({"questions": questions})
 
     def _h_note_add(self, nb_id: int) -> None:
@@ -2241,7 +2249,7 @@ def make_server(
         {
             "llm": llm if llm is not None else LLMClient(),
             "db": db or str(db_path()),
-            "questions_cache": {},
+            "questions_cache": OrderedDict(),
             "questions_cache_lock": threading.Lock(),
             "generation_lock": threading.Lock(),
             "audio_voice": audio_voice,

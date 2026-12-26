@@ -1940,6 +1940,32 @@ class ServerTest(unittest.TestCase):
         self._json("GET", f"/api/notebooks/{nb_id}/questions")  # invalidated
         self.assertEqual(self.llm.chat_count, before + 2)
 
+    def test_questions_cache_evicts_least_recently_used_notebook(self) -> None:
+        import shoin.server as srv_mod
+
+        with Store(self.server.RequestHandlerClass.db) as store:
+            notebooks = [store.create_notebook(f"Cache {i}") for i in range(3)]
+            for nb in notebooks:
+                source = store.add_source(nb.id, "txt", "Manual", "local", str(nb.id))
+                store.add_chunks(source.id, ["Inspection logs are stored on site."])
+        handler = self.server.RequestHandlerClass
+        with handler.questions_cache_lock:
+            handler.questions_cache.clear()
+
+        def questions(i: int) -> None:
+            status, _ = self._json("GET", f"/api/notebooks/{notebooks[i].id}/questions")
+            self.assertEqual(status, 200)
+
+        with patch.object(srv_mod, "_QUESTIONS_CACHE_SIZE", 2):
+            before = self.llm.chat_count
+            for i in (0, 1, 0, 2, 0):
+                questions(i)
+            self.assertEqual(self.llm.chat_count, before + 3)
+            with handler.questions_cache_lock:
+                self.assertEqual(list(handler.questions_cache), [notebooks[2].id, notebooks[0].id])
+            questions(1)
+            self.assertEqual(self.llm.chat_count, before + 4)
+
     def test_questions_cache_invalidates_on_content_change_same_id(self) -> None:
         """Content rewrite under an unchanged source id must expire the cache.
 
