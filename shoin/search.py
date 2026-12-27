@@ -2447,7 +2447,7 @@ _VECTOR_MATRICES: OrderedDict[tuple[bytes, int, int], _VectorMatrix] = OrderedDi
 def _vector_matrix(store: Store, notebook_id: int, dim: int) -> _VectorMatrix | None:
     # The revision SELECT is in the same WAL snapshot as the corpus and hydration,
     # including when the caller pinned that snapshot before entering vector_search.
-    token = store.vector_matrix_token()
+    token = store.vector_matrix_token(notebook_id)
     if token is None:
         return None
     key = (token, notebook_id, dim)

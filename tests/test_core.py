@@ -8696,9 +8696,9 @@ class TestSearch(unittest.TestCase):
             self.assertEqual(hits(first, [sources[1]]), [])
             self.assertEqual(hits(third), [(chunks[2], 1.0)])
             self.assertEqual([key[1] for key in search._VECTOR_MATRICES], [first, third])
-            revision = store.vector_matrix_token()
+            revision = store.vector_matrix_token(first)
             store.set_setting("embed_model", "new-model")
-            self.assertNotEqual(store.vector_matrix_token(), revision)
+            self.assertNotEqual(store.vector_matrix_token(first), revision)
             self.assertEqual(hits(first), [(chunks[0], 1.0)])
             with patch.object(search, "_VECTOR_MATRIX_BUDGET", 0):
                 self.assertEqual(hits(first), [(chunks[0], 1.0)])
@@ -8714,6 +8714,93 @@ class TestSearch(unittest.TestCase):
                 with raw:
                     raw.execute("UPDATE chunks SET rowid=999 WHERE id=?", (chunks[1],))
             self.assertEqual(hits(second), [(999, 1.0)])
+
+    def test_vector_matrix_revisions_only_change_for_written_notebooks(self) -> None:
+        from shoin import search
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(search.accel, "vector_matrix_available", return_value=True),
+            patch.object(search, "_VECTOR_MATRICES", search.OrderedDict()) as matrices,
+            Store(Path(directory) / "matrix.db") as reader,
+            Store(Path(directory) / "matrix.db") as writer,
+        ):
+            left = writer.create_notebook("Left").id
+            right = writer.create_notebook("Right").id
+            a = writer.add_source(left, "txt", "Left", "mem://a", "a").id
+            b = writer.add_source(right, "txt", "Right", "mem://b", "b").id
+            first, = writer.add_chunks(a, ["Left"])
+            second, = writer.add_chunks(b, ["Right"])
+            writer.set_embedding(first, [1.0, 0.0])
+            writer.set_embedding(second, [1.0, 0.0])
+            writer.set_setting("embed_model", "current")
+
+            def hits(notebook):
+                return [h.chunk_id for h in search.vector_search(reader, notebook, [1.0, 0.0], 2)]
+
+            self.assertEqual(hits(left), [first])
+            self.assertEqual(hits(right), [second])
+            left_key, right_key = matrices
+            writer.add_note(left, "Note", "")
+            writer.set_setting("embed_model", "current")
+            self.assertEqual(hits(left), [first])
+            self.assertEqual(hits(right), [second])
+            self.assertEqual(list(matrices), [left_key, right_key])
+            writer.set_embedding(second, [0.0, 1.0])
+            self.assertEqual(hits(right), [])
+            self.assertEqual(hits(left), [first])
+            self.assertEqual(next(reversed(matrices)), left_key)
+
+            # A raw move changes both memberships, including the old notebook.
+            with writer.conn:
+                writer.conn.execute("UPDATE sources SET notebook_id=? WHERE id=?", (right, a))
+            self.assertEqual(hits(left), [])
+            self.assertEqual(hits(right), [first])
+            revisions = [reader.vector_matrix_token(nb) for nb in (left, right)]
+            writer.set_setting("embed_model", "other model")
+            for notebook, revision in zip((left, right), revisions, strict=True):
+                self.assertNotEqual(reader.vector_matrix_token(notebook), revision)
+
+    def test_vector_matrix_migration_retires_legacy_cache_token(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "matrix.db"
+            with patch("shoin.store.MIGRATIONS", MIGRATIONS[:-1]), Store(path) as store:
+                notebook = store.create_notebook("Existing").id
+                store.add_source(notebook, "txt", "Report", "mem://report", "digest")
+                self.assertIsNotNone(store.conn.execute(
+                    "SELECT token FROM vector_matrix_revision WHERE id = 1",
+                ).fetchone())
+            with Store(path) as store:
+                self.assertIsNotNone(store.vector_matrix_token(notebook))
+                self.assertIsNone(store.conn.execute(
+                    "SELECT token FROM vector_matrix_revision WHERE id = 1",
+                ).fetchone())
+
+    def test_vector_matrix_revisions_cover_raw_replace_conflicts(self) -> None:
+        with Store() as store:
+            left = store.create_notebook("Left").id
+            right = store.create_notebook("Right").id
+            a = store.add_source(left, "txt", "Left", "mem://a", "a").id
+            b = store.add_source(right, "txt", "Right", "mem://b", "b").id
+            chunk, = store.add_chunks(a, ["Passage"])
+            store.conn.execute("PRAGMA recursive_triggers=OFF")
+
+            before = [store.vector_matrix_token(nb) for nb in (left, right)]
+            with store.conn:
+                store.conn.execute(
+                    "INSERT OR REPLACE INTO chunks(id, source_id, seq, text) VALUES (?, ?, 0, ?)",
+                    (chunk, b, "Moved"),
+                )
+            for notebook, revision in zip((left, right), before, strict=True):
+                self.assertNotEqual(store.vector_matrix_token(notebook), revision)
+
+            before = [store.vector_matrix_token(nb) for nb in (left, right)]
+            with store.conn:
+                store.conn.execute(
+                    "UPDATE OR REPLACE sources SET id=? WHERE id=?", (b, a),
+                )
+            for notebook, revision in zip((left, right), before, strict=True):
+                self.assertNotEqual(store.vector_matrix_token(notebook), revision)
 
     def test_vector_matrix_requires_enabled_native_kernel(self) -> None:
         from shoin import search
@@ -23306,7 +23393,7 @@ _DYNAMIC_COMPILE_CATALOG = {
     # by the v0.2.747 LIKE-score CTE comment block, to 2191 by
     # v0.2.750 (the shifts above plus _vector_search_accel).
     "search.py:2225",
-    "store.py:677",  # Escaped single-character class for the fallback pool.
+    "store.py:788",  # Escaped single-character class for the fallback pool.
 }
 _ERROR_CODE_CATALOG = {
     # store.py raises (StoreError)
@@ -29410,7 +29497,7 @@ class TestResidualGuards(unittest.TestCase):
             # The vector scan uses nullcontext for an existing snapshot;
             # the single shared projection also moves the _CJK_RUN_RE site.
             "search.py": [80, 2225],
-            "store.py": [677],
+            "store.py": [788],
         }
         shoin_dir = Path(__file__).resolve().parent.parent / "shoin"
         actual: dict[str, list[int]] = {}
@@ -29461,7 +29548,7 @@ class TestResidualGuards(unittest.TestCase):
         # +21 by the v0.2.747 LIKE-score CTE comment block (1108 -> 1129);
         # +72 by v0.2.750 (imports + the LIKE-pool helper move, 1129 -> 1201).
         self.assertEqual(
-            escaped_interps, ["store.py:677"],
+            escaped_interps, ["store.py:788"],
             "only the fallback pool's escaped character class interpolates runtime values",
         )
         self.assertEqual(
