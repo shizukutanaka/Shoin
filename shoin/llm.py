@@ -853,12 +853,14 @@ class LLMClient:
                 raw = exc.read(300)
             except (OSError, http.client.HTTPException) as read_exc:
                 detail_error = str(read_exc)
-            truncated = (
-                not detail_error
-                and error_resp is not None
-                and len(raw) < 300
-                and bool(_remaining_length(error_resp))
-            )
+            finally:
+                truncated = (
+                    not detail_error
+                    and error_resp is not None
+                    and len(raw) < 300
+                    and bool(_remaining_length(error_resp))
+                )
+                exc.close()
             if detail_error or truncated:
                 detail_error = (
                     detail_error or "error response body ended before its Content-Length"
@@ -933,6 +935,9 @@ class LLMClient:
                 if media is None:
                     return False
                 return "json" in f"{media.type}/{media.subtype}"
+        except urllib.error.HTTPError as exc:
+            exc.close()
+            return False
         except (OSError, ValueError, http.client.HTTPException, AttributeError):
             # ValueError: unknown URL scheme.  HTTPException: BadStatusLine from a
             # non-HTTP server occupying the configured port.  AttributeError: urlopen

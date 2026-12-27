@@ -612,6 +612,58 @@ requests, long-running server caches, document-specific parsers/OCR, or an
 LLM/embedding backend's memory. It is not a system-wide memory estimate for
 a 4–8 GB machine.
 
+## Offline web server soak
+
+```sh
+SHOIN_ACCEL=0 python scripts/soak_server.py --chunks 49000 --requests 2400 --seconds 480
+```
+
+On macOS and Linux this starts Shoin on loopback with a disposable SQLite
+database and a no-LLM backend; there is no external network traffic. Each
+12-request cycle fetches notebook JSON four times, searches, runs a saved
+question in retrieval-only mode, reads an SSE answer, closes a second SSE
+client after its metadata line, sends an invalid search, uploads local
+text, refreshes a local source, and opens suggestions for another notebook.
+The refresh cycle first forces a same-byte re-extraction via the local
+pipeline because the HTTP refresh endpoint doesn't expose that switch.
+The workload stops submitting requests at the request or time limit; setup,
+the current operation, and shutdown aren't included in that time limit.
+`--root` selects the parent directory for the disposable database.
+
+One run per version on macOS arm64, with 49,000 initial chunks plus 200
+one-chunk uploads. RSS is current process RSS from `ps`, FD counts are
+directory samples (including measurement overhead), threads are live Python
+threads, and SQLite connections are counted at open/close with a concurrent
+high-water mark. The process includes the driver and server.
+
+| Metric | Before: start → 2,400 requests | After: start → 2,400 requests |
+|---|---:|---:|
+| Current RSS (MiB) | 40.28 → 48.34 (+8.06) | 46.16 → 53.25 (+7.09) |
+| Open file descriptors (sampled) | 6 → 6 | 6 → 6 |
+| Live Python threads (sampled) | 2 → 2 | 2 → 2 |
+| Live SQLite connections (sampled; peak) | 0 → 0; 2 | 0 → 0; 2 |
+| Cached notebook suggestions | 0 → 200 | 0 → 32 |
+
+Before the fix, the question cache gained one entry per visited notebook
+even after its handler closed. After the fix, it stayed at 32 from the
+600-request sample onward. The least recently used entry is evicted; opening
+it again recomputes suggestions. The cache result demonstrates the bound,
+not a reliable RSS saving: startup RSS varied between runs, and the
+workload intentionally adds persistent sources, notebooks, and chat turns.
+The run uses a repeated query and mostly sequential clients; it does not
+characterize peak FDs or native threads, sustained concurrent throughput,
+or external model memory. Client-side early close alone does not prove a
+server write failed; the server tests also exercise that failure directly.
+
+An independent warning trace found sockets being finalized after an HTTP
+response was left open. With a connection-close response, Python's
+`getresponse()` can detach the response from the connection; closing the
+connection alone then leaves the response's socket file open. URL ingest now
+closes the response on every exit, including redirects and errors. The LLM
+client's HTTP error responses also now close after the bounded diagnostic
+read (or immediately for a failed health probe). Warning-focused loopback
+tests cover these paths separately from the offline soak.
+
 ## Large-notebook vector and hybrid retrieval
 
 At the same three scales, add deterministic dense 768-dimensional fake
