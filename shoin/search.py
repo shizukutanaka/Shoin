@@ -1343,6 +1343,8 @@ def bm25_prf_search(
 
 
 _MUL = operator.mul  # bound once: map(operator.mul, ...) beats a generator expression
+# Concurrent scans contend for the GIL at every SQLite cursor step.
+_VECTOR_SCORER = threading.Lock()
 
 
 def _vec_norm(v: Sequence[float]) -> float:
@@ -1487,7 +1489,8 @@ def vector_search(
     scope_params = _source_scope_params(source_ids)
     snapshot = nullcontext() if store.conn.in_transaction else store.read_snapshot()
     with snapshot:
-        ranked = _rank_vector_rows(store, notebook_id, query_vec, k, scope_params, exclusion)
+        with _VECTOR_SCORER:
+            ranked = _rank_vector_rows(store, notebook_id, query_vec, k, scope_params, exclusion)
         return _hydrate_vector_hits(store, ranked)
 
 

@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import http.client
 import json
+import random
 import sqlite3
 import threading
 from collections import defaultdict
@@ -20,6 +21,7 @@ from typing import Any
 from unittest.mock import patch
 
 from shoin import citation, qa, search, server
+from shoin.config import EMBED_MODEL_SETTING_KEY
 from shoin.pipeline import _NoEmbed, index_source
 from shoin.store import Store
 
@@ -31,6 +33,16 @@ BACKGROUND = (
     "予算年度ごとの明細と免疫検査の手順は別紙を参照してください。",
 )
 LOCAL = threading.local()
+
+
+class OfflineEmbeddings(_NoEmbed):
+    def __init__(self, dimensions: int):
+        self.dimensions = dimensions
+        self.embedding_model = f"offline-benchmark-{dimensions}"
+
+    def embed_one(self, text: str) -> list[float]:
+        rng = random.Random(text)
+        return [2 * rng.random() - 1 for _ in range(self.dimensions)]
 
 
 def track(stage: str, func: Callable[..., Any]) -> Callable[..., Any]:
@@ -60,7 +72,9 @@ class Connection(sqlite3.Connection):
         return execute(sql, parameters)
 
 
-def seed(db: Path, chunks: int, query_set: str = "mixed") -> list[tuple[str, int]]:
+def seed(
+    db: Path, chunks: int, query_set: str = "mixed", dimensions: int = 0,
+) -> list[tuple[str, int]]:
     fixtures = DOCS / "retrieval-fixtures"
     mix = [(".", 0), ("crosslingual", 0), ("crosslingual", 8), ("compound", 0),
            ("heldout", 8)]
@@ -87,10 +101,18 @@ def seed(db: Path, chunks: int, query_set: str = "mixed") -> list[tuple[str, int
                 f"{BACKGROUND[i % len(BACKGROUND)]} Record {i}."
                 for i in range(start, min(start + 500, chunks))
             ])
+        if dimensions:
+            embedder = OfflineEmbeddings(dimensions)
+            store.set_setting(EMBED_MODEL_SETTING_KEY, embedder.embedding_model)
+            with store.conn:
+                for cid, body in store.conn.execute("SELECT id, text FROM chunks"):
+                    store.set_embedding(cid, embedder.embed_one(body), commit=False)
         return [(q, store.add_saved_question(nb.id, q)) for q in questions]
 
 
-def run(db: Path, questions: list[tuple[str, int]], clients: int, repeats: int) -> None:
+def run(
+    db: Path, questions: list[tuple[str, int]], clients: int, repeats: int, dimensions: int = 0,
+) -> None:
     connect = sqlite3.connect
     samples: dict[str, list[float]] = defaultdict(list)
 
@@ -137,6 +159,7 @@ def run(db: Path, questions: list[tuple[str, int]], clients: int, repeats: int) 
         (search, "_apply_source_weights", "fusion"), (search, "rerank", "rerank"),
         (search, "_facet_coverage", "final_selection"), (search, "mmr", "final_selection"),
         (qa, "expand_query", "expansion"), (server, "expand_query", "expansion"),
+        (qa, "_query_vector", "query_embedding"), (server, "_query_vector", "query_embedding"),
         (qa, "prepare_retrieval", "expansion"), (server, "prepare_retrieval", "expansion"),
         (qa, "build_context", "context"), (server, "build_context", "context"),
         (qa, "degraded_context", "context"), (server, "degraded_context", "context"),
@@ -149,7 +172,8 @@ def run(db: Path, questions: list[tuple[str, int]], clients: int, repeats: int) 
         stack.enter_context(patch.object(handler, "_dispatch", profiled_dispatch))
         stack.enter_context(patch.object(sqlite3, "connect",
                                         lambda *a, **kw: connect(*a, **kw, factory=Connection)))
-        httpd = stack.enter_context(server.make_server(db=str(db), llm=_NoEmbed()))
+        llm = OfflineEmbeddings(dimensions) if dimensions else _NoEmbed()
+        httpd = stack.enter_context(server.make_server(db=str(db), llm=llm))
         port = httpd.server_address[1]
         thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.05})
         thread.start()
@@ -197,25 +221,40 @@ def main() -> None:
     parser.add_argument("--chunks", type=int, default=50_000)
     parser.add_argument("--clients", type=int, default=1)
     parser.add_argument("--repeats", type=int, default=4)
+    parser.add_argument("--dimensions", type=int, default=0, help="enable fake offline embeddings")
     parser.add_argument("--query-set", choices=("mixed", "frequent", "wide"), default="mixed")
     parser.add_argument("--fingerprints", action="store_true", help="hash serial, history-free asks")
     args = parser.parse_args()
     if min(args.chunks, args.clients, args.repeats) < 1:
         parser.error("chunks, clients and repeats must be positive")
+    if args.dimensions < 0:
+        parser.error("dimensions must be non-negative")
     with TemporaryDirectory() as tmp:
         db = Path(tmp) / "ask.db"
-        questions = seed(db, args.chunks, args.query_set)
+        questions = seed(db, args.chunks, args.query_set, args.dimensions)
         if args.fingerprints:
             digest = hashlib.sha256()
+            retrieval = hashlib.sha256()
+            llm = OfflineEmbeddings(args.dimensions) if args.dimensions else _NoEmbed()
             with Store(db) as store:
                 for question, _ in questions:
-                    answer = qa.ask(store, _NoEmbed(), 1, question, persist=False, use_history=False)
+                    answer = qa.ask(store, llm, 1, question, persist=False, use_history=False)
                     digest.update(json.dumps(
                         asdict(answer), ensure_ascii=False, sort_keys=True,
                     ).encode())
+                    if args.dimensions:
+                        vec = llm.embed_one(question)
+                        hits = (search.vector_search(store, 1, vec, 24),
+                                search.retrieve(store, 1, question, vec))
+                        retrieval.update(json.dumps(
+                            [[asdict(hit) for hit in ranked] for ranked in hits],
+                            ensure_ascii=False, sort_keys=True,
+                        ).encode())
             print(f"ask {args.query_set} SHA256: {digest.hexdigest()}")
+            if args.dimensions:
+                print(f"vector and hybrid {args.query_set} SHA256: {retrieval.hexdigest()}")
         else:
-            run(db, questions, args.clients, args.repeats)
+            run(db, questions, args.clients, args.repeats, args.dimensions)
 
 
 if __name__ == "__main__":
