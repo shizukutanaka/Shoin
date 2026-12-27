@@ -7,6 +7,7 @@ import hashlib
 import json
 from collections import defaultdict
 from dataclasses import asdict
+from math import log2
 from pathlib import Path
 from statistics import mean
 
@@ -22,7 +23,7 @@ K = 8
 
 def evaluate(fixtures: Path, *, fingerprints: bool = False, dimensions: int = 0) -> None:
     cases = json.loads((fixtures / "cases.json").read_text(encoding="utf-8"))
-    scores: dict[str, list[tuple[float, float]]] = defaultdict(list)
+    scores: dict[str, list[tuple[float, float, float]]] = defaultdict(list)
     digest = hashlib.sha256()
     embedder = OfflineEmbeddings(dimensions) if dimensions else None
     with Store() as store:
@@ -50,15 +51,18 @@ def evaluate(fixtures: Path, *, fingerprints: bool = False, dimensions: int = 0)
             ranks = [rank for rank, hit in enumerate(hits, 1) if hit.chunk_id in expected]
             recall = len(ranks) / len(expected)
             rr = 1 / ranks[0] if ranks else 0.0
-            scores[category].append((recall, rr))
+            dcg = sum(1 / log2(rank + 1) for rank in ranks)
+            ideal = sum(1 / log2(rank + 1) for rank in range(1, min(len(expected), K) + 1))
+            scores[category].append((recall, rr, dcg / ideal))
             print(f"{category:14} ranks={ranks!s:9} {question}")
     overall = [score for group in scores.values() for score in group]
     for label, group in [*scores.items(), ("overall", overall)]:
-        recalls, rrs = zip(*group, strict=True)
+        recalls, rrs, ndcgs = zip(*group, strict=True)
         complete = mean(recall == 1 for recall in recalls)
         print(
             f"{label:14} n={len(group):2} all-evidence@{K}={complete:.4f} "
-            f"per-part@{K}={mean(recalls):.4f} MRR@{K}={mean(rrs):.4f}"
+            f"per-part@{K}={mean(recalls):.4f} MRR@{K}={mean(rrs):.4f} "
+            f"nDCG@{K}={mean(ndcgs):.4f}"
         )
     if fingerprints:
         print(f"ranked-result SHA256: {digest.hexdigest()}")

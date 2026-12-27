@@ -8295,6 +8295,32 @@ class TestSearch(unittest.TestCase):
             for excerpt in ("正午までに提出", "departs from Pier Seven", "内線１７５"):
                 self.assertTrue(any(excerpt in hit.text for hit in hits), excerpt)
 
+    def test_hybrid_compound_retrieval_keeps_evidence_for_each_question(self) -> None:
+        from shoin.pipeline import index_source
+        from shoin.search import retrieve, retrieve_multi
+
+        fixtures = Path(__file__).resolve().parents[1] / "docs/retrieval-fixtures/compound"
+        query = (
+            "集会室の利用申請はいつまで？ What time does the harbor shuttle leave? "
+            "保存用冷蔵庫の警報はどこへ連絡する？"
+        )
+        excerpts = ("正午までに提出", "departs from Pier Seven", "内線１７５")
+        query_vec = [1.0, 0.0]
+        with Store() as store:
+            notebook = store.create_notebook("Hybrid compound retrieval").id
+            for path in sorted(fixtures.glob("*.md")):
+                index_source(store, notebook, str(path))
+            for chunk in store.chunks_for_notebook(notebook):
+                evidence = any(excerpt in chunk.text for excerpt in excerpts)
+                store.set_embedding(chunk.id, [0.0, 1.0] if evidence else query_vec)
+            for hits in (
+                retrieve(store, notebook, query, query_vec, k=8),
+                retrieve_multi(store, notebook, [query], [query_vec], k=8),
+            ):
+                self.assertLessEqual(len(hits), 8)
+                for excerpt in excerpts:
+                    self.assertTrue(any(excerpt in hit.text for hit in hits), excerpt)
+
     def test_bm25_and_vector_search_populate_hit_context(self) -> None:
         """bm25_search()/vector_search() must load each chunk's stored context
         onto the Hit so build_context() can surface the section (v0.2.130)."""

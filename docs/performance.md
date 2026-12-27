@@ -467,6 +467,35 @@ evidence. A separate lost-property query in the same notebook went
 from a miss in 241.37 ms to a hit in 0.88 ms, where the new English
 bridge avoids the broad fallback scan on this corpus.
 
+### Sub-question evidence in hybrid retrieval
+
+Both retrieval entry points now use the existing per-sub-question selection
+after rank fusion. With embeddings, the candidate pool still combines BM25 and
+vector hits; with or without embeddings, selection can reserve passages for
+recognized two- or three-part questions. Single-question selection, BM25-only
+selection, and the fused scores are unchanged.
+
+`PYTHONPATH=. python scripts/eval_retrieval.py --set all --dimensions 384 --fingerprints`
+uses deterministic synthetic vectors to exercise the hybrid path, not to
+estimate recall with a real embedding model. On the 32 compound fixtures,
+all-evidence Recall@8 went from **15/32 to 27/32**, per-part Recall@8 from
+**0.7135 to 0.8906**, and binary-relevance nDCG@8 from **0.6188 to 0.6930**.
+No question in that set lost labeled passages. The development (19), held-out
+(44), cross-language (16), and transfer (10) sets were unchanged. With
+`--dimensions 0`, all five sets were unchanged. Both native settings produced
+identical results, and single-question hybrid results matched the baseline.
+
+On a warmed 50,000-chunk local notebook with 384-dimensional synthetic
+vectors, 31 interleaved baseline/branch pairs per query and entry point
+showed no material hybrid latency regression. For compound `retrieve()`,
+p50/p95 was **453.92/460.98 → 454.36/462.32 ms** with Rust off and
+**124.78/128.40 → 125.82/128.40 ms** with Rust on. For compound
+`retrieve_multi()` with one phrasing, it was
+**479.03/488.56 → 479.60/487.02 ms** and
+**124.86/128.77 → 125.50/128.79 ms**, respectively. The single-question
+control had a paired median change below 1 ms in either direction for both
+entry points. This measures retrieval, not HTTP latency or LLM inference.
+
 ## Large local sources: ingest, indexing, and re-extraction
 
 ```sh
