@@ -40,7 +40,7 @@ from .chunk import (
 )
 from .citation import _ERAS, _KANJI_DIGIT, _numbers_expanded
 from .config import BIGRAM_CACHE_SIZE, TOP_K
-from .store import Store, normalize_search
+from .store import Store, _search_pool_score, normalize_search
 
 _WORD_RE = re.compile(r"[A-Za-z0-9_]+")
 # Built from chunk._CJK_RANGES (the same table is_cjk()/query_terms()/fts_query()
@@ -1002,6 +1002,16 @@ def _pool_candidates(
             literal = needle.replace("|", "||").replace("%", "|%").replace("_", "|_")
             pattern = "%" + literal + "%"
             patterns.extend((pattern, pattern))
+    elif not normalized:
+        initials = {needle[0] for needle in needles}
+        initials |= {c.swapcase() for c in initials if c.isascii()}
+        # A hit must contain a needle's first character. Bind a single class
+        # instead of scanning both fields independently for every needle.
+        if not initials.intersection("]^-\0"):
+            source = "chunks_pool_fields"
+            prefilter = " AND (n.text GLOB ? OR n.context GLOB ?)"
+            pattern = "*[" + "".join(sorted(initials)) + "]*"
+            patterns.extend((pattern, pattern))
     where = (
         " FROM " + source + " n JOIN sources s ON s.id = n.source_id"
         " WHERE (? IS NULL OR s.notebook_id = ?)"
@@ -1072,30 +1082,44 @@ def _like_pool_rows(
     """Candidate rows for bm25_search's LIKE fallback, best first.
 
     The Rust kernel is tried first (see _like_pool_accel); when absent,
-    disabled, or failed, score positive candidates with a SQLite callback.
+    disabled, or failed, stream bounded pages into the Python scorer.
     """
     like_cap = max(k * 10, 2000)
     if accel.available():
         pooled = _like_pool_accel(store, notebook_id, scope_params, needles, like_cap, exclusion)
         if pooled is not None:
             return pooled
-    cte, where, params = _pool_candidates(
+    _, where, params = _pool_candidates(
         notebook_id, scope_params, needles, exclusion, normalized=False,
     )
-    prefix_params = params[:1] if cte else []
-    scope = params[1:] if cte else params
-    # Materialize only scores and IDs, not normalized copies of the notebook.
-    # Rank by the combined score before applying the pool cap.
-    return store.conn.execute(
-        "".join(("WITH ", cte, "scored AS MATERIALIZED ("
-        " SELECT n.id, shoin_pool_score(n.text, n.context, ?, ?) AS score", where, ")"
-        ", ranked AS (SELECT id, score FROM scored WHERE score > 0"
-        " ORDER BY score DESC, id LIMIT ?)"
-        " SELECT c.id, c.source_id, c.text, c.context, c.seq"
-        " FROM ranked JOIN chunks c ON c.id = ranked.id"
-        " ORDER BY ranked.score DESC, c.id")),
-        [*prefix_params, json.dumps(needles), _CTX_BM25_WEIGHT, *scope, like_cap],
-    ).fetchall()
+    query = "".join(("SELECT json_group_array(json_array(id, text, context))"
+                     " FROM (SELECT n.id, n.text, n.context", where,
+                     " AND n.id >= ? ORDER BY n.id LIMIT ?)"))
+    encoded = json.dumps(needles)
+
+    def scores() -> Iterator[tuple[float, int]]:
+        after = -(1 << 63)
+        # Bundle rows so SQLite doesn't have to reacquire the GIL per chunk.
+        page_size = 128
+        while after < 1 << 63:
+            payload = store.conn.execute(query, [*params, after, page_size]).fetchone()[0]
+            page: list[tuple[int, str, str]] = json.loads(payload)
+            for cid, body, context in page:
+                score = _search_pool_score(body, context, encoded, _CTX_BM25_WEIGHT)
+                if score > 0:
+                    yield score, -cid
+            if len(page) < page_size:
+                return
+            after = page[-1][0] + 1
+
+    snapshot = nullcontext() if store.conn.in_transaction else store.read_snapshot()
+    with snapshot:
+        ordered = json.dumps([-cid for _, cid in heapq.nlargest(like_cap, scores())])
+        return store.conn.execute(
+            "SELECT c.id, c.source_id, c.text, c.context, c.seq"
+            " FROM json_each(?) r JOIN chunks c ON c.id=r.value ORDER BY r.key",
+            (ordered,),
+        ).fetchall()
 
 
 # Field weight for the context breadcrumb column, applied identically in the

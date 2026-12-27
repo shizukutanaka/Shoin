@@ -1058,6 +1058,82 @@ both `SHOIN_ACCEL=0` and `SHOIN_ACCEL=1`. Running
 `scripts/eval_citation.py --suite <suite> --fingerprints` on all nine suites
 produced identical complete report fingerprints (301 answers).
 
+### Offline ask: fallback under concurrent load
+
+The non-native fallback used to enter Python from SQLite once per scored
+row. The ≤16-needle `LIKE` filter still helps selective queries, but cannot
+avoid those crossings for frequent matches. At ≥17 needles it was disabled
+entirely, even when very few rows could match. The Python fallback now
+reads up to 128 candidates per SQLite result, scores them outside SQLite
+with the same scorer, and keeps only the best IDs (score descending, ID
+ascending). For ≥17 needles it also uses a single first-character filter
+when the literals can safely form a SQLite `GLOB` character class. Rows
+that pass still require an exact score. Reads share a snapshot so a
+concurrent update cannot change the scored rows between pages or hydration.
+There is no schema change; the optional Rust path is unchanged.
+
+The earlier 1,185 → 1,486 ms fallback p95 regression did **not** reproduce:
+at eight clients the median of three run p95s was 3,649 ms before the
+original change and 1,823 ms at `2b52a6f` after it. Concurrent timings
+varied substantially. In a separate eight-worker control without HTTP,
+replacing only the scorer with a constant callback (so the SQLite/Python
+crossings remain) dropped frequent-term p95 from 2,793 to 1,847 ms and
+42-needle p95 from 6,561 to 5,869 ms. Disabling only the `LIKE` filter
+made a selective seven-needle query slower (58 → 6,227 ms p95); it also
+made a dense eight-needle query slower (3,806 → 7,966 ms). These controls
+show that scoring work and per-row dispatch matter, but do not isolate
+GIL wait time or attribute the previous one-off regression to `LIKE`.
+
+On macOS arm64, with 50,000 chunks, no LLM, embeddings, or accelerator:
+three separately seeded runs per version and client count, 84 HTTP
+samples per run. Each cell is the median of the three run p50s / p95s
+(ms); the baseline is `2b52a6f`.
+
+| Stage | 1 client: before → after | 8 clients: before → after |
+|---|---:|---:|
+| Expansion | 0.48 / 1.91 → 0.47 / 1.91 | 0.57 / 2.07 → 0.54 / 2.10 |
+| FTS | 8.18 / 23.72 → 7.86 / 23.43 | 16.17 / 62.82 → 16.51 / 164.32 |
+| **BM25 fallback** | **85.97 / 200.03 → 95.41 / 383.53** | **284.35 / 1823.21 → 137.33 / 655.86** |
+| Vector (disabled) | 0 / 0 → 0 / 0 | 0 / 0 → 0 / 0 |
+| Fusion / source weights | 0.09 / 0.12 → 0.09 / 0.12 | 0.34 / 8.21 → 0.40 / 5.86 |
+| Rerank | 0.35 / 1.31 → 0.36 / 1.36 | 0.35 / 1.10 → 0.36 / 0.97 |
+| MMR / facet selection | 0.22 / 0.35 → 0.23 / 0.36 | 0.21 / 0.25 → 0.22 / 0.34 |
+| Context | 0.32 / 0.86 → 0.32 / 0.86 | 0.68 / 3.50 → 0.91 / 7.14 |
+| Degraded citation report | 3.68 / 9.29 → 3.66 / 9.30 | 3.20 / 7.82 → 3.16 / 9.48 |
+| Full post-answer citation report | 0.94 / 1.62 → 0.97 / 1.62 | 0.97 / 23.22 → 0.97 / 10.32 |
+| Serialization | 0.13 / 0.27 → 0.13 / 0.26 | 0.52 / 8.29 → 0.47 / 11.23 |
+| HTTP saved-question JSON | 64.53 / 234.31 → 64.09 / 288.73 | 1241.94 / 2411.86 → 611.06 / 1093.38 |
+| HTTP streamed ask | 165.18 / 218.47 → 242.41 / 401.78 | 1573.50 / 2837.45 → 987.70 / 1641.32 |
+| **HTTP combined** | **99.03 / 231.44 → 110.02 / 399.75** | **1495.62 / 2471.57 → 962.40 / 1485.64** |
+
+Run `PYTHONPATH=. SHOIN_ACCEL=0 python scripts/benchmark_ask.py --clients
+<1|8> --repeats 6` three times per condition. For the targeted sets use
+`--query-set frequent` or `--query-set wide` with `--repeats 8`.
+The wide set uses two fixture questions with 42 and 55 raw fallback
+needles; retrieval expands them before dispatch.
+
+Targeted sets, one run per condition (32 HTTP samples; p50 / p95, ms):
+
+| Query set / stage | 1 client: before → after | 8 clients: before → after |
+|---|---:|---:|
+| Frequent short terms / fallback | 45.10 / 58.58 → 58.18 / 75.52 | 520.48 / 2649.75 → 114.71 / 370.86 |
+| Frequent short terms / HTTP | 63.28 / 82.20 → 75.83 / 94.38 | 1113.25 / 2988.17 → 444.52 / 782.71 |
+| Wide / fallback | 120.65 / 158.42 → 252.16 / 301.40 | 700.66 / 2794.22 → 325.99 / 568.32 |
+| Wide / HTTP | 131.19 / 181.60 → 264.67 / 312.47 | 2723.49 / 3809.02 → 1220.47 / 1604.75 |
+
+The trade-off is higher single-client tail latency in this workload.
+The bounded Python pages introduce conversion work, and the first-character
+filter may still admit most rows if the needle initials are frequent.
+These are synthetic, partly overlapping runs on one host, not production
+latencies or a controlled measurement of scheduling overhead. No native
+latency, embedding latency, ingest, or peak RSS was measured.
+
+Ordered retrieval hits and scores matched on all five fixture sets
+(121 queries) independently with and without the built Rust extension.
+Complete citation reports matched on nine suites (301 answers).
+`benchmark_ask.py --query-set <set> --fingerprints` also matched whole
+history-free ask results (answer, hits, report) on all three sets.
+
 ## Method
 
 - **Paths measured**: startup (`import shoin.cli`), ingest
