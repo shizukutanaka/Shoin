@@ -8761,6 +8761,41 @@ class TestSearch(unittest.TestCase):
             for notebook, revision in zip((left, right), revisions, strict=True):
                 self.assertNotEqual(reader.vector_matrix_token(notebook), revision)
 
+    def test_vector_matrix_bounds_keep_ties_and_skip_wrong_dimensions(self) -> None:
+        from shoin import search
+
+        with (
+            Store() as store,
+            patch.object(search.accel, "vector_matrix_available", return_value=True),
+            patch.object(search, "_VECTOR_MATRICES", search.OrderedDict()) as matrices,
+        ):
+            notebook = store.create_notebook("Ties").id
+            other = store.create_notebook("Other").id
+            a = store.add_source(notebook, "txt", "A", "mem://a", "a").id
+            b = store.add_source(notebook, "txt", "B", "mem://b", "b").id
+            c = store.add_source(other, "txt", "C", "mem://c", "c").id
+            first, = store.add_chunks(b, ["First"])
+            outside, = store.add_chunks(c, ["Outside scope"])
+            second, = store.add_chunks(a, ["Second"])
+            wrong, = store.add_chunks(a, ["Wrong dimension"])
+            for cid in (first, outside, second):
+                store.set_embedding(cid, [1.0, 0.0])
+            store.set_embedding(wrong, [1.0])
+
+            def hits():
+                return [h.chunk_id for h in search.vector_search(store, notebook, [1.0, 0.0], 3)]
+
+            for budget in (1088, 1120):
+                with (
+                    self.subTest(budget=budget),
+                    patch.object(search, "_VECTOR_MATRIX_BUDGET", budget),
+                ):
+                    matrices.clear()
+                    self.assertEqual(hits(), [first, second])
+                    matrix, = matrices.values()
+                    self.assertEqual(len(matrix.vectors), 2 * 8)
+                    self.assertEqual(matrix.size, 1088)
+
     def test_vector_matrix_migration_retires_legacy_cache_token(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "matrix.db"
@@ -27093,6 +27128,7 @@ class TestResidualGuards(unittest.TestCase):
             #     ~/.config/shoin may not exist on a first run.
             "server.py": 3,  # upload staging and cleanup, plus private WAV staging
             "ocr.py": 4,  # Staging directory, input, language list, and raster cleanup.
+            "search.py": 1,  # In-memory BytesIO.truncate; no filesystem mutation.
             "store.py": 7,   # mkdir x2 + os.open(O_CREAT,0600) x2 + os.chmod x3
                              # (init 4; backup_to dest-parent + fd + mode 3)
         }

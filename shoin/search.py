@@ -2456,14 +2456,25 @@ def _vector_matrix(store: Store, notebook_id: int, dim: int) -> _VectorMatrix | 
         _VECTOR_MATRICES.move_to_end(key)
         return existing
     stride = dim * 4
-    count = store.conn.execute(
-        "SELECT count(*) FROM chunks c JOIN sources s ON s.id = c.source_id"
-        " WHERE s.notebook_id = ? AND typeof(c.embedding) = 'blob' AND length(c.embedding) = ?",
-        (notebook_id, stride),
-    ).fetchone()[0]
-    size = count * (stride + 24) + 1024
-    if not count or size > _VECTOR_MATRIX_BUDGET:
+    # The source index covers chunk IDs; no need to read any embeddings
+    # unless the upper bound cannot fit and we need an exact count.
+    count, first, last = store.conn.execute(
+        "SELECT count(*), min(c.id), max(c.id) FROM chunks c"
+        " JOIN sources s ON s.id = c.source_id WHERE s.notebook_id = ?",
+        (notebook_id,),
+    ).fetchone()
+    if not count:
         return None
+    size = count * (stride + 24) + 1024
+    if size > _VECTOR_MATRIX_BUDGET:
+        count = store.conn.execute(
+            "SELECT count(*) FROM chunks c JOIN sources s ON s.id = c.source_id"
+            " WHERE s.notebook_id = ? AND typeof(c.embedding) = 'blob' AND length(c.embedding) = ?",
+            (notebook_id, stride),
+        ).fetchone()[0]
+        size = count * (stride + 24) + 1024
+        if not count or size > _VECTOR_MATRIX_BUDGET:
+            return None
     total = sum(matrix.size for matrix in _VECTOR_MATRICES.values())
     while total + size > _VECTOR_MATRIX_BUDGET:
         total -= _VECTOR_MATRICES.popitem(last=False)[1].size
@@ -2478,9 +2489,10 @@ def _vector_matrix(store: Store, notebook_id: int, dim: int) -> _VectorMatrix | 
     cursor.row_factory = None
     cursor.execute(
         "SELECT c.id, c.embedding, c.embedding_norm, c.source_id FROM chunks c"
-        " JOIN sources s ON s.id = c.source_id"
-        " WHERE (? IS NULL OR s.notebook_id = ?) AND c.embedding IS NOT NULL",
-        (notebook_id, notebook_id),
+        " CROSS JOIN sources s ON s.id = c.source_id"
+        " WHERE s.notebook_id = ? AND c.embedding IS NOT NULL"
+        " AND c.id BETWEEN ? AND ? ORDER BY c.id",
+        (notebook_id, first, last),
     )
     for cid, blob, norm, sid in cursor:
         if not isinstance(blob, bytes) or len(blob) != stride:
@@ -2491,6 +2503,9 @@ def _vector_matrix(store: Store, notebook_id: int, dim: int) -> _VectorMatrix | 
         ids.append(cid)
         sources.append(sid)
         norms.append(math.nan if norm is None else norm)
+    if not ids:
+        return None
+    vectors.truncate(vectors.tell())
     matrix = _VectorMatrix(vectors.getvalue(), ids.tobytes(), sources.tobytes(), norms.tobytes())
     _VECTOR_MATRICES[key] = matrix
     return matrix
