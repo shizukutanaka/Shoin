@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 from collections import defaultdict
+from dataclasses import asdict
 from pathlib import Path
 from statistics import mean
 
@@ -16,9 +18,10 @@ FIXTURES = Path(__file__).resolve().parents[1] / "docs" / "retrieval-fixtures"
 K = 8
 
 
-def evaluate(fixtures: Path) -> None:
+def evaluate(fixtures: Path, *, fingerprints: bool = False) -> None:
     cases = json.loads((fixtures / "cases.json").read_text(encoding="utf-8"))
     scores: dict[str, list[tuple[float, float]]] = defaultdict(list)
+    digest = hashlib.sha256()
     with Store() as store:
         notebook = store.create_notebook("Offline retrieval evidence").id
         sources = {}
@@ -36,6 +39,10 @@ def evaluate(fixtures: Path) -> None:
                     raise ValueError(f"{name}: expected one chunk containing {excerpt!r}")
                 expected.add(matching[0])
             hits = retrieve(store, notebook, question, k=K)
+            if fingerprints:
+                digest.update(json.dumps(
+                    [question, [asdict(hit) for hit in hits]], ensure_ascii=False, sort_keys=True,
+                ).encode())
             ranks = [rank for rank, hit in enumerate(hits, 1) if hit.chunk_id in expected]
             recall = len(ranks) / len(expected)
             rr = 1 / ranks[0] if ranks else 0.0
@@ -49,6 +56,8 @@ def evaluate(fixtures: Path) -> None:
             f"{label:14} n={len(group):2} all-evidence@{K}={complete:.4f} "
             f"per-part@{K}={mean(recalls):.4f} MRR@{K}={mean(rrs):.4f}"
         )
+    if fingerprints:
+        print(f"ranked-result SHA256: {digest.hexdigest()}")
 
 
 def main() -> None:
@@ -57,11 +66,12 @@ def main() -> None:
             "crosslingual": FIXTURES / "crosslingual", "compound": FIXTURES / "compound",
             "transfer": FIXTURES / "transfer"}
     parser.add_argument("--set", choices=(*sets, "all"), default="dev")
-    selected = parser.parse_args().set
+    parser.add_argument("--fingerprints", action="store_true", help="hash ordered hits and scores")
+    args = parser.parse_args()
     for label, fixtures in sets.items():
-        if selected in (label, "all"):
+        if args.set in (label, "all"):
             print(f"=== {label} ===")
-            evaluate(fixtures)
+            evaluate(fixtures, fingerprints=args.fingerprints)
 
 
 if __name__ == "__main__":

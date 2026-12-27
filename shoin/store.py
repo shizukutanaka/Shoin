@@ -570,6 +570,43 @@ MIGRATIONS: list[tuple[int, str]] = [
         );
         """,
     ),
+    (
+        19,
+        """
+        CREATE TABLE IF NOT EXISTS chunks_normalized(
+          id INTEGER PRIMARY KEY REFERENCES chunks(id) ON DELETE CASCADE,
+          text TEXT,
+          context TEXT
+        );
+        INSERT OR IGNORE INTO chunks_normalized(id, text, context)
+          SELECT id, NULLIF(shoin_nfkc(text), text), NULLIF(shoin_nfkc(context), context)
+          FROM chunks
+          WHERE NOT EXISTS (SELECT 1 FROM schema_migrations WHERE version=19)
+          AND (shoin_nfkc(text) != text OR shoin_nfkc(context) != context);
+        CREATE TRIGGER IF NOT EXISTS chunks_normalized_ai AFTER INSERT ON chunks BEGIN
+          INSERT INTO chunks_normalized(id, text, context)
+            SELECT new.id, body, heading FROM (
+              SELECT NULLIF(shoin_nfkc(new.text), new.text) AS body,
+                     NULLIF(shoin_nfkc(new.context), new.context) AS heading
+              LIMIT 1
+            ) WHERE body IS NOT NULL OR heading IS NOT NULL;
+        END;
+        CREATE TRIGGER IF NOT EXISTS chunks_normalized_au AFTER UPDATE OF text, context ON chunks
+        WHEN old.text != new.text OR old.context != new.context BEGIN
+          DELETE FROM chunks_normalized WHERE id=new.id;
+          INSERT INTO chunks_normalized(id, text, context)
+            SELECT new.id, body, heading FROM (
+              SELECT NULLIF(shoin_nfkc(new.text), new.text) AS body,
+                     NULLIF(shoin_nfkc(new.context), new.context) AS heading
+              LIMIT 1
+            ) WHERE body IS NOT NULL OR heading IS NOT NULL;
+        END;
+        CREATE VIEW IF NOT EXISTS chunks_pool_fields AS
+          SELECT c.id, c.source_id, COALESCE(n.text, c.text) AS text,
+                 COALESCE(n.context, c.context) AS context
+          FROM chunks c LEFT JOIN chunks_normalized n ON n.id=c.id;
+        """,
+    ),
 ]
 
 

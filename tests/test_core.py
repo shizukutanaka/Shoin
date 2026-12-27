@@ -815,6 +815,40 @@ class TestStore(unittest.TestCase):
             self.assertIn(name, tables, f"table {name} missing after migration")
         self.assertIn("idx_sources_notebook", tables)
 
+    def test_fallback_normalization_backfill_tracks_chunk_changes(self) -> None:
+        import shoin.store as store_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "old.db"
+            with patch.object(store_mod, "MIGRATIONS", MIGRATIONS[:-1]), Store(path) as s:
+                nb = s.create_notebook("Notebook")
+                src = s.add_source(nb.id, "txt", "Manual", "local", "manual")
+                body, heading, unchanged = s.add_chunks(
+                    src.id, ["ＡＢ", "body", "設備"], ["header", "ｶﾞｽ", ""],
+                )
+            with Store(path) as s, patch("shoin.search.accel.available", return_value=False):
+                def normalized() -> list[tuple[int, str | None, str | None]]:
+                    return [tuple(row) for row in s.conn.execute(
+                        "SELECT id, text, context FROM chunks_normalized ORDER BY id"
+                    )]
+
+                self.assertEqual(normalized(), [(body, "AB", None), (heading, None, "ガス")])
+                self.assertEqual(s.get_chunk(body).text, "ＡＢ")
+                self.assertEqual([h.chunk_id for h in bm25_search(s, nb.id, "ab", 5)], [body])
+                self.assertEqual([h.chunk_id for h in bm25_search(s, nb.id, "ガス", 5)], [heading])
+                s.update_chunk_text(body, "ＸＹ")
+                s.update_chunk_text(heading, "ＡＢ")
+                s.update_chunk_text(unchanged, "ＢＣ")
+                self.assertEqual(normalized(), [
+                    (body, "XY", None), (heading, "AB", "ガス"), (unchanged, "BC", None),
+                ])
+                s.replace_chunks_for_source(src.id, ["plain", "ＢＣ"])
+                self.assertEqual(
+                    [s.get_chunk(row[0]).text for row in normalized()], ["ＢＣ"],
+                )
+                s.delete_source(src.id)
+                self.assertEqual(normalized(), [])
+
     def test_migration_scripts_contain_begin_commit(self) -> None:
         """The executescript calls produced by migrate() must embed BEGIN/COMMIT so
         the DDL and version-INSERT are one atomic SQLite write."""
@@ -9618,7 +9652,7 @@ class TestSearch(unittest.TestCase):
 
     def test_fallback_pool_normalizes_without_per_field_sql_callbacks(self) -> None:
         from shoin import search
-        from shoin.store import normalize_search
+        from shoin.store import _search_pool_score, normalize_search
 
         with make_store() as store:
             notebook = store.create_notebook("Normalization").id
@@ -9628,16 +9662,23 @@ class TestSearch(unittest.TestCase):
                 contexts=["", "ＡＢ", ""],
             )
             calls: list[str] = []
+            scored: list[tuple[str, str]] = []
 
             def count_nfkc(text: str) -> str:
                 calls.append(text)
                 return normalize_search(text)
 
+            def count_score(text: str, context: str, encoded: str, weight: float) -> float:
+                scored.append((text, context))
+                return _search_pool_score(text, context, encoded, weight)
+
             store.conn.create_function("shoin_nfkc", 1, count_nfkc, deterministic=True)
+            store.conn.create_function("shoin_pool_score", 4, count_score, deterministic=True)
             with patch.object(search.accel, "available", return_value=False):
                 hits = bm25_search(store, notebook, "ab -omit", 5)
             self.assertEqual([hit.chunk_id for hit in hits], [first, second])
             self.assertEqual(calls, [])
+            self.assertCountEqual(scored, [("AB AB", ""), ("unrelated", "AB")])
 
     def test_fallback_like_wildcards_escaped(self) -> None:
         """Underscore in a needle is a literal, not a SQL LIKE wildcard.
@@ -22973,7 +23014,7 @@ _DYNAMIC_COMPILE_CATALOG = {
     # +21 by the v0.2.747 LIKE-score CTE comment block in bm25_search;
     # +72 by v0.2.750 (imports +2, the LIKE pool's move into
     # _like_pool_rows/_like_pool_accel below bm25_search).
-    "search.py:1144",
+    "search.py:1176",
     # +1: _CJK_RUN_RE — rf-string over the _CJK_WORD_NEG_CLASS constant
     # character class (v0.2.650 suggestion oracle; shifted to 1935 by
     # the v0.2.662 synonym-table block, to 1965 by the v0.2.742 mmr
@@ -22982,8 +23023,8 @@ _DYNAMIC_COMPILE_CATALOG = {
     # by the v0.2.745 import block + bigram-LRU cache block, to 2040
     # by the v0.2.747 LIKE-score CTE comment block, to 2191 by
     # v0.2.750 (the shifts above plus _vector_search_accel).
-    "search.py:2135",
-    "store.py:598",  # Escaped single-character class for the fallback pool.
+    "search.py:2167",
+    "store.py:635",  # Escaped single-character class for the fallback pool.
 }
 _ERROR_CODE_CATALOG = {
     # store.py raises (StoreError)
@@ -29082,8 +29123,8 @@ class TestResidualGuards(unittest.TestCase):
             # by the v0.2.747 LIKE-score CTE comment block.
             # The vector scan uses nullcontext for an existing snapshot;
             # the single shared projection also moves the _CJK_RUN_RE site.
-            "search.py": [79, 2135],
-            "store.py": [598],
+            "search.py": [79, 2167],
+            "store.py": [635],
         }
         shoin_dir = Path(__file__).resolve().parent.parent / "shoin"
         actual: dict[str, list[int]] = {}
@@ -29134,7 +29175,7 @@ class TestResidualGuards(unittest.TestCase):
         # +21 by the v0.2.747 LIKE-score CTE comment block (1108 -> 1129);
         # +72 by v0.2.750 (imports + the LIKE-pool helper move, 1129 -> 1201).
         self.assertEqual(
-            escaped_interps, ["store.py:598"],
+            escaped_interps, ["store.py:635"],
             "only the fallback pool's escaped character class interpolates runtime values",
         )
         self.assertEqual(
