@@ -959,9 +959,6 @@ def bm25_search(
     return like_hits[:k]
 
 
-_POOL_PREFILTER_MAX_NEEDLES = 4
-
-
 _POOL_LIKE_MAX_NEEDLES = 16
 _POOL_SQL_SCORER = threading.Lock()
 
@@ -972,29 +969,14 @@ def _pool_candidates(
     needles: list[str],
     exclusion: str | None,
     *,
-    normalized: bool,
+    native: bool = False,
     batched: bool = False,
-) -> tuple[str, str, list[int | str | None]]:
-    cte = ""
-    # Reuse the stored NFKC overrides even when there is no positive prefilter.
-    source = "chunks_pool_fields" if normalized else "chunks"
+) -> tuple[str, list[int | str | None]]:
+    source = "chunks_pool_fields" if native else "chunks"
     prefilter = ""
     patterns: list[str] = []
     params: list[int | str | None] = []
-    if normalized and len(needles) <= _POOL_PREFILTER_MAX_NEEDLES:
-        cte = (
-            "pool_needles AS MATERIALIZED (SELECT CAST(lower(value) AS BLOB) AS value"
-            " FROM json_each(?)), "
-        )
-        # Check literal ASCII-folded bytes like the scorers. Matches past a
-        # NUL can pass the filter, but the Python scorer still ignores them.
-        params.append(json.dumps(needles))
-        prefilter = (
-            " AND EXISTS (SELECT 1 FROM pool_needles AS needle"
-            " WHERE instr(CAST(lower(n.text) AS BLOB), needle.value) > 0"
-            " OR instr(CAST(lower(n.context) AS BLOB), needle.value) > 0)"
-        )
-    elif not normalized and len(needles) <= _POOL_LIKE_MAX_NEEDLES:
+    if not native and len(needles) <= _POOL_LIKE_MAX_NEEDLES:
         source = "chunks_pool_fields"
         clauses = " OR ".join(
             "n.text LIKE ? ESCAPE '|' OR n.context LIKE ? ESCAPE '|'" for _ in needles
@@ -1024,7 +1006,32 @@ def _pool_candidates(
     )
     params.extend((notebook_id, notebook_id, *scope_params, *patterns,
                    exclusion, exclusion, exclusion))
-    return cte, where, params
+    return where, params
+
+
+def _pool_pages(
+    store: Store, where: str, params: list[int | str | None], page_size: int,
+) -> Iterator[list[tuple[int, str, str]]]:
+    query = "".join(("SELECT json_group_array(json_array(id, text, context))"
+                     " FROM (SELECT n.id, n.text, n.context", where,
+                     " AND n.id >= ? ORDER BY n.id LIMIT ?)"))
+    # Bundle rows so SQLite doesn't have to reacquire the GIL per chunk.
+    after = -(1 << 63)
+    while after < 1 << 63:
+        payload = store.conn.execute(query, [*params, after, page_size]).fetchone()[0]
+        page: list[tuple[int, str, str]] = json.loads(payload)
+        yield page
+        if len(page) < page_size:
+            return
+        after = page[-1][0] + 1
+
+
+def _hydrate_pool(store: Store, ordered: list[int]) -> list[sqlite3.Row]:
+    return store.conn.execute(
+        "SELECT c.id, c.source_id, c.text, c.context, c.seq"
+        " FROM json_each(?) r JOIN chunks c ON c.id=r.value ORDER BY r.key",
+        (json.dumps(ordered),),
+    ).fetchall()
 
 
 def _like_pool_accel(
@@ -1041,36 +1048,17 @@ def _like_pool_accel(
     same candidate set (score > 0 under the SQL's own formula — ASCII-
     folded non-overlapping occurrence counts in text plus the flat
     context bonus), the same order (score DESC, id ASC), the same cap.
-    It streams (id, text, context) into Rust and hydrates only the <=cap
+    It streams pages of (id, text, context) into Rust and hydrates only the <=cap
     survivors. _needle_score still computes every pooled chunk's final
     score in Python, exactly as on the SQL path.
     """
-    cte, where, params = _pool_candidates(
-        notebook_id, scope_params, needles, exclusion, normalized=True,
-    )
-    rows = store.conn.cursor()
-    rows.row_factory = None
-    try:
-        rows.execute(
-            "".join(("WITH ", cte, "candidates AS (SELECT n.id, n.text, n.context", where,
-                     ") SELECT id, text, context FROM candidates")),
-            params,
-        )
-        pool = accel.needle_pool(iter(rows), needles, like_cap, _CTX_BM25_WEIGHT)
-    finally:
-        rows.close()
-    if pool is None:
-        return None
-    if not pool:
-        return []
-    marks = ",".join("?" for _ in pool)
-    fetched = store.conn.execute(
-        "SELECT c.id, c.source_id, c.text, c.context, c.seq FROM chunks c"
-        f" WHERE c.id IN ({marks})",
-        pool,
-    ).fetchall()
-    by_id = {int(r["id"]): r for r in fetched}
-    return [by_id[i] for i in pool if i in by_id]
+    where, params = _pool_candidates(notebook_id, scope_params, needles, exclusion, native=True)
+    snapshot = nullcontext() if store.conn.in_transaction else store.read_snapshot()
+    with snapshot:
+        pages = _pool_pages(store, where, params, page_size=512)
+        rows = ((cid, body, context) for page in pages for cid, body, context in page)
+        pool = accel.needle_pool(rows, needles, like_cap, _CTX_BM25_WEIGHT)
+        return _hydrate_pool(store, pool) if pool is not None else None
 
 
 def _like_pool_rows(
@@ -1083,11 +1071,11 @@ def _like_pool_rows(
 ) -> list[sqlite3.Row]:
     """Candidate rows for bm25_search's LIKE fallback, best first.
 
-    The Rust kernel is tried first (see _like_pool_accel); when absent,
-    disabled, or failed, use the SQL scorer unless it is already busy.
+    Rust is useful when too many terms prevent the SQL LIKE prefilter.
+    Otherwise (or if Rust fails), use SQL unless the scorer is busy.
     """
     like_cap = max(k * 10, 2000)
-    if accel.available():
+    if len(needles) > _POOL_LIKE_MAX_NEEDLES and accel.available():
         pooled = _like_pool_accel(store, notebook_id, scope_params, needles, like_cap, exclusion)
         if pooled is not None:
             return pooled
@@ -1107,9 +1095,7 @@ def _sql_pool_rows(
     like_cap: int,
     exclusion: str | None,
 ) -> list[sqlite3.Row]:
-    _, where, params = _pool_candidates(
-        notebook_id, scope_params, needles, exclusion, normalized=False,
-    )
+    where, params = _pool_candidates(notebook_id, scope_params, needles, exclusion)
     return store.conn.execute(
         "".join(("WITH scored AS MATERIALIZED ("
                  " SELECT n.id, shoin_pool_score(n.text, n.context, ?, ?) AS score", where, ")"
@@ -1130,37 +1116,19 @@ def _batched_pool_rows(
     like_cap: int,
     exclusion: str | None,
 ) -> list[sqlite3.Row]:
-    _, where, params = _pool_candidates(
-        notebook_id, scope_params, needles, exclusion, normalized=False, batched=True,
-    )
-    query = "".join(("SELECT json_group_array(json_array(id, text, context))"
-                     " FROM (SELECT n.id, n.text, n.context", where,
-                     " AND n.id >= ? ORDER BY n.id LIMIT ?)"))
+    where, params = _pool_candidates(notebook_id, scope_params, needles, exclusion, batched=True)
     encoded = json.dumps(needles)
 
     def scores() -> Iterator[tuple[float, int]]:
-        after = -(1 << 63)
-        # Bundle rows so SQLite doesn't have to reacquire the GIL per chunk.
-        page_size = 128
-        while after < 1 << 63:
-            payload = store.conn.execute(query, [*params, after, page_size]).fetchone()[0]
-            page: list[tuple[int, str, str]] = json.loads(payload)
+        for page in _pool_pages(store, where, params, page_size=128):
             for cid, body, context in page:
                 score = _search_pool_score(body, context, encoded, _CTX_BM25_WEIGHT)
                 if score > 0:
                     yield score, -cid
-            if len(page) < page_size:
-                return
-            after = page[-1][0] + 1
 
     snapshot = nullcontext() if store.conn.in_transaction else store.read_snapshot()
     with snapshot:
-        ordered = json.dumps([-cid for _, cid in heapq.nlargest(like_cap, scores())])
-        return store.conn.execute(
-            "SELECT c.id, c.source_id, c.text, c.context, c.seq"
-            " FROM json_each(?) r JOIN chunks c ON c.id=r.value ORDER BY r.key",
-            (ordered,),
-        ).fetchall()
+        return _hydrate_pool(store, [-cid for _, cid in heapq.nlargest(like_cap, scores())])
 
 
 # Field weight for the context breadcrumb column, applied identically in the

@@ -229,8 +229,10 @@ class TestAccelSearchFallback(unittest.TestCase):
     def test_like_pool_falls_back_after_partial_native_scan(self) -> None:
         store, nb = _fixture_store()
         self.addCleanup(store.close)
+        needles = ["免疫", *[f"needle{i}" for i in range(16)]]
+        args = (store, nb, search._source_scope_params(None), needles, 8, None)
         with mock.patch.object(accel, "_ENABLED", False):
-            expected = search.bm25_search(store, nb, "免疫", 8)
+            expected = search._like_pool_rows(*args)
 
         def fail_after_first_row(rows, *args):
             self.assertIsInstance(next(rows), tuple)
@@ -241,8 +243,26 @@ class TestAccelSearchFallback(unittest.TestCase):
             mock.patch.object(accel, "_shoin_accel", native),
             mock.patch.object(accel, "_ENABLED", True),
         ):
-            self.assertEqual(search.bm25_search(store, nb, "免疫", 8), expected)
+            self.assertEqual(search._like_pool_rows(*args), expected)
+            self.assertFalse(store.conn.in_transaction)
         native.needle_pool.assert_called_once()
+
+    def test_short_pool_bypasses_native_even_when_enabled(self) -> None:
+        store, nb = _fixture_store()
+        self.addCleanup(store.close)
+        args = (store, nb, search._source_scope_params(None), ["予算"], 8, None)
+        with mock.patch.object(accel, "_ENABLED", False):
+            expected = search._like_pool_rows(*args)
+        self.assertTrue(expected)
+        native = mock.Mock()
+        with (
+            mock.patch.object(accel, "_shoin_accel", native),
+            mock.patch.object(accel, "_ENABLED", True),
+        ):
+            self.assertEqual(search._like_pool_rows(*args), expected)
+            with search._POOL_SQL_SCORER:
+                self.assertEqual(search._like_pool_rows(*args), expected)
+        native.needle_pool.assert_not_called()
 
     def test_wide_native_pool_reads_stored_normalized_fields(self) -> None:
         store, nb = _fixture_store()
@@ -445,6 +465,30 @@ class TestAccelNativeDifferential(unittest.TestCase):
                 self.assertEqual(got_bm25, want_bm25, (q, k, "bm25"))
                 self.assertEqual(got_vec, want_vec, (q, k, "vector"))
                 self.assertEqual(got_hybrid, want_hybrid, (q, k, "hybrid"))
+
+    def test_native_wide_pool_matches_python_across_pages(self) -> None:
+        store, nb = _fixture_store()
+        self.addCleanup(store.close)
+        source = store.add_source(nb, "txt", "Wide terms", "local", "wide-pages")
+        ids = store.add_chunks(
+            source.id,
+            ["ＡＢ"] * 520 + ["body", "AB\0AB", "\0AB", "AB skip"],
+            [""] * 520 + ["ｶﾞｽ", "", "\0ガス", ""],
+        )
+        needles = ["ab", "ガス", *[f"needle{i}" for i in range(15)]]
+        args = (store, nb, search._source_scope_params([source.id]), needles, 8, "skip")
+        with mock.patch.object(accel, "_ENABLED", False):
+            expected = search._like_pool_rows(*args)
+        with (
+            mock.patch.object(accel, "_ENABLED", True),
+            mock.patch.object(search, "_sql_pool_rows", side_effect=AssertionError("not native")),
+            store.read_snapshot(),
+        ):
+            got = search._like_pool_rows(*args)
+            self.assertTrue(store.conn.in_transaction)
+        self.assertEqual(got, expected)
+        self.assertEqual([row["id"] for row in got], [ids[520], *ids[:520], ids[521]])
+        self.assertEqual(got[1]["text"], "ＡＢ")
 
 
 if __name__ == "__main__":

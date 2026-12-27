@@ -18,13 +18,16 @@ module docs in `src/lib.rs`).
 ## Build
 
 Requires a Rust toolchain and Python 3.11+ headers (the interpreter you
-run Shoin with):
+run Shoin with). Set `PYO3_PYTHON` if Cargo would pick a different interpreter.
 
 ```sh
 rust/shoin-accel/build.sh   # cargo build --release + copy into shoin/
 ```
 
-This produces `shoin/_shoin_accel.so` (git-ignored build artifact). To
+On Linux and macOS this installs `shoin/_shoin_accel.so` (git-ignored
+build artifact). On macOS the script links the library with dynamic
+lookup for Python symbols and copies Cargo's Mach-O `.dylib` under
+the importable `.so` name. To
 remove the accelerator, delete that file — Shoin returns to the pure
 Python path with no other change.
 

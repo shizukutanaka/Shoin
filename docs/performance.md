@@ -1200,6 +1200,9 @@ batched path forced and the native accelerator disabled.
 
 ### Native Rust follow-up
 
+This first measurement isolated repeated normalization. See the next
+section for the replacement of row-at-a-time native scans.
+
 Measured `14d447b` and the stored-normalization change on an Apple M4 Pro
 arm64 VM (macOS 26.6.2, Python 3.11.18, SQLite 3.53.1). The benchmark
 seeds 50,000 synthetic chunks per run, warms both saved-question JSON and
@@ -1219,16 +1222,12 @@ not the server alone. Each run measures 56 HTTP requests for mixed and
 Stage timings include scheduling delays, and stage percentiles do not
 add up to the HTTP percentile.
 
-The documented accelerator build script expects a Linux `.so`. On this
-macOS host, Cargo needed dynamic symbol lookup for Python, and produced
-a `.dylib`. From the repo root, use the benchmark's Python interpreter:
+At the time of this measurement on macOS, Cargo needed dynamic symbol
+lookup for Python and the build script did not install the resulting
+`.dylib`. The current script handles both details. From the repo root:
 
 ```sh
-PYO3_PYTHON="$(command -v python)" \
-    RUSTFLAGS="-C link-arg=-undefined -C link-arg=dynamic_lookup" \
-    rust/shoin-accel/build.sh
-# Cargo succeeds; the script's final cp fails because this is macOS.
-cp rust/shoin-accel/target/release/lib_shoin_accel.dylib shoin/_shoin_accel.so
+PYO3_PYTHON="$(command -v python)" rust/shoin-accel/build.sh
 SHOIN_ACCEL=1 PYTHONPATH=. python -c 'from shoin import accel; assert accel.available()'
 ```
 
@@ -1420,6 +1419,206 @@ three-run sample; the unchanged paths also show substantial HTTP tail
 variation. Peak RSS tracked client count more than the normalization
 change. This does not measure vector search, real LLM latency, or
 non-synthetic notebooks.
+
+### Native BM25 under concurrent asks
+
+The original native path ran before the non-blocking SQL scorer gate,
+so it also intercepted overlapping fallback requests that would otherwise
+use the Python batch scorer. Rust's scan did not explicitly release the
+GIL for scoring; nevertheless, it did not hold it uninterrupted for the
+whole scan. Its Python SQLite cursor released and reacquired it inside
+iteration. The stack sample above puts `take_gil` under
+`pysqlite_cursor_iternext` and, with the old view, under the normalization
+callback in `sqlite3_step`. Removing that callback reduced the cost but
+did not remove the cursor's per-row handoffs. No application lock
+serialized these native scans.
+
+A control left the Rust kernel unchanged and replaced the per-row cursor
+with 512-row SQLite JSON pages. For wide queries at eight clients, the
+control's HTTP p95 was 586 ms, versus 880 ms using a single admitted
+native scan plus overlapping Python batches, and 1,209 ms with Rust off.
+These are single runs; the same batching experiment on frequent short
+terms was slower than Rust off (1,483 vs 1,106 ms). The wide-query result
+isolates the handoff change without changing Rust scoring or suppressing
+concurrent native scans.
+
+The production path uses that paged Rust scan only above the existing
+16-needle SQL LIKE prefilter limit. With 16 or fewer needles, both
+configurations use SQL when uncontended and the existing Python batches
+when overlapping. Native paging and hydration share one read snapshot,
+and citations still receive original text. Candidate selection also
+honors the SQL scorer's NUL boundary for both indexed fields.
+
+Reran all 72 trials from the previous protocol on the same host, using
+fresh `origin/main` (`14d447b`) and the paged implementation. Each cell
+is the median of three run-level p50/p95 values (ms) or peak RSS values
+(MiB). No HTTP benchmark assertions failed. The five retrieval sets,
+nine citation suites and three serial ask fingerprints matched both
+versions and both Rust settings, as well as the previous commit.
+
+| Set | Clients | Main Rust off | Main Rust on | Updated Rust off | Updated Rust on |
+|---|---:|---:|---:|---:|---:|
+| Mixed | 1 | 74.69 / 173.93 | 57.74 / 80.01 | 72.30 / 172.54 | 61.52 / 78.20 |
+| Mixed | 8 | 567.16 / 926.47 | 1760.89 / 5269.23 | 641.07 / 1088.71 | 307.36 / 519.34 |
+| Frequent | 1 | 62.02 / 74.66 | 60.67 / 70.28 | 62.74 / 74.29 | 61.11 / 73.37 |
+| Frequent | 8 | 431.33 / 709.97 | 3965.43 / 7940.40 | 578.95 / 1061.97 | 525.30 / 1060.67 |
+| Wide | 1 | 124.91 / 169.91 | 59.75 / 83.92 | 125.71 / 174.53 | 58.56 / 81.56 |
+| Wide | 8 | 946.35 / 1260.21 | 5765.13 / 10555.22 | 974.62 / 1250.08 | 381.11 / 562.93 |
+
+The table above is end-to-end HTTP. Mixed and wide p95 at eight clients
+are now lower with Rust on than off. Frequent queries run the same
+selector with Rust on and off and their updated p95s are almost identical
+in this matrix. The main Rust-off frequent eight-client p95 ranged from
+708 to 1,212 ms. A separate three-run repeat with the order alternated
+among main Rust-off, updated Rust-off and updated Rust-on gave HTTP
+p50/p95 of 600/1,073, 564/1,027 and 404/771 ms, respectively; the higher
+updated latency relative to main Rust-off did not reproduce.
+Mixed one-client median and frequent one-client p95
+were a few milliseconds higher than main with Rust enabled. RSS rose
+by at most about 1.5 MiB versus the equivalent main Rust configurations.
+This does not test vector/LLM work, corpus variation, or high-frequency
+write workloads. The 16-request targeted sets give noisy tail estimates.
+
+Per-stage results:
+
+<details>
+<summary>Mixed, 1 client</summary>
+
+| Stage | Main Python | Main Rust | Updated Python | Updated Rust |
+|---|---:|---:|---:|---:|
+| citation_answer | 0.67 / 1.15 | 0.67 / 1.13 | 0.68 / 1.19 | 0.68 / 1.12 |
+| citation_degraded | 2.63 / 6.76 | 2.61 / 6.59 | 2.63 / 6.66 | 2.62 / 6.46 |
+| context | 0.23 / 0.63 | 0.22 / 0.58 | 0.22 / 0.62 | 0.22 / 0.56 |
+| expansion | 0.34 / 1.37 | 0.33 / 1.29 | 0.33 / 1.34 | 0.33 / 1.27 |
+| fallback | 64.34 / 151.24 | 43.44 / 61.33 | 63.52 / 149.65 | 41.82 / 63.76 |
+| final_selection | 0.16 / 0.25 | 0.16 / 0.25 | 0.16 / 0.25 | 0.16 / 0.25 |
+| fts | 5.32 / 17.73 | 5.46 / 17.26 | 5.33 / 17.76 | 5.31 / 16.99 |
+| fusion | 0.08 / 0.11 | 0.05 / 0.11 | 0.07 / 0.11 | 0.06 / 0.11 |
+| http_all | 74.69 / 173.93 | 57.74 / 80.01 | 72.30 / 172.54 | 61.52 / 78.20 |
+| http_json | 48.87 / 176.34 | 50.03 / 83.45 | 47.37 / 173.88 | 45.22 / 80.25 |
+| http_sse | 121.50 / 164.00 | 62.92 / 75.05 | 121.86 / 163.00 | 64.98 / 75.37 |
+| rerank | 0.25 / 0.98 | 0.26 / 0.97 | 0.25 / 0.95 | 0.25 / 0.94 |
+| Peak RSS (MiB) | 46.58 | 46.03 | 46.58 | 47.22 |
+| serialization | 0.08 / 0.18 | 0.08 / 0.16 | 0.08 / 0.18 | 0.08 / 0.15 |
+| vector | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 |
+
+</details>
+
+<details>
+<summary>Mixed, 8 clients</summary>
+
+| Stage | Main Python | Main Rust | Updated Python | Updated Rust |
+|---|---:|---:|---:|---:|
+| citation_answer | 0.67 / 8.14 | 0.68 / 6.66 | 0.68 / 8.58 | 0.67 / 5.80 |
+| citation_degraded | 2.49 / 5.88 | 2.52 / 5.98 | 2.63 / 6.06 | 2.55 / 5.60 |
+| context | 0.51 / 2.60 | 0.47 / 2.48 | 0.56 / 3.49 | 0.47 / 3.34 |
+| expansion | 0.39 / 1.69 | 0.40 / 1.55 | 0.41 / 1.77 | 0.43 / 1.60 |
+| fallback | 70.19 / 478.06 | 284.24 / 4255.52 | 111.12 / 569.60 | 70.76 / 233.68 |
+| final_selection | 0.16 / 0.22 | 0.16 / 0.23 | 0.16 / 0.23 | 0.16 / 0.23 |
+| fts | 15.23 / 142.90 | 15.52 / 84.29 | 16.32 / 159.56 | 15.18 / 205.42 |
+| fusion | 0.39 / 6.27 | 0.29 / 6.19 | 0.32 / 4.65 | 0.45 / 3.76 |
+| http_all | 567.16 / 926.47 | 1760.89 / 5269.23 | 641.07 / 1088.71 | 307.36 / 519.34 |
+| http_json | 478.49 / 826.93 | 1551.17 / 5004.20 | 369.30 / 834.89 | 265.43 / 431.54 |
+| http_sse | 641.30 / 1046.06 | 1766.00 / 5357.39 | 771.24 / 1184.59 | 400.62 / 634.72 |
+| rerank | 0.25 / 0.78 | 0.26 / 0.77 | 0.28 / 0.85 | 0.26 / 0.66 |
+| Peak RSS (MiB) | 61.25 | 61.95 | 62.50 | 61.95 |
+| serialization | 0.38 / 6.85 | 0.37 / 6.58 | 0.42 / 7.22 | 0.30 / 5.73 |
+| vector | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 |
+
+</details>
+
+<details>
+<summary>Frequent, 1 client</summary>
+
+| Stage | Main Python | Main Rust | Updated Python | Updated Rust |
+|---|---:|---:|---:|---:|
+| citation_answer | 0.68 / 1.14 | 0.70 / 1.17 | 0.68 / 1.17 | 0.68 / 1.16 |
+| citation_degraded | 1.92 / 3.72 | 1.74 / 3.32 | 1.88 / 3.09 | 1.72 / 3.99 |
+| context | 0.13 / 0.16 | 0.12 / 0.16 | 0.13 / 0.17 | 0.11 / 0.17 |
+| expansion | 0.14 / 0.20 | 0.14 / 0.28 | 0.15 / 0.20 | 0.15 / 0.21 |
+| fallback | 44.65 / 54.98 | 42.22 / 52.51 | 44.68 / 55.03 | 43.92 / 55.25 |
+| final_selection | 0.15 / 0.21 | 0.15 / 0.20 | 0.15 / 0.21 | 0.15 / 0.20 |
+| fts | 9.83 / 12.04 | 9.70 / 12.94 | 9.67 / 12.95 | 9.59 / 11.76 |
+| fusion | 0.07 / 0.12 | 0.06 / 0.10 | 0.07 / 0.11 | 0.07 / 0.10 |
+| http_all | 62.02 / 74.66 | 60.67 / 70.28 | 62.74 / 74.29 | 61.11 / 73.37 |
+| http_json | 37.22 / 52.76 | 39.21 / 56.52 | 36.66 / 54.04 | 35.89 / 53.30 |
+| http_sse | 72.19 / 75.28 | 66.52 / 70.35 | 71.56 / 74.68 | 72.12 / 73.43 |
+| rerank | 0.06 / 0.13 | 0.06 / 0.12 | 0.05 / 0.12 | 0.05 / 0.11 |
+| Peak RSS (MiB) | 44.80 | 44.39 | 44.75 | 44.70 |
+| serialization | 0.07 / 0.19 | 0.07 / 0.16 | 0.07 / 0.20 | 0.07 / 0.24 |
+| vector | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 |
+
+</details>
+
+<details>
+<summary>Frequent, 8 clients</summary>
+
+| Stage | Main Python | Main Rust | Updated Python | Updated Rust |
+|---|---:|---:|---:|---:|
+| citation_answer | 0.68 / 6.57 | 0.67 / 3.80 | 0.67 / 6.53 | 0.67 / 3.13 |
+| citation_degraded | 1.35 / 2.10 | 1.30 / 2.36 | 1.30 / 2.14 | 1.30 / 2.16 |
+| context | 0.14 / 3.06 | 0.18 / 2.35 | 0.18 / 2.54 | 0.19 / 1.70 |
+| expansion | 0.15 / 0.30 | 0.18 / 0.24 | 0.16 / 0.28 | 0.17 / 0.28 |
+| fallback | 117.07 / 390.59 | 359.69 / 7382.56 | 97.78 / 798.62 | 113.84 / 774.73 |
+| final_selection | 0.15 / 0.20 | 0.15 / 0.21 | 0.15 / 0.21 | 0.15 / 0.21 |
+| fts | 25.06 / 137.14 | 29.84 / 149.13 | 26.55 / 154.72 | 26.47 / 151.20 |
+| fusion | 0.23 / 7.53 | 0.23 / 20.00 | 0.24 / 18.75 | 0.25 / 12.23 |
+| http_all | 431.33 / 709.97 | 3965.43 / 7940.40 | 578.95 / 1061.97 | 525.30 / 1060.67 |
+| http_json | 386.81 / 714.55 | 1088.47 / 7944.57 | 217.02 / 1045.47 | 268.89 / 1000.27 |
+| http_sse | 523.42 / 714.32 | 7071.24 / 7944.62 | 1009.81 / 1062.80 | 975.87 / 1063.75 |
+| rerank | 0.02 / 0.09 | 0.03 / 0.11 | 0.02 / 0.12 | 0.03 / 0.12 |
+| Peak RSS (MiB) | 61.11 | 64.91 | 65.22 | 64.61 |
+| serialization | 0.22 / 7.20 | 0.28 / 3.20 | 0.27 / 7.04 | 0.48 / 3.06 |
+| vector | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 |
+
+</details>
+
+<details>
+<summary>Wide, 1 client</summary>
+
+| Stage | Main Python | Main Rust | Updated Python | Updated Rust |
+|---|---:|---:|---:|---:|
+| citation_answer | 0.67 / 1.16 | 0.67 / 1.15 | 0.68 / 1.23 | 0.69 / 1.16 |
+| citation_degraded | 2.50 / 3.63 | 2.48 / 3.56 | 2.49 / 3.67 | 2.53 / 4.46 |
+| context | 0.39 / 0.54 | 0.36 / 0.45 | 0.39 / 0.56 | 0.37 / 0.48 |
+| expansion | 0.69 / 1.42 | 0.63 / 1.33 | 0.66 / 1.51 | 0.64 / 1.50 |
+| fallback | 114.33 / 147.00 | 49.39 / 62.64 | 114.78 / 152.30 | 47.93 / 59.65 |
+| final_selection | 0.16 / 0.21 | 0.15 / 0.18 | 0.16 / 0.23 | 0.16 / 0.22 |
+| fts | 1.14 / 15.22 | 1.12 / 16.80 | 1.14 / 15.51 | 1.11 / 15.18 |
+| fusion | 0.08 / 0.12 | 0.05 / 0.10 | 0.08 / 0.11 | 0.05 / 0.10 |
+| http_all | 124.91 / 169.91 | 59.75 / 83.92 | 125.71 / 174.53 | 58.56 / 81.56 |
+| http_json | 132.30 / 170.24 | 67.61 / 84.81 | 131.46 / 175.35 | 63.54 / 82.39 |
+| http_sse | 124.91 / 127.22 | 59.51 / 64.28 | 125.71 / 134.75 | 58.56 / 63.40 |
+| rerank | 0.64 / 1.30 | 0.62 / 1.00 | 0.63 / 1.35 | 0.63 / 1.27 |
+| Peak RSS (MiB) | 45.69 | 45.12 | 45.78 | 45.61 |
+| serialization | 0.09 / 0.17 | 0.08 / 0.14 | 0.08 / 0.11 | 0.08 / 0.18 |
+| vector | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 |
+
+</details>
+
+<details>
+<summary>Wide, 8 clients</summary>
+
+| Stage | Main Python | Main Rust | Updated Python | Updated Rust |
+|---|---:|---:|---:|---:|
+| citation_answer | 0.68 / 6.68 | 0.67 / 5.69 | 0.67 / 6.91 | 0.67 / 3.37 |
+| citation_degraded | 1.82 / 3.73 | 1.79 / 3.69 | 1.80 / 3.69 | 1.81 / 3.70 |
+| context | 0.45 / 1.97 | 0.37 / 4.06 | 0.48 / 2.13 | 0.41 / 4.35 |
+| expansion | 0.71 / 1.75 | 0.71 / 1.76 | 0.75 / 1.72 | 0.72 / 1.75 |
+| fallback | 365.69 / 713.34 | 712.00 / 9906.76 | 378.95 / 731.97 | 99.47 / 238.18 |
+| final_selection | 0.16 / 0.19 | 0.15 / 0.24 | 0.16 / 0.23 | 0.15 / 0.23 |
+| fts | 7.89 / 56.32 | 8.44 / 36.96 | 5.50 / 56.69 | 9.19 / 114.70 |
+| fusion | 0.35 / 5.74 | 0.14 / 9.51 | 0.53 / 5.54 | 0.44 / 16.52 |
+| http_all | 946.35 / 1260.21 | 5765.13 / 10555.22 | 974.62 / 1250.08 | 381.11 / 562.93 |
+| http_json | 852.78 / 1410.36 | 5765.13 / 10695.23 | 866.52 / 1385.46 | 350.15 / 617.81 |
+| http_sse | 1209.63 / 1261.71 | 6030.01 / 10557.31 | 1180.11 / 1256.30 | 495.72 / 564.59 |
+| rerank | 0.32 / 1.10 | 0.32 / 1.28 | 0.33 / 1.00 | 0.32 / 1.05 |
+| Peak RSS (MiB) | 58.94 | 58.84 | 59.34 | 60.33 |
+| serialization | 0.25 / 4.49 | 0.24 / 4.54 | 0.31 / 8.47 | 0.22 / 7.27 |
+| vector | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 |
+
+</details>
+
 
 ## Method
 
