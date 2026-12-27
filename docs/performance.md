@@ -1058,6 +1058,146 @@ both `SHOIN_ACCEL=0` and `SHOIN_ACCEL=1`. Running
 `scripts/eval_citation.py --suite <suite> --fingerprints` on all nine suites
 produced identical complete report fingerprints (301 answers).
 
+### Offline ask: fallback under concurrent load
+
+The non-native fallback used to enter Python from SQLite once per scored
+row. The ≤16-needle `LIKE` filter still helps selective queries, but cannot
+avoid those crossings for frequent matches. At ≥17 needles it was disabled
+entirely, even when very few rows could match. The Python fallback now
+reads up to 128 candidates per SQLite result, scores them outside SQLite
+with the same scorer, and keeps only the best IDs (score descending, ID
+ascending). For ≥17 needles it also uses a single first-character filter
+when the literals can safely form a SQLite `GLOB` character class. Rows
+that pass still require an exact score. Reads share a snapshot so a
+concurrent update cannot change the scored rows between pages or hydration.
+There is no schema change; the optional Rust path is unchanged.
+
+The earlier 1,185 → 1,486 ms fallback p95 regression did **not** reproduce:
+at eight clients the median of three run p95s was 3,649 ms before the
+original change and 1,823 ms at `2b52a6f` after it. Concurrent timings
+varied substantially. In a separate eight-worker control without HTTP,
+replacing only the scorer with a constant callback (so the SQLite/Python
+crossings remain) dropped frequent-term p95 from 2,793 to 1,847 ms and
+42-needle p95 from 6,561 to 5,869 ms. Disabling only the `LIKE` filter
+made a selective seven-needle query slower (58 → 6,227 ms p95); it also
+made a dense eight-needle query slower (3,806 → 7,966 ms). These controls
+show that scoring work and per-row dispatch matter, but do not isolate
+GIL wait time or attribute the previous one-off regression to `LIKE`.
+
+On macOS arm64, with 50,000 chunks, no LLM, embeddings, or accelerator:
+three separately seeded runs per version and client count, 84 HTTP
+samples per run. Each cell is the median of the three run p50s / p95s
+(ms); the baseline is `2b52a6f`.
+
+| Stage | 1 client: before → after | 8 clients: before → after |
+|---|---:|---:|
+| Expansion | 0.48 / 1.91 → 0.47 / 1.91 | 0.57 / 2.07 → 0.54 / 2.10 |
+| FTS | 8.18 / 23.72 → 7.86 / 23.43 | 16.17 / 62.82 → 16.51 / 164.32 |
+| **BM25 fallback** | **85.97 / 200.03 → 95.41 / 383.53** | **284.35 / 1823.21 → 137.33 / 655.86** |
+| Vector (disabled) | 0 / 0 → 0 / 0 | 0 / 0 → 0 / 0 |
+| Fusion / source weights | 0.09 / 0.12 → 0.09 / 0.12 | 0.34 / 8.21 → 0.40 / 5.86 |
+| Rerank | 0.35 / 1.31 → 0.36 / 1.36 | 0.35 / 1.10 → 0.36 / 0.97 |
+| MMR / facet selection | 0.22 / 0.35 → 0.23 / 0.36 | 0.21 / 0.25 → 0.22 / 0.34 |
+| Context | 0.32 / 0.86 → 0.32 / 0.86 | 0.68 / 3.50 → 0.91 / 7.14 |
+| Degraded citation report | 3.68 / 9.29 → 3.66 / 9.30 | 3.20 / 7.82 → 3.16 / 9.48 |
+| Full post-answer citation report | 0.94 / 1.62 → 0.97 / 1.62 | 0.97 / 23.22 → 0.97 / 10.32 |
+| Serialization | 0.13 / 0.27 → 0.13 / 0.26 | 0.52 / 8.29 → 0.47 / 11.23 |
+| HTTP saved-question JSON | 64.53 / 234.31 → 64.09 / 288.73 | 1241.94 / 2411.86 → 611.06 / 1093.38 |
+| HTTP streamed ask | 165.18 / 218.47 → 242.41 / 401.78 | 1573.50 / 2837.45 → 987.70 / 1641.32 |
+| **HTTP combined** | **99.03 / 231.44 → 110.02 / 399.75** | **1495.62 / 2471.57 → 962.40 / 1485.64** |
+
+Run `PYTHONPATH=. SHOIN_ACCEL=0 python scripts/benchmark_ask.py --clients
+<1|8> --repeats 6` three times per condition. For the targeted sets use
+`--query-set frequent` or `--query-set wide` with `--repeats 8`.
+The wide set uses two fixture questions with 42 and 55 raw fallback
+needles; retrieval expands them before dispatch.
+
+Targeted sets, one run per condition (32 HTTP samples; p50 / p95, ms):
+
+| Query set / stage | 1 client: before → after | 8 clients: before → after |
+|---|---:|---:|
+| Frequent short terms / fallback | 45.10 / 58.58 → 58.18 / 75.52 | 520.48 / 2649.75 → 114.71 / 370.86 |
+| Frequent short terms / HTTP | 63.28 / 82.20 → 75.83 / 94.38 | 1113.25 / 2988.17 → 444.52 / 782.71 |
+| Wide / fallback | 120.65 / 158.42 → 252.16 / 301.40 | 700.66 / 2794.22 → 325.99 / 568.32 |
+| Wide / HTTP | 131.19 / 181.60 → 264.67 / 312.47 | 2723.49 / 3809.02 → 1220.47 / 1604.75 |
+
+The initial always-batched implementation had higher single-client tail
+latency in this workload. See the follow-up below for the current policy.
+The bounded Python pages introduce conversion work, and the first-character
+filter may still admit most rows if the needle initials are frequent.
+These are synthetic, partly overlapping runs on one host, not production
+latencies or a controlled measurement of scheduling overhead. No native
+latency, embedding latency, ingest, or peak RSS was measured.
+
+Ordered retrieval hits and scores matched on all five fixture sets
+(121 queries) independently with and without the built Rust extension.
+Complete citation reports matched on nine suites (301 answers).
+`benchmark_ask.py --query-set <set> --fingerprints` also matched whole
+history-free ask results (answer, hits, report) on all three sets.
+
+#### Follow-up: keep the single-user path fast
+
+The two wide questions reached the batched scorer and its first-character
+`GLOB` filter in the initial implementation. Keeping the same 128 rows per
+page but disabling only that filter reduced single-client wide fallback
+p50/p95 from **240.08 / 288.77 to 111.93 / 151.25 ms**. With the filter
+still off, raising the page size to 2,048 gave **111.79 / 156.48 ms**.
+Thus the speculative character-class scan was the main measured cost on
+these wide queries, not SQLite round trips at 128 rows. This control did
+not measure the filter's selectivity on other notebooks.
+
+The non-native path now allows at most one fallback at a time to use the
+same in-SQL scorer as `main`. With no overlapping fallback, this avoids
+both the wide-query `GLOB` and page serialization. If the scorer is
+already in use, the next fallback does not wait: it uses bounded batch
+scoring, retaining the previous optimization for concurrent work.
+The scorer slot is process-local, and native dispatch remains unchanged.
+
+Re-measured against `main` (`2b52a6f`) using the same 50k-chunk driver
+and alternating which version ran first. Runs were sequential. Each cell
+is the median of three run p50s / p95s (ms):
+
+| Mixed query stage | 1 client: main → adaptive | 8 clients: main → adaptive |
+|---|---:|---:|
+| Expansion | 0.35 / 1.35 → 0.35 / 1.32 | 0.43 / 1.53 → 0.44 / 1.80 |
+| FTS | 5.60 / 17.76 → 5.62 / 19.62 | 14.56 / 63.16 → 14.70 / 110.39 |
+| **BM25 fallback** | **65.98 / 152.63 → 65.43 / 153.74** | **279.52 / 1466.79 → 123.30 / 753.81** |
+| Vector (disabled) | 0 / 0 → 0 / 0 | 0 / 0 → 0 / 0 |
+| Fusion / source weights | 0.08 / 0.10 → 0.08 / 0.11 | 0.40 / 6.70 → 0.42 / 7.83 |
+| Rerank | 0.27 / 1.01 → 0.26 / 1.06 | 0.26 / 0.92 → 0.28 / 0.71 |
+| MMR / facet selection | 0.16 / 0.25 → 0.16 / 0.25 | 0.16 / 0.23 → 0.17 / 0.24 |
+| Context | 0.24 / 0.65 → 0.25 / 0.64 | 0.48 / 2.51 → 0.63 / 4.37 |
+| Degraded citation report | 2.72 / 7.15 → 2.70 / 6.69 | 2.62 / 5.67 → 2.72 / 6.27 |
+| Full post-answer citation report | 0.70 / 1.18 → 0.68 / 1.23 | 0.68 / 16.30 → 0.70 / 10.05 |
+| Serialization | 0.08 / 0.21 → 0.09 / 0.18 | 0.38 / 6.90 → 0.47 / 8.83 |
+| HTTP saved-question JSON | 48.49 / 175.25 → 47.08 / 179.01 | 1076.37 / 2023.70 → 435.16 / 947.95 |
+| HTTP streamed ask | 124.04 / 170.90 → 122.65 / 165.18 | 1522.41 / 2158.71 → 836.65 / 1348.09 |
+| **HTTP combined** | **77.91 / 174.19 → 75.68 / 175.99** | **1164.70 / 2111.89 → 689.92 / 1238.14** |
+
+At one client, baseline mixed HTTP p95 ranged from 173.54 to 183.54 ms,
+and fallback p95 from 152.01 to 159.39 ms. Both adaptive medians are
+within baseline run-to-run variation.
+
+Targeted sets were also run three times per version and client count
+(32 HTTP samples per run):
+
+| Targeted query stage | 1 client: main → adaptive | 8 clients: main → adaptive |
+|---|---:|---:|
+| Frequent short terms / fallback | 45.70 / 56.08 → 43.96 / 56.70 | 206.39 / 2405.94 → 95.17 / 680.56 |
+| Frequent short terms / HTTP | 62.41 / 75.20 → 61.43 / 75.96 | 834.07 / 2910.60 → 382.06 / 957.51 |
+| Wide / fallback | 118.20 / 154.57 → 118.13 / 153.56 | 478.76 / 2841.19 → 330.87 / 614.92 |
+| Wide / HTTP | 128.45 / 178.12 → 128.83 / 176.15 | 1972.85 / 3821.47 → 1121.29 / 1630.22 |
+
+The mixed HTTP p95 retains a 41% improvement at eight clients. At that
+load, FTS p95 rose even though the FTS code is unchanged; stage wall times
+include thread scheduling and are not independent. The first-character
+filter still runs on the batched path, so concurrent costs can depend on
+the corpus. The experiment does not measure native performance or RSS.
+
+All five retrieval and nine citation fingerprints still matched
+`main`. Retrieval and all three ask fingerprints also matched with the
+batched path forced and the native accelerator disabled.
+
 ## Method
 
 - **Paths measured**: startup (`import shoin.cli`), ingest

@@ -8884,14 +8884,8 @@ class TestSearch(unittest.TestCase):
             )
 
     def test_retrieval_sql_has_deterministic_tiebreak(self) -> None:
-        """Both retrieval ORDER BYs must carry an explicit tie-break. A plain
-        `ORDER BY score` leaves equal-key order unspecified in SQLite —
-        deterministic in practice but never contractual, and silently
-        arbitrary at every LIMIT boundary.
-
-        v0.2.747: the LIKE fallback's ORDER BY now sits outside its
-        MATERIALIZED CTE, so the tie-break reads `, id` — the same chunk
-        id, carried through the CTE under that alias."""
+        """SQLite rankings must break ties by ID. Batched hydration must
+        preserve the pool order tested by the multi-page ranking test."""
         import inspect
         import re
 
@@ -8902,6 +8896,7 @@ class TestSearch(unittest.TestCase):
         like_orders = re.findall(r'ORDER BY score DESC([^"]*)', src)
         self.assertEqual(like_orders, [", id LIMIT ?)"], like_orders)
         self.assertIn("ORDER BY ranked.score DESC, c.id", src)
+        self.assertIn("ORDER BY r.key", src)
 
     def test_rrf_fuse_bm25_only_scores_nonzero(self) -> None:
         """rrf_fuse() with empty vec_hits must return BM25 hits with RRF scores > 0."""
@@ -9695,7 +9690,7 @@ class TestSearch(unittest.TestCase):
             other = store.add_source(nb.id, "txt", "Other", "local", "other")
             store.add_chunks(other.id, ["ab ab ab"])
             scope = search._source_scope_params([source.id])
-            with patch.object(search, "_POOL_LIKE_MAX_NEEDLES", 4):
+            with patch.object(search, "_POOL_LIKE_MAX_NEEDLES", 0):
                 expected = search._like_pool_rows(store, nb.id, scope, needles, 5, "skip")
             scored: list[str] = []
 
@@ -9703,11 +9698,36 @@ class TestSearch(unittest.TestCase):
                 scored.append(text)
                 return _search_pool_score(text, context, encoded, weight)
 
-            store.conn.create_function("shoin_pool_score", 4, count_score, deterministic=True)
-            actual = search._like_pool_rows(store, nb.id, scope, needles, 5, "skip")
+            with (search._POOL_SQL_SCORER,
+                  patch.object(search, "_search_pool_score", side_effect=count_score)):
+                actual = search._like_pool_rows(store, nb.id, scope, needles, 5, "skip")
             self.assertEqual(actual, expected)
             self.assertEqual([r["id"] for r in actual], [ids[2], ids[0], ids[1], ids[6]])
             self.assertCountEqual(scored, ["AB ab", "body", "a_ a% a|", "É"])
+
+    def test_fallback_wide_pool_preserves_order_across_pages(self) -> None:
+        from shoin import search
+        from shoin.store import _search_pool_score
+
+        needles = ["ab", "避難", "a_", "ガス", *[f"needle{i}" for i in range(16)]]
+        with make_store() as store, patch.object(search.accel, "available", return_value=False):
+            nb = store.create_notebook("Manuals")
+            source = store.add_source(nb.id, "txt", "Glossary", "local", "sha")
+            ids = store.add_chunks(
+                source.id, ["避難"] * 2000 + ["ＡＢ ab", "body", "\0避難", "skip 避難", "絵"],
+                [""] * 2001 + ["ｶﾞｽ a_", "", "", ""],
+            )
+            args = (store, nb.id, search._source_scope_params([source.id]), needles, 5, "skip")
+            expected = search._like_pool_rows(*args)
+            with search._POOL_SQL_SCORER, store.read_snapshot(), patch.object(
+                search, "_search_pool_score", wraps=_search_pool_score,
+            ) as scorer:
+                rows = search._like_pool_rows(*args)
+                self.assertTrue(store.conn.in_transaction)
+            self.assertEqual(rows, expected)
+            self.assertEqual([r["id"] for r in rows], [ids[2001], ids[2000], *ids[:1998]])
+            self.assertEqual(rows[1]["text"], "ＡＢ ab")
+            self.assertEqual(scorer.call_count, 2002)
 
     def test_fallback_like_wildcards_escaped(self) -> None:
         """Underscore in a needle is a literal, not a SQL LIKE wildcard.
@@ -23043,7 +23063,7 @@ _DYNAMIC_COMPILE_CATALOG = {
     # +21 by the v0.2.747 LIKE-score CTE comment block in bm25_search;
     # +72 by v0.2.750 (imports +2, the LIKE pool's move into
     # _like_pool_rows/_like_pool_accel below bm25_search).
-    "search.py:1191",
+    "search.py:1256",
     # +1: _CJK_RUN_RE — rf-string over the _CJK_WORD_NEG_CLASS constant
     # character class (v0.2.650 suggestion oracle; shifted to 1935 by
     # the v0.2.662 synonym-table block, to 1965 by the v0.2.742 mmr
@@ -23052,7 +23072,7 @@ _DYNAMIC_COMPILE_CATALOG = {
     # by the v0.2.745 import block + bigram-LRU cache block, to 2040
     # by the v0.2.747 LIKE-score CTE comment block, to 2191 by
     # v0.2.750 (the shifts above plus _vector_search_accel).
-    "search.py:2182",
+    "search.py:2247",
     "store.py:635",  # Escaped single-character class for the fallback pool.
 }
 _ERROR_CODE_CATALOG = {
@@ -28365,7 +28385,8 @@ class TestResidualGuards(unittest.TestCase):
             "qa.py": ["threading.Lock", "time.monotonic", "time.monotonic"],
             # v0.2.745: the bigram-LRU check-and-evict is serialized — same
             # bounded-cache pattern as qa.py's _QUERY_VEC_LOCK.
-            "search.py": ["threading.Lock"],
+            # The fallback scorer slot is nonblocking; contention uses batches.
+            "search.py": ["threading.Lock", "threading.Lock"],
             # v0.2.691: the in-flight request cap — a bounded semaphore is
             # the concurrency primitive, not a new thread source.
             "server.py": [
@@ -29152,7 +29173,7 @@ class TestResidualGuards(unittest.TestCase):
             # by the v0.2.747 LIKE-score CTE comment block.
             # The vector scan uses nullcontext for an existing snapshot;
             # the single shared projection also moves the _CJK_RUN_RE site.
-            "search.py": [79, 2182],
+            "search.py": [79, 2247],
             "store.py": [635],
         }
         shoin_dir = Path(__file__).resolve().parent.parent / "shoin"

@@ -1,6 +1,7 @@
 """Profile offline ask requests and citation checks on a synthetic 50k notebook."""
 
 import argparse
+import hashlib
 import http.client
 import json
 import sqlite3
@@ -9,6 +10,7 @@ from collections import defaultdict
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+from dataclasses import asdict
 from functools import wraps
 from pathlib import Path
 from statistics import median, quantiles
@@ -58,7 +60,7 @@ class Connection(sqlite3.Connection):
         return execute(sql, parameters)
 
 
-def seed(db: Path, chunks: int) -> list[tuple[str, int]]:
+def seed(db: Path, chunks: int, query_set: str = "mixed") -> list[tuple[str, int]]:
     fixtures = DOCS / "retrieval-fixtures"
     mix = [(".", 0), ("crosslingual", 0), ("crosslingual", 8), ("compound", 0),
            ("heldout", 8)]
@@ -66,6 +68,10 @@ def seed(db: Path, chunks: int) -> list[tuple[str, int]]:
         json.loads((fixtures / path / "cases.json").read_text(encoding="utf-8"))[i][1]
         for path, i in mix
     ] + ["免疫", "equipment"]
+    if query_set == "frequent":
+        questions = ["免疫", "避難"]
+    elif query_set == "wide":
+        questions = questions[3:5]
     with Store(db) as store:
         nb = store.create_notebook("Offline ask benchmark")
         count = 0
@@ -191,12 +197,25 @@ def main() -> None:
     parser.add_argument("--chunks", type=int, default=50_000)
     parser.add_argument("--clients", type=int, default=1)
     parser.add_argument("--repeats", type=int, default=4)
+    parser.add_argument("--query-set", choices=("mixed", "frequent", "wide"), default="mixed")
+    parser.add_argument("--fingerprints", action="store_true", help="hash serial, history-free asks")
     args = parser.parse_args()
     if min(args.chunks, args.clients, args.repeats) < 1:
         parser.error("chunks, clients and repeats must be positive")
     with TemporaryDirectory() as tmp:
         db = Path(tmp) / "ask.db"
-        run(db, seed(db, args.chunks), args.clients, args.repeats)
+        questions = seed(db, args.chunks, args.query_set)
+        if args.fingerprints:
+            digest = hashlib.sha256()
+            with Store(db) as store:
+                for question, _ in questions:
+                    answer = qa.ask(store, _NoEmbed(), 1, question, persist=False, use_history=False)
+                    digest.update(json.dumps(
+                        asdict(answer), ensure_ascii=False, sort_keys=True,
+                    ).encode())
+            print(f"ask {args.query_set} SHA256: {digest.hexdigest()}")
+        else:
+            run(db, questions, args.clients, args.repeats)
 
 
 if __name__ == "__main__":
