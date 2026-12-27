@@ -2295,6 +2295,33 @@ _DEGEN_SENT_MIN = 10
 _DEGEN_REPEAT = 3
 _DEGEN_SNIP = 40
 _DEGEN_SPAN_RE = re.compile(rf"(.{{{_DEGEN_SPAN_MIN},}}?)\1{{{_DEGEN_REPEAT - 1},}}")
+_DEGEN_FAST_SCAN_MIN = 512
+
+
+def _consecutive_repeats(line: str) -> Iterator[str]:
+    """Match the leftmost shortest span, consuming its whole consecutive run."""
+    size = len(line)
+    start = 0
+    limit = size - _DEGEN_SPAN_MIN * _DEGEN_REPEAT
+    while start <= limit:
+        prefix = line[start:start + _DEGEN_SPAN_MIN]
+        last = start + (size - start) // _DEGEN_REPEAT
+        end = last + _DEGEN_SPAN_MIN
+        second = line.find(prefix, start + _DEGEN_SPAN_MIN, end)
+        while second != -1:
+            period = second - start
+            third = second + period
+            if line.startswith(prefix, third):
+                span = line[start:second]
+                if line.startswith(span, second) and line.startswith(span, third):
+                    yield span
+                    start = third + period
+                    while line.startswith(span, start):
+                        start += period
+                    break
+            second = line.find(prefix, second + 1, end)
+        else:
+            start += 1
 
 
 def degenerate_spans(text: str, *, history: str = "") -> list[str]:
@@ -2336,8 +2363,11 @@ def degenerate_spans(text: str, *, history: str = "") -> list[str]:
     for s, c in counts.items():
         if c >= _DEGEN_REPEAT:
             out.add(s[:_DEGEN_SNIP])
-    for m in _DEGEN_SPAN_RE.finditer(low):
-        out.add(m.group(1)[:_DEGEN_SNIP])
+    if len(low) < _DEGEN_FAST_SCAN_MIN:
+        out.update(m.group(1)[:_DEGEN_SNIP] for m in _DEGEN_SPAN_RE.finditer(low))
+    else:
+        for line in low.split("\n"):
+            out.update(span[:_DEGEN_SNIP] for span in _consecutive_repeats(line))
     return sorted(out)
 
 
