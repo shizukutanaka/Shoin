@@ -23449,6 +23449,7 @@ _EXCEPT_CATALOG = {
     # it is also the *only* broad catch the accelerator gets.
     "accel.py": 1,
     "ingest.py": 4,
+    "ocr.py": 1,  # Unfinished pool jobs retry on the serial OCR path.
     # v0.2.724: -2 — _h_ask_sse's build_context guard and its repair-persist
     # swallow folded into the pre-headers snapshot; failures now ride
     # _dispatch's JSON envelope like every other handler.
@@ -27352,6 +27353,7 @@ class TestResidualGuards(unittest.TestCase):
             "ocr.py": [
                 "FileNotFoundError", "subprocess.TimeoutExpired",
                 "(OSError,subprocess.CalledProcessError)", "OSError", "OSError", "OCRError",
+                "Exception",
             ],
             "encryption.py": [
                 "FileNotFoundError", "ImportError", "(EOFError,getpass.GetPassWarning)",
@@ -27671,7 +27673,7 @@ class TestResidualGuards(unittest.TestCase):
             # byte-faithful Latin-1 text rather than inventing another
             # decoding policy (wave 279).
             # ingest.py +1: a CSV parse failure preserves the original text.
-            "config.py": 9, "evaluate.py": 1, "export.py": 1, "ingest.py": 5,
+            "config.py": 9, "evaluate.py": 1, "export.py": 1, "ingest.py": 5, "ocr.py": 1,
             # llm.py +1: malformed redirect URL authority/port syntax means
             # "no safely comparable origin" — the conservative credential
             # verdict, while urllib's normal request validation remains the
@@ -28801,7 +28803,7 @@ class TestResidualGuards(unittest.TestCase):
             # fields) — monotonic durations, not clock reads.
             "pipeline.py": ["time.monotonic", "time.monotonic"],
             "ingest.py": ["threading.Lock"],  # Admit at most one PDF pool per process.
-            "ocr.py": ["time.monotonic", "time.monotonic"],  # OCR deadline and time remaining.
+            "ocr.py": ["time.monotonic"] * 3,  # Deadline, time remaining, completion.
             "qa.py": ["threading.Lock", "time.monotonic", "time.monotonic"],
             # v0.2.745: the bigram-LRU check-and-evict is serialized — same
             # bounded-cache pattern as qa.py's _QUERY_VEC_LOCK.
@@ -29276,7 +29278,7 @@ class TestResidualGuards(unittest.TestCase):
         capability_dotted = {"http.client"}
         baseline = {
             "audio.py": ["http.client", "subprocess"],  # fixed loopback VOICEVOX / local Piper
-            "ocr.py": ["subprocess"],
+            "ocr.py": ["concurrent.futures", "subprocess"],
             "ingest.py": ["concurrent.futures", "http.client", "multiprocessing", "socket", "ssl"],
             "llm.py": ["http.client"],
         }

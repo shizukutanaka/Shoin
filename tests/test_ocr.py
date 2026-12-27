@@ -6,8 +6,10 @@ import unittest
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event, local
 from unittest.mock import patch
 
+from shoin import ingest, ocr
 from shoin.ingest import IngestError, extract_file, pdf_to_text
 from shoin.pipeline import index_source
 from shoin.search import retrieve
@@ -21,6 +23,8 @@ JAPANESE_TEXT = "予備電源は中央倉庫です。"
 def fake_ocr(command: list[str], *, stdout: int, **options: object) -> None:
     assert options["check"] and 0 < float(str(options["timeout"])) <= 15
     assert options["stdin"] == subprocess.DEVNULL and not options.get("shell")
+    env = options["env"]
+    assert isinstance(env, dict) and env["OMP_THREAD_LIMIT"] == "1"
     if command[1] == "--list-langs":
         os.write(stdout, b"List of available languages (2):\neng\njpn\n")
     elif command[0] == "pdftoppm":
@@ -191,6 +195,84 @@ class TestOCR(unittest.TestCase):
                 with self.assertRaises(IngestError) as raised:
                     extract_file(file)
                 self.assertEqual(raised.exception.code, "INGEST_OCR_TIMEOUT")
+
+    def test_parallel_ocr_keeps_input_order(self) -> None:
+        second_page = Event()
+
+        def page_text(_binary: str, _source: Path, page: int, _deadline: float) -> str:
+            if page == 2:
+                second_page.set()
+            if page == 4:
+                self.assertTrue(second_page.wait(5))
+            return str(page)
+
+        with (
+            patch("shoin.ocr.os.cpu_count", return_value=5),
+            patch("shoin.ocr.subprocess.run", side_effect=fake_ocr),
+            patch("shoin.ocr._scan_page", side_effect=page_text),
+            patch("shoin.ocr.ThreadPoolExecutor", wraps=ocr.ThreadPoolExecutor) as pool,
+        ):
+            result = ocr.scan(b"pdf", "pdf", pages=[4, 2, 3, 1])
+        pool.assert_called_once_with(max_workers=2)
+        self.assertEqual(list(result.items()), [(4, "4"), (2, "2"), (3, "3"), (1, "1")])
+
+    def test_parallel_ocr_keeps_pages_completed_before_shared_deadline(self) -> None:
+        clock = local()
+
+        def page_text(_binary: str, _source: Path, page: int, deadline: float) -> str:
+            self.assertEqual(deadline, 60)
+            clock.now = 61 if page == 3 else 1
+            if page == 1:
+                raise ocr.OCRError("INGEST_OCR_TIMEOUT", "timeout")
+            return str(page)
+
+        with (
+            patch("shoin.ocr.os.cpu_count", return_value=32),
+            patch("shoin.ocr.subprocess.run", side_effect=fake_ocr),
+            patch("shoin.ocr.time") as timer,
+            patch("shoin.ocr._scan_page", side_effect=page_text),
+            patch("shoin.ingest._pdf_pages", return_value=(
+                [(page, "") for page in range(1, 5)], 0, [],
+            )),
+            patch("shoin.ocr.ThreadPoolExecutor", wraps=ocr.ThreadPoolExecutor) as pool,
+        ):
+            timer.monotonic.side_effect = lambda: getattr(clock, "now", 0)
+            self.assertEqual(
+                ingest._ocr_sections(b"pdf", "pdf"),
+                ((("Page 2 (OCR)", "2"), ("Page 4 (OCR)", "4")), 2),
+            )
+        pool.assert_called_once_with(max_workers=4)
+
+    def test_ocr_uses_serial_for_small_jobs_or_unavailable_pool(self) -> None:
+        for cpus, pages, starts in ((12, [1, 2, 3], False), (3, [1, 2, 3, 4], False),
+                                    (4, [1, 2, 3, 4], True)):
+            with (
+                self.subTest(cpus=cpus, pages=pages),
+                patch("shoin.ocr.os.cpu_count", return_value=cpus),
+                patch("shoin.ocr.subprocess.run", side_effect=fake_ocr),
+                patch("shoin.ocr.ThreadPoolExecutor", side_effect=RuntimeError("pool")) as pool,
+            ):
+                self.assertEqual(list(ocr.scan(b"pdf", "pdf", pages=pages)), pages)
+                self.assertEqual(pool.called, starts)
+
+    def test_worker_failure_retries_only_that_page_with_the_original_deadline(self) -> None:
+        calls: list[tuple[int, float]] = []
+
+        def page_text(_binary: str, _source: Path, page: int, deadline: float) -> str:
+            calls.append((page, deadline))
+            if page == 1 and calls.count((page, deadline)) == 1:
+                raise RuntimeError("worker")
+            return str(page)
+
+        with (
+            patch("shoin.ocr.os.cpu_count", return_value=4),
+            patch("shoin.ocr.subprocess.run", side_effect=fake_ocr),
+            patch("shoin.ocr._scan_page", side_effect=page_text),
+        ):
+            result = ocr.scan(b"pdf", "pdf", pages=[1, 2, 3, 4])
+        self.assertEqual(list(result.items()), [(1, "1"), (2, "2"), (3, "3"), (4, "4")])
+        self.assertCountEqual([page for page, _ in calls], [1, 1, 2, 3, 4])
+        self.assertEqual(len({deadline for _, deadline in calls}), 1)
 
     def test_oversized_image_rejected_before_ocr(self) -> None:
         with TemporaryDirectory() as temp, patch("shoin.ocr.subprocess.run") as run:
