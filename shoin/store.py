@@ -47,29 +47,43 @@ from .config import (
 )
 
 _T = TypeVar("_T")
+_QUEUED_CHUNK_WRITE_MIN = 128
 
 
 class _WriterQueue:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._queue: deque[threading.Event] = deque()
+        self._short_writes: set[threading.Event] = set()
 
     @contextlib.contextmanager
-    def slot(self) -> Iterator[None]:
+    def slot(self, *, bulk: bool) -> Iterator[None]:
         ticket = threading.Event()
         with self._lock:
-            self._queue.append(ticket)
-            if len(self._queue) == 1:
-                ticket.set()
+            if bulk:
+                self._queue.append(ticket)
+                if len(self._queue) == 1:
+                    ticket.set()
+            else:
+                self._short_writes.add(ticket)
         try:
-            ticket.wait()
+            if bulk:
+                ticket.wait()
+                with self._lock:
+                    pending = tuple(self._short_writes)
+                for done in pending:
+                    done.wait()
             yield
         finally:
             with self._lock:
-                first = self._queue[0] is ticket
-                self._queue.remove(ticket)
-                if first and self._queue:
-                    self._queue[0].set()
+                if bulk:
+                    first = self._queue[0] is ticket
+                    self._queue.remove(ticket)
+                    if first and self._queue:
+                        self._queue[0].set()
+                else:
+                    self._short_writes.remove(ticket)
+                    ticket.set()
 
 
 _WRITER_QUEUES: WeakValueDictionary[tuple[int, int], _WriterQueue] = WeakValueDictionary()
@@ -1184,9 +1198,10 @@ class Store:
         self.close()
 
     @contextlib.contextmanager
-    def _write_transaction(self) -> Iterator[None]:
-        """Admit in-process writers FIFO, keeping SQLite's cross-process lock."""
-        with self._writer_queue.slot(), self.conn:
+    def _write_transaction(self, chunk_count: int = 0) -> Iterator[None]:
+        """Queue bulk chunk mutations without queuing short SQLite transactions."""
+        admission = self._writer_queue.slot(bulk=chunk_count >= _QUEUED_CHUNK_WRITE_MIN)
+        with admission, self.conn:
             self.conn.execute("BEGIN IMMEDIATE")
             yield
 
@@ -2940,8 +2955,9 @@ class Store:
         if contexts is not None:
             for ctx in contexts:
                 _utf8(ctx, "chunk context")
+        chunk_count = len(texts)
         try:
-            with self._write_transaction():
+            with self._write_transaction(chunk_count):
                 # BEGIN IMMEDIATE (v0.2.709): the chunk-cap probe must see
                 # the same commit point the inserts land on — pipeline's
                 # pre-check read an unlocked count, so two concurrent
@@ -2953,12 +2969,11 @@ class Store:
                 # reused, steering the cap count and the touch to the
                 # wrong notebook.
                 src = self.get_source(source_id)  # raises SOURCE_NOT_FOUND if missing
-                nb_chunks = self.counts(src.notebook_id)["chunks"]
-                here = self.count_chunks_for_source(source_id)
-                if nb_chunks - here + len(texts) > MAX_CHUNKS_PER_NOTEBOOK:
+                existing = self._count_notebook_chunks(src.notebook_id, excluding=source_id)
+                if existing + chunk_count > MAX_CHUNKS_PER_NOTEBOOK:
                     raise StoreError(
                         "INGEST_NOTEBOOK_FULL",
-                        f"notebook chunk limit exceeded: {nb_chunks - here} existing"
+                        f"notebook chunk limit exceeded: {existing} existing"
                         f" (excl. this source) + {len(texts)} new"
                         f" > {MAX_CHUNKS_PER_NOTEBOOK}",
                     )
@@ -3143,9 +3158,10 @@ class Store:
         if contexts is not None:
             for ctx in contexts:
                 _utf8(ctx, "chunk context")
+        chunk_count = len(texts)
         ids: list[int] = []
         try:
-            with self._write_transaction():
+            with self._write_transaction(chunk_count):
                 # BEGIN IMMEDIATE (v0.2.709): the cap probe must see the
                 # same commit point the inserts land on — pipeline's
                 # pre-check read an unlocked count, so two concurrent
@@ -3157,8 +3173,8 @@ class Store:
                 # touch at a notebook the probe never saw while the
                 # INSERT lands on the recycled row.
                 src = self.get_source(source_id)  # raises SOURCE_NOT_FOUND if missing
-                existing = self.counts(src.notebook_id)["chunks"]
-                if existing + len(texts) > MAX_CHUNKS_PER_NOTEBOOK:
+                existing = self._count_notebook_chunks(src.notebook_id)
+                if existing + chunk_count > MAX_CHUNKS_PER_NOTEBOOK:
                     raise StoreError(
                         "INGEST_NOTEBOOK_FULL",
                         f"notebook chunk limit exceeded: {existing} existing"
@@ -3902,6 +3918,14 @@ class Store:
             self.get_notebook(notebook_id)
             self.conn.execute("DELETE FROM messages WHERE notebook_id=?", (notebook_id,))
             self.touch_notebook(notebook_id)
+
+    def _count_notebook_chunks(self, notebook_id: int, *, excluding: int | None = None) -> int:
+        row = self.conn.execute(
+            "SELECT COALESCE(SUM((SELECT COUNT(*) FROM chunks WHERE source_id=s.id)), 0)"
+            " FROM sources s WHERE s.notebook_id=? AND s.id IS NOT ?",
+            (notebook_id, excluding),
+        ).fetchone()
+        return int(row[0])
 
     def counts(self, notebook_id: int) -> dict[str, int]:
         row = self.conn.execute(
