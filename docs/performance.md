@@ -739,6 +739,98 @@ estimates. Write tails were mixed, replacement shares one small source, and
 the driver exercised neither native acceleration nor real documents, larger
 writes, or model inference.
 
+### Concurrent large-source writes
+
+```sh
+SHOIN_ACCEL=0 python scripts/soak_server.py --clients 8 --chunks 33000 \
+  --large-source-chunks 2000 --requests 160
+SHOIN_ACCEL=0 python scripts/soak_server.py --clients 16 --chunks 49000 --requests 160
+```
+
+The large-source run starts with 41,000 chunks, including four 2,000-chunk
+Markdown sources. Four clients each upload one new 2,000-chunk source, then
+replace their own preseeded source 19 times with new content. Two other
+clients create and delete notes, and two search the notebook until the last
+large writer finishes. The search query (`generator`) uses FTS without the
+short-term fallback, so it does not reproduce the read bottleneck above.
+The small-source comparison repeats the 16-client mix above unchanged.
+All requests are loopback and use no LLM.
+
+An instrumented baseline run timed the wait for `BEGIN IMMEDIATE` separately
+from the time through commit. Note-add transactions took a median 0.43 ms
+after admission, but waited a median 106 ms and up to 1,793 ms to begin.
+Note deletion held the writer slot for at most 1.28 ms but waited up to
+1,049 ms. A source replacement held it for a median 125 ms, including a
+median 87 ms executing the chunk INSERTs and their FTS triggers, and 25 ms
+committing. The archive, live chunks, FTS changes and revision metadata
+have to commit together; breaking them into separate commits would expose
+inconsistent source and citation snapshots. A control skipped all HTTP
+searches but kept the concurrent writes: note creation and deletion still
+waited up to 1,687 ms and 2,364 ms for `BEGIN IMMEDIATE`, respectively.
+
+Initially each request competed independently for SQLite's one writer slot.
+With the busy handler retrying on separate connections, a short write could
+wait through multiple source transactions. FIFO for all these writes reduced
+some tails but forced even notes to wait behind the whole bulk backlog.
+The revised queue only admits chunk additions and replacements with at least
+128 incoming chunks, in arrival order per database file within one process.
+Other writes, including notes and one-chunk updates, contend directly for
+SQLite and can finish ahead of queued bulk work. To keep a short writer
+already waiting on SQLite from losing repeatedly to queued bulk work,
+the head bulk writer lets the short writes already in progress finish
+before it attempts to acquire the SQLite writer lock. It only waits for
+that snapshot, not for newly arriving short writes. Short writes can still
+wait for the active transaction. Extraction, embedding, and WAL snapshot
+reads do not join the queue.
+
+The in-transaction chunk-cap check now sums indexed per-source counts and
+skips the source being replaced, instead of counting distinct sources and
+scanning the replacement's old rows twice. The check still runs under the
+same write lock. The SQLite busy timeout, source/revision/FTS atomicity,
+note transaction boundaries and schema are unchanged.
+
+Both comparisons use the same driver and report the median of three
+per-run nearest-rank percentiles (macOS arm64, Python 3.11.18, SQLite
+3.53.1). Baseline is `9c6c512`; all-write FIFO is `aec693c`.
+
+| 8 clients, 2,000-chunk updates | Baseline p50/p95/p99 (ms) | All-write FIFO p50/p95/p99 (ms) | Bulk-only FIFO p50/p95/p99 (ms) |
+|---|---:|---:|---:|
+| Upload | 166.32 / 1912.17 / 1912.17 | 283.38 / 291.46 / 291.46 | 180.43 / 342.57 / 342.57 |
+| Re-extract | 205.40 / 1141.32 / 2571.75 | 495.93 / 762.79 / 768.93 | 528.16 / 752.58 / 805.77 |
+| Note add | 108.75 / 1577.36 / 1939.49 | 470.26 / 719.49 / 722.60 | 91.25 / 176.74 / 282.93 |
+| Note delete | 2.04 / 1652.19 / 2133.03 | 368.76 / 456.30 / 456.46 | 3.27 / 158.82 / 281.63 |
+| Search | 3.03 / 7.98 / 13.03 | 3.47 / 8.28 / 14.75 | 3.15 / 7.93 / 15.24 |
+
+The 8-client runs made 2,167 / 2,311 / 3,084 HTTP attempts, with median
+elapsed time 9.06 / 10.43 / 10.93 s, median peak RSS 53.56 / 57.66 /
+54.23 MiB, and maximum sampled Python thread count 20 / 21 / 20. Note
+and search clients run until the last bulk writer finishes, so request
+counts vary. The re-extract median rose even though its tail fell.
+There were only four upload observations per run; p95 and p99 are both
+the maximum.
+
+| 16 clients, one-chunk updates | Baseline p50/p95/p99 (ms) | All-write FIFO p50/p95/p99 (ms) | Bulk-only FIFO p50/p95/p99 (ms) |
+|---|---:|---:|---:|
+| Upload | 20.19 / 175.29 / 175.29 | 51.83 / 70.27 / 70.27 | 11.65 / 123.31 / 123.31 |
+| Re-extract | 11.57 / 95.37 / 95.37 | 20.43 / 108.40 / 108.40 | 11.50 / 88.58 / 88.58 |
+| Note add | 7.71 / 104.41 / 136.93 | 12.06 / 55.14 / 75.98 | 6.60 / 93.28 / 100.59 |
+| Note delete | 6.68 / 44.89 / 106.21 | 11.58 / 46.90 / 62.85 | 5.77 / 43.09 / 79.02 |
+| Search | 7317.57 / 9253.44 / 9463.31 | 7018.58 / 9398.01 / 9483.39 | 6873.45 / 8721.84 / 8921.11 |
+| Notebook JSON | 43.05 / 315.18 / 342.32 | 42.61 / 337.26 / 344.67 | 30.24 / 330.30 / 333.45 |
+| Saved-question ask | 5438.05 / 16509.53 / 16509.53 | 5351.60 / 16513.48 / 16513.48 | 5091.62 / 15393.05 / 15393.05 |
+| SSE ask | 3789.03 / 16581.70 / 16581.70 | 3233.81 / 17012.66 / 17012.66 | 4353.70 / 16447.88 / 16447.88 |
+
+Each 16-client version made 576 HTTP attempts. Median elapsed time was
+25.40 / 24.31 / 23.99 s, median peak RSS 99.97 / 99.83 / 100.11 MiB,
+and maximum sampled Python thread count 37 in all three. The revised
+small-write p50/p95/p99 values are all lower than baseline in this
+sample; some tails are higher than with all-write FIFO.
+
+Neither workload produced failed requests, HTTP 5xx responses, or logged
+SQLite busy/locked errors in any version. These single-process loopback
+runs use synthetic sources and small samples, not contention from other
+processes, production-scale load, native acceleration, or model inference.
+
 ## Large-notebook vector and hybrid retrieval
 
 At the same three scales, add deterministic dense 768-dimensional fake

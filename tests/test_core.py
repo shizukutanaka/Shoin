@@ -15,8 +15,11 @@ import sys
 import tempfile
 import threading
 import unittest
-from collections.abc import Callable
+from collections import deque
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from queue import SimpleQueue
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -53,7 +56,15 @@ from shoin.search import (
     term_variants,
     vector_search,
 )
-from shoin.store import MIGRATIONS, Store, StoreError, _retry_on_lock, pack_vector, unpack_vector
+from shoin.store import (
+    MIGRATIONS,
+    Store,
+    StoreError,
+    _retry_on_lock,
+    _WriterQueue,
+    pack_vector,
+    unpack_vector,
+)
 
 JA = "書院は知の書斎である。引用付きで文書と対話する。"
 EN = "Shoin is a local notebook. Citations are machine verified."
@@ -1850,22 +1861,21 @@ class TestStore(unittest.TestCase):
             s.add_chunks(src.id, ["a", "b"])
             s2.conn.execute("PRAGMA busy_timeout = 0")
             locked: list[bool] = []
-            orig = s.counts
+            orig = s._count_notebook_chunks
 
-            def counts_then_try_other(nb_id: int) -> dict[str, int]:
-                got = orig(nb_id)
-                if not locked:
-                    try:
-                        s2.conn.execute("BEGIN IMMEDIATE")
-                        locked.append(False)
-                        s2.conn.execute("ROLLBACK")
-                    except sqlite3.OperationalError:
-                        locked.append(True)
+            def count_then_try_other(nb_id: int, *, excluding: int | None = None) -> int:
+                got = orig(nb_id, excluding=excluding)
+                try:
+                    s2.conn.execute("BEGIN IMMEDIATE")
+                    locked.append(False)
+                    s2.conn.execute("ROLLBACK")
+                except sqlite3.OperationalError:
+                    locked.append(True)
                 return got
 
             with patch("shoin.store.MAX_CHUNKS_PER_NOTEBOOK", 4):
                 # The cap probe runs while the write lock is held.
-                s.counts = counts_then_try_other  # type: ignore[method-assign]
+                s._count_notebook_chunks = count_then_try_other  # type: ignore[method-assign]
                 s.add_chunks(src.id, ["x", "y"])
                 self.assertEqual(locked, [True])
                 # Sink-side cap: the second commit sees the post-first
@@ -1887,6 +1897,95 @@ class TestStore(unittest.TestCase):
                     [c.text for c in s.chunks_for_source(src.id)],
                     ["1", "2", "3", "4"],
                 )
+                self.assertEqual(locked, [True, True, True])
+
+    def test_note_writes_bypass_bulk_chunk_queue_and_reads_survive_rollback(self) -> None:
+        arrivals: SimpleQueue[None] = SimpleQueue()
+        starts: list[str] = []
+
+        class ObservedTickets(deque[threading.Event]):
+            def append(self, ticket: threading.Event) -> None:
+                super().append(ticket)
+                arrivals.put(None)
+
+        with (
+            tempfile.TemporaryDirectory() as td,
+            Store(Path(td) / "shared.db") as s,
+            Store(Path(td) / "shared.db") as read_store,
+        ):
+            nb = s.create_notebook("Shared")
+            src = s.add_source(nb.id, "txt", "Manual", "local", "sha")
+            s.add_chunks(src.id, ["original generator"])
+
+            def write(kind: str) -> None:
+                with Store(Path(td) / "shared.db") as other:
+                    other.conn.set_trace_callback(
+                        lambda sql: starts.append(kind) if sql == "BEGIN IMMEDIATE" else None,
+                    )
+                    if kind == "note":
+                        note_id = other.add_note(nb.id, "Inspection", "")
+                        other.delete_note(note_id)
+                    else:
+                        other.replace_chunks_for_source(
+                            src.id, ["updated generator"] + ["fixture"] * 199,
+                        )
+
+            with patch.object(s._writer_queue, "_queue", ObservedTickets()), \
+                    ThreadPoolExecutor(max_workers=2) as pool:
+                with s._writer_queue.slot(bulk=True):
+                    arrivals.get(timeout=5)
+                    source = pool.submit(write, "source")
+                    arrivals.get(timeout=5)
+                    with self.assertRaisesRegex(RuntimeError, "roll back"):
+                        with s._write_transaction():
+                            s.conn.execute("UPDATE chunks SET text='uncommitted'")
+                            self.assertFalse(starts)
+                            with read_store.read_snapshot():
+                                self.assertEqual(
+                                    [
+                                        h.text
+                                        for h in bm25_search(read_store, nb.id, "generator", 8)
+                                    ],
+                                    ["original generator"],
+                                )
+                            raise RuntimeError("roll back")
+                    note = pool.submit(write, "note")
+                    note.result(timeout=5)
+                    self.assertEqual(starts, ["note", "note"])
+                source.result(timeout=5)
+            self.assertEqual(starts, ["note", "note", "source"])
+            self.assertEqual(
+                [hit.text for hit in bm25_search(s, nb.id, "generator", 8)], ["updated generator"],
+            )
+            self.assertEqual(
+                s.conn.execute("SELECT text FROM source_history WHERE source_id=?", (src.id,))
+                .fetchone()[0],
+                "original generator",
+            )
+            self.assertIsNone(s.conn.execute("SELECT title FROM notes").fetchone())
+
+    def test_bulk_writer_yields_to_already_pending_short_writes(self) -> None:
+        queue = _WriterQueue()
+        snapshot = threading.Event()
+        entered = threading.Event()
+
+        class ObservedShortWrites(set[threading.Event]):
+            def __iter__(self) -> Iterator[threading.Event]:
+                snapshot.set()
+                return super().__iter__()
+
+        def bulk() -> None:
+            with queue.slot(bulk=True):
+                entered.set()
+
+        with patch.object(queue, "_short_writes", ObservedShortWrites()), \
+                ThreadPoolExecutor(max_workers=1) as pool:
+            with queue.slot(bulk=False):
+                future = pool.submit(bulk)
+                self.assertTrue(snapshot.wait(timeout=5))
+                self.assertFalse(entered.is_set())
+            future.result(timeout=5)
+        self.assertTrue(entered.is_set())
 
     def test_update_source_sha256_collision_raises_source_already_exists(self) -> None:
         """update_source_sha256 must raise SOURCE_ALREADY_EXISTS when the new hash
@@ -22884,7 +22983,7 @@ _DYNAMIC_COMPILE_CATALOG = {
     # by the v0.2.747 LIKE-score CTE comment block, to 2191 by
     # v0.2.750 (the shifts above plus _vector_search_accel).
     "search.py:2135",
-    "store.py:544",  # Escaped single-character class for the fallback pool.
+    "store.py:598",  # Escaped single-character class for the fallback pool.
 }
 _ERROR_CODE_CATALOG = {
     # store.py raises (StoreError)
@@ -24464,7 +24563,7 @@ class TestResidualGuards(unittest.TestCase):
         self.assertGreaterEqual(len(verb.findall(store_text)), 10)
 
     def test_write_statements_run_inside_conn_transactions(self) -> None:
-        """Multi-statement writes must live inside `with self.conn:`.
+        """Multi-statement writes must live inside a connection transaction.
 
         sqlite3 legacy isolation opens ONE implicit transaction per
         connection — `with conn:` only commits/rolls back, it does not
@@ -24535,7 +24634,7 @@ class TestResidualGuards(unittest.TestCase):
                 continue
             if with_indent is not None and indent <= with_indent:
                 with_indent = None
-            if re.fullmatch(r"with\s+self\.conn\s*:\s*", stripped):
+            if re.fullmatch(r"with\s+self\.(?:conn|_write_transaction\([^)]*\))\s*:", stripped):
                 with_indent = indent
                 continue
             if ".execute" not in line:
@@ -24559,7 +24658,7 @@ class TestResidualGuards(unittest.TestCase):
         self.assertEqual(
             problems,
             [],
-            f"bare write-executes outside `with self.conn:` reopen the "
+            f"bare write-executes outside a connection transaction reopen the "
             f"pending-write leak class: {problems}",
         )
         # Floor: allowlisted single-statement writes exist — non-vacuous.
@@ -24574,11 +24673,11 @@ class TestResidualGuards(unittest.TestCase):
         bare write-executes by design — their docstrings make the CALLER
         own the transaction. The C250 pin checks the callees' statements
         against the allowlist, but cannot see whether every call site
-        actually sits inside `with self.conn:` — a new caller that forgets
+        actually sits inside a connection transaction — a new caller that forgets
         the with silently reopens the pending-write leak class even
         though every individual scan still passes. Pin the call-site
         side of the contract: every call must be covered by an enclosing
-        `with self.conn:`, except `_set_embedding_pair`'s documented
+        connection transaction, except `_set_embedding_pair`'s documented
         `commit=False` branch inside `set_embedding` (whose only caller,
         `_embed_chunks`, owns the batch transaction).
         """
@@ -24618,7 +24717,7 @@ class TestResidualGuards(unittest.TestCase):
                 continue
             if with_indent is not None and indent <= with_indent:
                 with_indent = None
-            if re.fullmatch(r"with\s+self\.conn\s*:\s*", stripped):
+            if re.fullmatch(r"with\s+self\.(?:conn|_write_transaction\([^)]*\))\s*:", stripped):
                 with_indent = indent
                 continue
             for hit in call.finditer(line):
@@ -24648,7 +24747,7 @@ class TestResidualGuards(unittest.TestCase):
             problems,
             [],
             f"callee-transacted helper call sites must sit inside "
-            f"`with self.conn:`: {problems}",
+            f"a connection transaction: {problems}",
         )
         # Floors: the contract is exercised — touch sites are numerous.
         self.assertGreaterEqual(
@@ -24673,12 +24772,13 @@ class TestResidualGuards(unittest.TestCase):
         are the callee-transacted helpers), but nothing stops a future
         refactor from invoking e.g. `self.add_note(...)` mid-transaction.
         Pin the invariant: no `self.<with-owning-method>(` call may appear
-        inside `with self.conn:` coverage.
+        inside connection transaction coverage.
         """
         root = Path(__file__).resolve().parent.parent / "shoin"
         lines = (root / "store.py").read_text(encoding="utf-8").splitlines()
         method = ""
         in_sig = False  # multi-line signatures close at `) -> T:` (indent 4)
+        transaction_block = re.compile(r"with\s+self\.(?:conn|_write_transaction\([^)]*\))\s*:")
         method_has_with: dict[str, bool] = {}
         for line in lines:
             stripped = line.lstrip()
@@ -24699,7 +24799,7 @@ class TestResidualGuards(unittest.TestCase):
             if indent <= 4:
                 method = ""
                 continue
-            if method and re.fullmatch(r"with\s+self\.conn\s*:\s*", stripped):
+            if method and transaction_block.fullmatch(stripped):
                 method_has_with[method] = True
         withers = set(method_has_with)
         self.assertGreaterEqual(
@@ -24736,7 +24836,7 @@ class TestResidualGuards(unittest.TestCase):
                 continue
             if with_indent is not None and indent <= with_indent:
                 with_indent = None
-            if re.fullmatch(r"with\s+self\.conn\s*:\s*", stripped):
+            if transaction_block.fullmatch(stripped):
                 with_indent = indent
                 continue
             if with_indent is None:
@@ -24751,7 +24851,7 @@ class TestResidualGuards(unittest.TestCase):
                     covered_callee_calls += 1
                 elif name in withers:
                     problems.append(
-                        f"{method}:{i} calls self.{name} inside `with self.conn:`"
+                        f"{method}:{i} calls self.{name} inside a connection transaction"
                     )
         self.assertEqual(
             problems,
@@ -28184,7 +28284,10 @@ class TestResidualGuards(unittest.TestCase):
             "cli.py": ["time.sleep"],  # foreground folder-watch polling
             # v0.2.639: geometric backoff between _post retries.
             "llm.py": ["time.sleep"],
-            "store.py": ["datetime.now", "time.sleep"],
+            # FIFO admission: one registry lock, one lock per queue, one event per waiter.
+            "store.py": [
+                "datetime.now", "threading.Event", "threading.Lock", "threading.Lock", "time.sleep",
+            ],
             # v0.2.652: index_source/ask latency spans (structured-log ms
             # fields) — monotonic durations, not clock reads.
             "pipeline.py": ["time.monotonic", "time.monotonic"],
@@ -28980,7 +29083,7 @@ class TestResidualGuards(unittest.TestCase):
             # The vector scan uses nullcontext for an existing snapshot;
             # the single shared projection also moves the _CJK_RUN_RE site.
             "search.py": [79, 2135],
-            "store.py": [544],
+            "store.py": [598],
         }
         shoin_dir = Path(__file__).resolve().parent.parent / "shoin"
         actual: dict[str, list[int]] = {}
@@ -29031,7 +29134,7 @@ class TestResidualGuards(unittest.TestCase):
         # +21 by the v0.2.747 LIKE-score CTE comment block (1108 -> 1129);
         # +72 by v0.2.750 (imports + the LIKE-pool helper move, 1129 -> 1201).
         self.assertEqual(
-            escaped_interps, ["store.py:544"],
+            escaped_interps, ["store.py:598"],
             "only the fallback pool's escaped character class interpolates runtime values",
         )
         self.assertEqual(

@@ -16,14 +16,17 @@ import operator
 import os
 import re
 import sqlite3
+import threading
 import time
 import unicodedata
+from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, TypedDict, TypeVar
+from weakref import WeakValueDictionary
 
 from .chunk import _MAX_CONTEXT_CHARS
 from .config import (
@@ -44,6 +47,57 @@ from .config import (
 )
 
 _T = TypeVar("_T")
+_QUEUED_CHUNK_WRITE_MIN = 128
+
+
+class _WriterQueue:
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._queue: deque[threading.Event] = deque()
+        self._short_writes: set[threading.Event] = set()
+
+    @contextlib.contextmanager
+    def slot(self, *, bulk: bool) -> Iterator[None]:
+        ticket = threading.Event()
+        with self._lock:
+            if bulk:
+                self._queue.append(ticket)
+                if len(self._queue) == 1:
+                    ticket.set()
+            else:
+                self._short_writes.add(ticket)
+        try:
+            if bulk:
+                ticket.wait()
+                with self._lock:
+                    pending = tuple(self._short_writes)
+                for done in pending:
+                    done.wait()
+            yield
+        finally:
+            with self._lock:
+                if bulk:
+                    first = self._queue[0] is ticket
+                    self._queue.remove(ticket)
+                    if first and self._queue:
+                        self._queue[0].set()
+                else:
+                    self._short_writes.remove(ticket)
+                    ticket.set()
+
+
+_WRITER_QUEUES: WeakValueDictionary[tuple[int, int], _WriterQueue] = WeakValueDictionary()
+_WRITER_QUEUES_LOCK = threading.Lock()
+
+
+def _writer_queue_for(fd: int) -> _WriterQueue:
+    stat = os.fstat(fd)
+    key = (stat.st_dev, stat.st_ino)
+    with _WRITER_QUEUES_LOCK:
+        queue = _WRITER_QUEUES.get(key)
+        if queue is None:
+            queue = _WRITER_QUEUES[key] = _WriterQueue()
+        return queue
 
 # The studio-output kind vocabulary. Defined here — not in studio.py — so the
 # store's own write guard can check it without a circular import; studio.py
@@ -1085,7 +1139,12 @@ class Store:
             # documents and chat history, and would otherwise sit umask-readable
             # (644) to other users on a shared system until the chmod below.
             fd = os.open(db_file, os.O_CREAT | os.O_WRONLY, 0o600)
-            os.close(fd)
+            try:
+                self._writer_queue = _writer_queue_for(fd)
+            finally:
+                os.close(fd)
+        else:
+            self._writer_queue = _WriterQueue()
         self.conn = sqlite3.connect(str(path))
         if path == ":memory:":
             self.conn.execute("PRAGMA temp_store = MEMORY")
@@ -1137,6 +1196,14 @@ class Store:
 
     def __exit__(self, *exc: object) -> None:
         self.close()
+
+    @contextlib.contextmanager
+    def _write_transaction(self, chunk_count: int = 0) -> Iterator[None]:
+        """Queue bulk chunk mutations without queuing short SQLite transactions."""
+        admission = self._writer_queue.slot(bulk=chunk_count >= _QUEUED_CHUNK_WRITE_MIN)
+        with admission, self.conn:
+            self.conn.execute("BEGIN IMMEDIATE")
+            yield
 
     @contextlib.contextmanager
     def read_snapshot(self) -> Iterator[None]:
@@ -2531,13 +2598,12 @@ class Store:
             # pending for a later commit on this connection to publish (the
             # caller sees an error yet the source appears). Same leak class
             # as the v0.2.417-418 add_studio_output fixes.
-            with self.conn:
+            with self._write_transaction():
                 # BEGIN IMMEDIATE (v0.2.731): the parent probe AND the dedupe
                 # probe must see the same commit point the INSERT lands on —
                 # run at autocommit, they could see a notebook rowid later
                 # deleted and reused, inserting the source under a notebook
                 # the probe never saw.
-                self.conn.execute("BEGIN IMMEDIATE")
                 self.get_notebook(notebook_id)
                 dup = self.conn.execute(
                     "SELECT id FROM sources WHERE notebook_id=? AND sha256=?",
@@ -2729,11 +2795,10 @@ class Store:
         # delete_notebook — a deleted upload whose tmp origin is long
         # gone is unrecoverable without this record. Chunks ride in the
         # payload (base64 embeddings) and re-fire FTS triggers on restore.
-        with self.conn:
+        with self._write_transaction():
             # BEGIN IMMEDIATE (v0.2.683): same TOCTOU as delete_notebook —
             # the payload read must run under the write lock or a
             # concurrent refresh/commit is deleted unarchived.
-            self.conn.execute("BEGIN IMMEDIATE")
             src = self.get_source(source_id)  # raises SOURCE_NOT_FOUND if missing
             src_row = self.conn.execute(
                 "SELECT * FROM sources WHERE id=?", (source_id,)
@@ -2890,8 +2955,9 @@ class Store:
         if contexts is not None:
             for ctx in contexts:
                 _utf8(ctx, "chunk context")
+        chunk_count = len(texts)
         try:
-            with self.conn:
+            with self._write_transaction(chunk_count):
                 # BEGIN IMMEDIATE (v0.2.709): the chunk-cap probe must see
                 # the same commit point the inserts land on — pipeline's
                 # pre-check read an unlocked count, so two concurrent
@@ -2902,14 +2968,12 @@ class Store:
                 # pre-lock read could see a rowid later deleted and
                 # reused, steering the cap count and the touch to the
                 # wrong notebook.
-                self.conn.execute("BEGIN IMMEDIATE")
                 src = self.get_source(source_id)  # raises SOURCE_NOT_FOUND if missing
-                nb_chunks = self.counts(src.notebook_id)["chunks"]
-                here = self.count_chunks_for_source(source_id)
-                if nb_chunks - here + len(texts) > MAX_CHUNKS_PER_NOTEBOOK:
+                existing = self._count_notebook_chunks(src.notebook_id, excluding=source_id)
+                if existing + chunk_count > MAX_CHUNKS_PER_NOTEBOOK:
                     raise StoreError(
                         "INGEST_NOTEBOOK_FULL",
-                        f"notebook chunk limit exceeded: {nb_chunks - here} existing"
+                        f"notebook chunk limit exceeded: {existing} existing"
                         f" (excl. this source) + {len(texts)} new"
                         f" > {MAX_CHUNKS_PER_NOTEBOOK}",
                     )
@@ -3094,9 +3158,10 @@ class Store:
         if contexts is not None:
             for ctx in contexts:
                 _utf8(ctx, "chunk context")
+        chunk_count = len(texts)
         ids: list[int] = []
         try:
-            with self.conn:
+            with self._write_transaction(chunk_count):
                 # BEGIN IMMEDIATE (v0.2.709): the cap probe must see the
                 # same commit point the inserts land on — pipeline's
                 # pre-check read an unlocked count, so two concurrent
@@ -3107,10 +3172,9 @@ class Store:
                 # deleted and reused, steering the cap count and the
                 # touch at a notebook the probe never saw while the
                 # INSERT lands on the recycled row.
-                self.conn.execute("BEGIN IMMEDIATE")
                 src = self.get_source(source_id)  # raises SOURCE_NOT_FOUND if missing
-                existing = self.counts(src.notebook_id)["chunks"]
-                if existing + len(texts) > MAX_CHUNKS_PER_NOTEBOOK:
+                existing = self._count_notebook_chunks(src.notebook_id)
+                if existing + chunk_count > MAX_CHUNKS_PER_NOTEBOOK:
                     raise StoreError(
                         "INGEST_NOTEBOOK_FULL",
                         f"notebook chunk limit exceeded: {existing} existing"
@@ -3570,12 +3634,11 @@ class Store:
         try:
             # Atomic INSERT+touch — same pending-leak guard as add_source
             # (v0.2.419): a failed touch must not leave the new note pending.
-            with self.conn:
+            with self._write_transaction():
                 # BEGIN IMMEDIATE (v0.2.731): the parent probe must see the
                 # same commit point the INSERT lands on — at autocommit it
                 # could see a notebook rowid later deleted and reused,
                 # persisting the note under a notebook the probe never saw.
-                self.conn.execute("BEGIN IMMEDIATE")
                 self.get_notebook(notebook_id)  # raises NOTEBOOK_NOT_FOUND if missing
                 cur = self.conn.execute(
                     _INSERT_NOTE,
@@ -3599,8 +3662,7 @@ class Store:
 
     def update_note(self, note_id: int, title: str, body: str) -> None:
         title = self._validate_note(title, body)
-        with self.conn:
-            self.conn.execute("BEGIN IMMEDIATE")
+        with self._write_transaction():
             row = self.conn.execute(
                 "SELECT notebook_id FROM notes WHERE id=?", (note_id,),
             ).fetchone()
@@ -3645,11 +3707,10 @@ class Store:
     def delete_note(self, note_id: int) -> None:
         # Undo-log trash (v0.2.667): a user-typed note is unrecoverable
         # text — same archive-then-delete contract as notebook/source.
-        with self.conn:
+        with self._write_transaction():
             # BEGIN IMMEDIATE (v0.2.683): the row SELECT must run under
             # the write lock — an update committed between read and
             # delete used to be archived stale and removed fresh.
-            self.conn.execute("BEGIN IMMEDIATE")
             row = self.get_note(note_id)
             # Same parent-identity capture as delete_source (v0.2.689).
             nb_row = self.conn.execute(
@@ -3762,12 +3823,11 @@ class Store:
         try:
             # Atomic INSERT+touch — same pending-leak guard as add_source
             # (v0.2.419): a failed touch must not leave the new message pending.
-            with self.conn:
+            with self._write_transaction():
                 # BEGIN IMMEDIATE (v0.2.731): the parent probe must see the
                 # same commit point the INSERT lands on — at autocommit it
                 # could see a notebook rowid later deleted and reused,
                 # persisting the turn under a notebook the probe never saw.
-                self.conn.execute("BEGIN IMMEDIATE")
                 self.get_notebook(notebook_id)  # raises NOTEBOOK_NOT_FOUND if missing
                 cur = self.conn.execute(
                     _INSERT_MESSAGE,
@@ -3858,6 +3918,14 @@ class Store:
             self.get_notebook(notebook_id)
             self.conn.execute("DELETE FROM messages WHERE notebook_id=?", (notebook_id,))
             self.touch_notebook(notebook_id)
+
+    def _count_notebook_chunks(self, notebook_id: int, *, excluding: int | None = None) -> int:
+        row = self.conn.execute(
+            "SELECT COALESCE(SUM((SELECT COUNT(*) FROM chunks WHERE source_id=s.id)), 0)"
+            " FROM sources s WHERE s.notebook_id=? AND s.id IS NOT ?",
+            (notebook_id, excluding),
+        ).fetchone()
+        return int(row[0])
 
     def counts(self, notebook_id: int) -> dict[str, int]:
         row = self.conn.execute(
@@ -4065,7 +4133,7 @@ class Store:
         if not deltas:
             return
         try:
-            with self.conn:
+            with self._write_transaction():
                 for name, delta in deltas.items():
                     self.conn.execute(
                         "INSERT INTO settings(key, value) VALUES(?, ?) "
