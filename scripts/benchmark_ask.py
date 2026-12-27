@@ -203,11 +203,9 @@ def run(
             handler_cls, "generation_lock",
             TimedLock(handler_cls.generation_lock, "generation_wait"),
         ))
-        hybrid_lock = getattr(qa, "_HYBRID_RETRIEVAL", None)
-        if hybrid_lock is not None:
-            stack.enter_context(patch.object(
-                qa, "_HYBRID_RETRIEVAL", TimedLock(hybrid_lock, "hybrid_wait"),
-            ))
+        stack.enter_context(patch.object(
+            search, "_VECTOR_SCORER", TimedLock(search._VECTOR_SCORER, "vector_wait"),
+        ))
         port = httpd.server_address[1]
         thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.05})
         thread.start()
@@ -228,7 +226,7 @@ def run(
     for stage in stages:
         samples[stage] = [result.get(stage, 0.0) for result in stage_results]
     for name, parts in (
-        ("vector", ("vector_other", "vector_rank", "vector_hydrate")),
+        ("vector", ("vector_other", "vector_wait", "vector_rank", "vector_hydrate")),
         ("fallback", ("fallback_other", "fallback_native", "fallback_sql", "fallback_batch")),
     ):
         samples[name] = [sum(result.get(part, 0.0) for part in parts) for result in stage_results]

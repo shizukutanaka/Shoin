@@ -927,10 +927,11 @@ def bm25_search(
             for r in rows
         ]
     rows = _like_pool_rows(store, notebook_id, scope_params, needles, k, exclusion)
+    folded_needles = tuple(n.casefold() for n in needles)
     like_hits: list[Hit] = []
     for r in rows:
         text = str(r["text"])
-        score = _needle_score(text, str(r["context"] or ""), needles)
+        score = _needle_score(text, str(r["context"] or ""), folded_needles)
         if score > 0:
             like_hits.append(
                 Hit(r["id"], r["source_id"], text, 0.0, bm25=score,
@@ -945,7 +946,7 @@ def bm25_search(
         # dominate even when the FTS5 hit matches more query terms.
         fts_ids = {h.chunk_id for h in fts_hits}
         for h in fts_hits:
-            h.bm25 += _needle_score(h.text, h.context, needles)
+            h.bm25 += _needle_score(h.text, h.context, folded_needles)
         fts_hits.extend(h for h in like_hits if h.chunk_id not in fts_ids)
         # Re-sort the combined list after extending with LIKE-only hits.  The
         # previous sort ran before the extend, leaving LIKE-only hits appended
@@ -1145,7 +1146,7 @@ def _batched_pool_rows(
 _CTX_BM25_WEIGHT = 2.0
 
 
-def _needle_score(text: str, context: str, needles: list[str]) -> float:
+def _needle_score(text: str, context: str, folded_needles: tuple[str, ...]) -> float:
     """Count LIKE-fallback needle occurrences across a chunk's text and context.
 
     The breadcrumb answers a binary question — "does this section's heading
@@ -1162,14 +1163,11 @@ def _needle_score(text: str, context: str, needles: list[str]) -> float:
     uniformly and never reorders chunks within it.
     """
     low_text = normalize_search(text).casefold()
+    count = sum(map(low_text.count, folded_needles))
+    if not context:
+        return float(count)
     low_ctx = normalize_search(context).casefold()
-    return float(
-        sum(
-            low_text.count(n.casefold())
-            + (_CTX_BM25_WEIGHT if n.casefold() in low_ctx else 0.0)
-            for n in needles
-        )
-    )
+    return count + _CTX_BM25_WEIGHT * sum(n in low_ctx for n in folded_needles)
 
 
 def _negative_pattern(negs: list[str]) -> re.Pattern[str] | None:

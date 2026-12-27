@@ -1747,45 +1747,45 @@ measures a synthetic workload on one host, not learned semantic embeddings,
 real inference, cold disks, or concurrent writes. With repeated questions
 the query-embedding stage mostly measures cache hits.
 
-### Offline hybrid ask: admit retrieval before the vector queue
+### Offline ask: avoid repeated fallback scoring work
 
-In the 50,000-chunk, 384-dimensional mixed workload with eight clients
-and Rust enabled, a baseline request spent a median 638 ms waiting for
-the server's generation lock and 189 ms in the vector stage (58 ms inside
-ranking). FTS and LIKE fallback took 69 and 100 ms respectively, versus
-under 1 ms for vector hydration or context assembly, 3 ms for citation
-verification of the degraded answer, and 5 ms for the rest of dispatch.
-These are per-stage medians, not additive; they describe different
-requests. The sampled server serializes saved-question runs under the
-generation lock, and SSE asks acquire that lock for generation after
-retrieval. The shared wait is present even when the benchmark's offline
-backend reports that no LLM is available.
+The mixed workload below uses the seven questions from
+`scripts/benchmark_ask.py`, a 50,000-chunk notebook and either no
+embeddings or deterministic 384-dimensional embeddings. A separate
+single-client `cProfile` pass warmed the questions and profiled three
+passes of history-free, non-persisted `qa.ask` with Rust enabled. Times
+below are cumulative profile milliseconds divided by 21 asks.
+Rows nest and are not additive; cProfile's overhead is not included
+in the HTTP timings.
 
-A control that narrowed the generation lock to only the model call
-removed that wait, but moved contention into the SQLite retrieval
-stages. In that control, Rust-on eight-client BM25-only HTTP p95 rose
-from 632 to 1,847 ms, and the ungated hybrid retrieval also got slower.
-We retain the generation lock as originally scoped. The prepared hybrid
-retrieval path now admits one whole retrieval at a time, before FTS,
-fallback and vector can contend with one another. It does not hold the
-new lock for embedding or query rewrites, context assembly, generation,
-or citation verification, and requests with no query vectors bypass it.
-The existing vector scan lock still protects direct vector callers.
-This means hybrid requests in different notebooks also wait for their
-turn; it does not cache embeddings, map database files, or change the
-SQLite snapshot, ranking, or score arithmetic.
+| Profiled function or stage | Hybrid before → after | BM25-only before → after |
+|---|---:|---:|
+| Whole ask | 151.81 → 140.15 | 70.72 → 56.69 |
+| BM25 including FTS and fallback | 81.20 → 67.80 | 63.81 → 49.45 |
+| SQL candidate scorer (`_search_pool_score`) | 12.66 → 6.62 | 12.62 → 6.54 |
+| Final fallback rescoring (`_needle_score`) | 11.97 → 1.74 | 12.09 → 1.77 |
+| Vector rank (includes SQL cursor iteration) | 60.71 → 61.59 | — |
+| Vector hit hydration | 0.14 → 0.15 | — |
+| FTS query construction | 0.32 → 0.34 | 0.34 → 0.34 |
+| Rerank | 0.99 → 1.09 | 0.73 → 0.77 |
+| MMR | 1.68 → 1.79 | 0.36 → 0.36 |
+| Context assembly | 0.44 → 0.48 | 0.43 → 0.48 |
+| Citation report | 5.19 → 5.64 | 3.97 → 4.13 |
 
-For the Python fallback, a direct control over 50,000 materialized
-384-float BLOBs took 254 ms with the original array and rounded-product
-sum, 281 ms with `memoryview.cast("f")`, 327 ms with an intermediate
-list, and 357 ms with `struct.unpack`. Those alternatives agreed
-exactly. Python 3.12's `math.sumprod` over a memoryview took 145 ms
-but differed on 20,986 of the 50,000 dot products: it accumulates
-products with more precision instead of summing individually rounded
-products. Division by the norms does not reliably erase the difference:
-one three-dimensional control gave scores `0x1.053c87719d9edp-3` and
-`0x1.053c87719d9efp-3` respectively. The Python scoring kernel is
-unchanged.
+The native vector row generator included the cost of pulling one
+million rows from SQLite in the profile. The largest shared Python
+work that remained in both profiles was scoring fallback matches.
+The final scorer now folds each needle once per query rather than
+twice per needle per candidate. It preserves duplicate folded matches,
+non-overlapping body counts, and the flat per-needle heading bonus.
+The candidate scorer skips heading work when there is no heading
+(including after SQLite's NUL truncation). The nonempty-heading scorer
+retains the same accumulation order. There is no new cache or
+admission queue. The generation lock and the vector scan lock are still
+timed separately.
+
+To run the HTTP benchmark, build the optional accelerator and execute
+the local driver:
 
 ```sh
 PYO3_PYTHON="$PWD/.venv/bin/python" rust/shoin-accel/build.sh
@@ -1794,48 +1794,43 @@ SHOIN_ACCEL=1 PYTHONPATH=. /usr/bin/time -l .venv/bin/python \
   --notebooks 2 --repeats 2
 ```
 
-Both notebooks reside in one database. Each trial warms the queries
-before timing 28 requests with one notebook or 56 with two; the driver
-alternates notebooks after each pair of JSON/SSE requests. For the
-comparison, each run took a fresh copy of a common seeded database.
-Peak RSS includes the benchmark driver and requests, not fixture
-generation. Use `--notebooks 1 --dimensions 0` for the BM25-only control
-and `SHOIN_ACCEL=0` to disable Rust. The driver uses fake offline
-embeddings and does not measure inference on a local model.
+Use one notebook and `--dimensions 0` for BM25-only, or
+`SHOIN_ACCEL=0` for the pure-Python path. The two-notebook trial has
+two 50,000-chunk notebooks in one database; requests alternate
+notebooks after each pair of endpoints. Recorded trials copied a common
+seeded database, performed a warm-up, then timed 28 requests with one
+notebook or 56 with two. Peak RSS includes the copy and benchmark
+driver but not fixture generation. No LLM inference is measured.
 
-Results on macOS arm64, Python 3.12 and SQLite 3.54.1, compared with
-`b91c3b7`. Each number is the median of three non-overlapping runs
-(2,016 measured requests across the matrix). Latencies are p50 / p95
-in ms; peak RSS is in MiB. The vector column excludes the new hybrid
-admission wait but includes any wait for the existing vector lock.
+HTTP latency and peak RSS below are medians of three runs per condition.
+The baseline is `b91c3b7`, with the same benchmark instrumentation and
+without the experimental hybrid admission queue.
 
-| Workload | Rust | HTTP before → after | Vector before → after | Peak RSS before → after |
-|---|---|---:|---:|---:|
-| 50k, 1 client | On | 133 / 162 → 137 / 168 | 49 / 53 → 52 / 57 | 51 → 51 |
-| 50k, 1 client | Off | 404 / 528 → 413 / 535 | 296 / 309 → 303 / 311 | 51 → 50 |
-| 50k, 8 clients | On | 953 / 1,454 → 1,022 / 1,260 | 146 / 482 → 49 / 53 | 76 → 55 |
-| 50k, 8 clients | Off | 3,516 / 4,443 → 3,311 / 4,079 | 587 / 1,997 → 301 / 317 | 79 → 55 |
-| 2 × 50k, 8 clients total | On | 1,397 / 1,859 → 1,379 / 1,910 | 162 / 526 → 65 / 69 | 82 → 56 |
-| 2 × 50k, 8 clients total | Off | 4,001 / 5,521 → 3,639 / 5,243 | 912 / 1,777 → 317 / 325 | 84 → 54 |
-| BM25 only, 1 client | On | 65 / 88 → 63 / 91 | — | 51 → 51 |
-| BM25 only, 1 client | Off | 86 / 198 → 86 / 199 | — | 50 → 50 |
-| BM25 only, 8 clients | On | 378 / 606 → 455 / 691 | — | 69 → 72 |
-| BM25 only, 8 clients | Off | 547 / 911 → 714 / 1,006 | — | 66 → 67 |
+| Workload | Clients | Rust | HTTP p50 / p95 before → after (ms) | Peak RSS before → after (MiB) |
+|---|---:|:---:|---:|---:|
+| Hybrid, one notebook | 1 | On | 137.74 / 168.45 → 135.85 / 159.72 | 50.98 → 51.17 |
+| Hybrid, one notebook | 1 | Off | 411.28 / 538.75 → 398.90 / 474.18 | 50.56 → 50.45 |
+| Hybrid, one notebook | 8 | On | 961.78 / 1469.77 → 1082.49 / 1627.56 | 76.42 → 78.05 |
+| Hybrid, one notebook | 8 | Off | 3544.23 / 4665.73 → 3726.89 / 4377.67 | 78.75 → 79.69 |
+| Hybrid, two notebooks | 8 | On | 1422.85 / 1957.75 → 1366.78 / 1971.25 | 82.91 → 82.72 |
+| Hybrid, two notebooks | 8 | Off | 3920.46 / 5476.33 → 3737.40 / 5440.72 | 84.12 → 84.00 |
+| BM25-only | 1 | On | 66.31 / 92.47 → 63.07 / 80.90 | 50.53 → 50.50 |
+| BM25-only | 1 | Off | 89.69 / 204.25 → 73.33 / 138.90 | 50.19 → 50.12 |
+| BM25-only | 8 | On | 366.63 / 607.66 → 368.13 / 609.20 | 69.28 → 68.84 |
+| BM25-only | 8 | Off | 548.63 / 906.74 → 413.95 / 842.26 | 66.03 → 66.34 |
 
-For the Rust-on one-notebook, eight-client workload, FTS p95 was
-389 → 43 ms and fallback p95 was 341 → 100 ms. Median generation-lock
-wait was 638 → 669 ms; the new hybrid queue added a median 176 ms.
-The end-to-end tail improvement comes from less time spent contending
-inside retrieval; it does not eliminate waiting. The one-notebook
-Rust-on median and two-notebook Rust-on p95 did not improve.
-Concurrent ingestion and the lifetime of queued read snapshots were
-not benchmarked.
-
-The BM25-only eight-client timings were noisier than the hybrid result.
-In a separate three-run comparison focused on BM25, HTTP went from
-480 / 670 to 460 / 701 ms with Rust and 549 / 924 to 556 / 930 ms
-without Rust. The large median increase in the table did not repeat.
-The new hybrid lock is not acquired on that path.
+The optimization helped single-client latency; it did not improve all
+eight-client results. In the one-notebook Rust-on hybrid runs, fallback
+p50/p95 was 93.34/331.84 → 86.75/400.03 ms, vector rank was
+55.22/259.81 → 58.52/337.77 ms, vector lock wait was
+31.19/330.40 → 50.44/314.18 ms, and generation lock wait was
+655.47/1101.86 → 634.55/1069.01 ms. These marginal stage percentiles
+are not additive. Individual Rust-on hybrid HTTP p95s at eight clients
+ranged from 1342–1528 ms before and 1505–1628 ms after. The change
+does not optimize vector scans, and the benchmark does not isolate a
+cause for that concurrent slowdown. The Python vector arithmetic is
+unchanged: a faster `math.sumprod` probe changed 20,986 of 50,000 dot
+products, with some differences surviving cosine normalization.
 
 ## Method
 

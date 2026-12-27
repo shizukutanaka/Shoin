@@ -9702,6 +9702,8 @@ class TestSearch(unittest.TestCase):
             ("Éé Ａ＿ ２０", "免疫"),
             ("aX aY", "aZ"),
             ("aa\x00aa猫", "免疫\x00猫"),
+            ("猫猫 AAAA", "\x00猫"),
+            ("猫猫 AAAA", ""),
             ("é", "É"),
             ("", ""),
         ]
@@ -9726,6 +9728,13 @@ class TestSearch(unittest.TestCase):
                     ).fetchone()[0]
                     with self.subTest(text=text, context=context, terms=terms):
                         self.assertEqual(actual, expected)
+
+    def test_fallback_final_score_preserves_casefold_multiplicity(self) -> None:
+        from shoin.search import _needle_score
+
+        terms = tuple(needle.casefold() for needle in ("Straße", "STRASSE", "猫", "ss"))
+        self.assertEqual(_needle_score("ＳＴＲＡＳＳＥ 猫猫", "", terms), 5.0)
+        self.assertEqual(_needle_score("ＳＴＲＡＳＳＥ 猫猫", "Straße 猫猫", terms), 13.0)
 
     def test_fallback_pool_normalizes_without_per_field_sql_callbacks(self) -> None:
         from shoin import search
@@ -10358,19 +10367,6 @@ class TestDebugAid(unittest.TestCase):
 
 
 class TestQA(unittest.TestCase):
-    def test_retrieve_prepared_only_queues_hybrid_queries(self) -> None:
-        from shoin import qa
-
-        with make_store() as store, patch.object(qa, "retrieve") as retrieve:
-            def record_lock(*args, **kwargs):
-                return qa._HYBRID_RETRIEVAL.locked()
-
-            retrieve.side_effect = record_lock
-            self.assertTrue(qa.retrieve_prepared(store, None, ["query"], [[1.0]]))
-            self.assertFalse(qa.retrieve_prepared(store, None, ["query"], [None]))
-
-        self.assertFalse(qa._HYBRID_RETRIEVAL.locked())
-
     def test_ask_flags_cited_count_that_only_matches_inside_another_count(self) -> None:
         from shoin.qa import ask
 
@@ -23150,7 +23146,7 @@ _DYNAMIC_COMPILE_CATALOG = {
     "citation.py:788", "citation.py:792", "citation.py:804",
     "citation.py:805", "citation.py:842", "citation.py:855",
     "citation.py:1451", "citation.py:1899", "citation.py:2240",
-    "qa.py:289",  # Escaped query spelling variants with fixed word boundaries.
+    "qa.py:288",  # Escaped query spelling variants with fixed word boundaries.
     # +2 by the v0.2.750 import block (accel / sqlite3).
     "search.py:79",
     # shifted +153 by the v0.2.662 synonym-table block (952 -> 1105);
@@ -23158,7 +23154,7 @@ _DYNAMIC_COMPILE_CATALOG = {
     # +21 by the v0.2.747 LIKE-score CTE comment block in bm25_search;
     # +72 by v0.2.750 (imports +2, the LIKE pool's move into
     # _like_pool_rows/_like_pool_accel below bm25_search).
-    "search.py:1224",
+    "search.py:1222",
     # +1: _CJK_RUN_RE — rf-string over the _CJK_WORD_NEG_CLASS constant
     # character class (v0.2.650 suggestion oracle; shifted to 1935 by
     # the v0.2.662 synonym-table block, to 1965 by the v0.2.742 mmr
@@ -23167,7 +23163,7 @@ _DYNAMIC_COMPILE_CATALOG = {
     # by the v0.2.745 import block + bigram-LRU cache block, to 2040
     # by the v0.2.747 LIKE-score CTE comment block, to 2191 by
     # v0.2.750 (the shifts above plus _vector_search_accel).
-    "search.py:2218",
+    "search.py:2216",
     "store.py:635",  # Escaped single-character class for the fallback pool.
 }
 _ERROR_CODE_CATALOG = {
@@ -28477,7 +28473,7 @@ class TestResidualGuards(unittest.TestCase):
             # fields) — monotonic durations, not clock reads.
             "pipeline.py": ["time.monotonic", "time.monotonic"],
             "ocr.py": ["time.monotonic", "time.monotonic"],  # OCR deadline and time remaining.
-            "qa.py": ["threading.Lock", "threading.Lock", "time.monotonic", "time.monotonic"],
+            "qa.py": ["threading.Lock", "time.monotonic", "time.monotonic"],
             # v0.2.745: the bigram-LRU check-and-evict is serialized — same
             # bounded-cache pattern as qa.py's _QUERY_VEC_LOCK.
             # The fallback scorer slot is nonblocking; contention uses batches.
@@ -29269,7 +29265,7 @@ class TestResidualGuards(unittest.TestCase):
             # by the v0.2.747 LIKE-score CTE comment block.
             # The vector scan uses nullcontext for an existing snapshot;
             # the single shared projection also moves the _CJK_RUN_RE site.
-            "search.py": [79, 2218],
+            "search.py": [79, 2216],
             "store.py": [635],
         }
         shoin_dir = Path(__file__).resolve().parent.parent / "shoin"

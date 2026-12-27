@@ -637,18 +637,21 @@ def _pool_needles(
 
 def _search_pool_score(text: str, context: str, encoded: str, context_weight: float) -> float:
     text = normalize_search(text)
-    context = normalize_search(context)
     # Match SQLite's ASCII-only LOWER/LIKE and its NUL-terminated LENGTH/LIKE.
     text = text.partition("\0")[0]
-    context = context.partition("\0")[0]
+    if context:
+        context = normalize_search(context).partition("\0")[0]
     body = text.encode().lower()
-    heading = context.encode().lower()
     direct, starts, groups = _pool_needles(encoded)
     needles: Iterable[bytes] = direct
     if starts is not None:
         present = set(starts.findall(text))
-        present.update(starts.findall(context))
+        if context:
+            present.update(starts.findall(context))
         needles = (*direct, *(n for start in present for n in groups[start]))
+    if not context:
+        return float(sum(map(body.count, needles)))
+    heading = context.encode().lower()
     score = 0.0
     for needle in needles:
         score += body.count(needle)
