@@ -10,6 +10,7 @@ import bisect
 import re
 import unicodedata
 from collections.abc import Iterator
+from functools import lru_cache
 
 from . import accel
 from .config import CHUNK_OVERLAP, CHUNK_TOKENS
@@ -367,31 +368,27 @@ def _sentence_parts(text: str) -> Iterator[str]:
 
 def _hard_split(block: str, limit: int) -> list[str]:
     """Split an oversize block by sentences, then by char windows as last resort."""
-    parts: list[str] = []
+    parts: list[tuple[str, int]] = []
     buf = ""
     buf_tokens = 0
+    sentence_tokens = lru_cache(maxsize=256)(estimate_tokens)
     for sent in _sentence_parts(block):
         if not sent:
             continue
-        # Track the running total instead of estimate_tokens(buf + sent): the
-        # latter rescans all of buf once per sentence — ~50µs × the block's
-        # sentence count, which is a measurable stall on newline-dense input
-        # (100k lines ≈ 5s). Additivity is exact for CJK; an ASCII word run
-        # split across the boundary can overestimate by ≤1 token, which errs
-        # toward splitting early — safe.
-        sent_tokens = estimate_tokens(sent)
+        # Sentence terminators are never ASCII word characters, so word runs
+        # do not cross sentence boundaries and the running count is exact.
+        sent_tokens = sentence_tokens(sent) if len(sent) <= 256 else estimate_tokens(sent)
         if buf and buf_tokens + sent_tokens > limit:
-            parts.append(buf)
+            parts.append((buf, buf_tokens))
             buf = sent
             buf_tokens = sent_tokens
         else:
             buf += sent
             buf_tokens += sent_tokens
     if buf:
-        parts.append(buf)
+        parts.append((buf, buf_tokens))
     out: list[str] = []
-    for p in parts:
-        tok = estimate_tokens(p)
+    for p, tok in parts:
         if tok > limit:
             # Character-window fallback for pathological unbroken text.
             out.extend(_window_split(p, limit))
@@ -552,9 +549,15 @@ def split_text_with_context(
     # ~16k of 36k calls on a 4.6MB Gutenberg text). Hard-split parts are
     # estimated once here, on the final stripped strings — the same values
     # the merge loop used to recompute — so chunk boundaries are unchanged.
+    prefix_size = max(8 * chunk_tokens, 256)
+
     def pieces() -> Iterator[tuple[str, str, int]]:
         for ctx, block in _context_blocks(text):
-            block_tokens = estimate_tokens(block)
+            # An oversized prefix proves the entire block needs splitting.
+            # Avoid tokenizing a whole large table before tokenizing its rows.
+            block_tokens = estimate_tokens(block[:prefix_size])
+            if len(block) > prefix_size and block_tokens <= chunk_tokens:
+                block_tokens = estimate_tokens(block)
             if block_tokens > chunk_tokens:
                 for part in _hard_split(block, chunk_tokens):
                     yield ctx, part, estimate_tokens(part)

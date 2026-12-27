@@ -4030,6 +4030,19 @@ class TestChunk(unittest.TestCase):
             self.assertTrue(p)
             self.assertLessEqual(estimate_tokens(p), 50 + 10)  # small slack
 
+    def test_hard_split_reuses_repeated_sentence_counts(self) -> None:
+        from shoin import chunk
+
+        sentence = "設備点検。"
+        with patch.object(chunk, "estimate_tokens", wraps=estimate_tokens) as estimate:
+            self.assertEqual(chunk._hard_split(sentence * 100, 9), [sentence] * 100)
+        estimate.assert_called_once_with(sentence)
+
+    def test_sparse_block_prefix_does_not_hide_tokens_at_end(self) -> None:
+        prefix = "~" * 1500
+        self.assertEqual(split_text(prefix + " A B C.", 3, 0), [prefix + " A B C."])
+        self.assertEqual(split_text(prefix + " A B C D.", 3, 0), [prefix + " A B C", "D."])
+
     def test_sentence_split_ascii_period_space(self) -> None:
         """_sentence_parts must split English sentences at period-space boundaries.
 
@@ -23405,7 +23418,7 @@ _EXCEPT_CATALOG = {
 }
 _DYNAMIC_COMPILE_CATALOG = {
     # +1 by the v0.2.750 accel import in chunk.py.
-    "chunk.py:214",
+    "chunk.py:215",
     "citation.py:677", "citation.py:678",
     "citation.py:788", "citation.py:792", "citation.py:804",
     "citation.py:805", "citation.py:842", "citation.py:855",
@@ -29520,7 +29533,7 @@ class TestResidualGuards(unittest.TestCase):
 
         baseline: dict[str, list[int]] = {
             # +1 by the v0.2.750 accel import in chunk.py (212 -> 213).
-            "chunk.py": [214],
+            "chunk.py": [215],
             "citation.py": [677, 678, 788, 792, 804, 805, 855, 1451, 1899, 2240],
             # +1: _CJK_RUN_RE interpolates _CJK_WORD_NEG_CLASS, a module
             # constant character class — same static-constant category as
