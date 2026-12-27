@@ -91,6 +91,7 @@ class TestSearchExclusions(unittest.TestCase):
                     self.assertIn(f"[S1] …{passage}", result.text)
                     self.assertNotIn("西門", result.text)
 
+            wide_query = "受付 " + " ".join(f"sentinel{i}" for i in range(16)) + " -旧版"
             with (
                 patch("shoin.search.accel.available", return_value=True),
                 patch(
@@ -98,6 +99,6 @@ class TestSearchExclusions(unittest.TestCase):
                     side_effect=lambda rows, *_: [row[0] for row in rows],
                 ) as native_pool,
             ):
-                hits = bm25_search(store, nb, "受付 -旧版", 1)
+                hits = bm25_search(store, nb, wide_query, 1)
                 native_pool.assert_called_once()
                 self.assertEqual([h.text for h in hits], [passage])

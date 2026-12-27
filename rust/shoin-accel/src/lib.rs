@@ -298,8 +298,10 @@ fn needle_pool(
         let text: String = item.get_item(1)?.extract()?;
         let context: String = item.get_item(2)?.extract()?;
         let mut lt = text.into_bytes();
+        lt.truncate(lt.iter().position(|&b| b == 0).unwrap_or(lt.len()));
         ascii_lower(&mut lt);
         let mut lc = context.into_bytes();
+        lc.truncate(lc.iter().position(|&b| b == 0).unwrap_or(lc.len()));
         ascii_lower(&mut lc);
         // Greedy non-overlapping count per needle — the count SQLite's
         // REPLACE-length arithmetic (and Python's str.count) computes.
