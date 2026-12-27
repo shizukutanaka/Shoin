@@ -963,6 +963,7 @@ _POOL_PREFILTER_MAX_NEEDLES = 4
 
 
 _POOL_LIKE_MAX_NEEDLES = 16
+_POOL_SQL_SCORER = threading.Lock()
 
 
 def _pool_candidates(
@@ -972,6 +973,7 @@ def _pool_candidates(
     exclusion: str | None,
     *,
     normalized: bool,
+    batched: bool = False,
 ) -> tuple[str, str, list[int | str | None]]:
     cte = ""
     source = "chunks_search" if normalized else "chunks"
@@ -1002,7 +1004,7 @@ def _pool_candidates(
             literal = needle.replace("|", "||").replace("%", "|%").replace("_", "|_")
             pattern = "%" + literal + "%"
             patterns.extend((pattern, pattern))
-    elif not normalized:
+    elif batched:
         initials = {needle[0] for needle in needles}
         initials |= {c.swapcase() for c in initials if c.isascii()}
         # A hit must contain a needle's first character. Bind a single class
@@ -1082,15 +1084,54 @@ def _like_pool_rows(
     """Candidate rows for bm25_search's LIKE fallback, best first.
 
     The Rust kernel is tried first (see _like_pool_accel); when absent,
-    disabled, or failed, stream bounded pages into the Python scorer.
+    disabled, or failed, use the SQL scorer unless it is already busy.
     """
     like_cap = max(k * 10, 2000)
     if accel.available():
         pooled = _like_pool_accel(store, notebook_id, scope_params, needles, like_cap, exclusion)
         if pooled is not None:
             return pooled
+    if _POOL_SQL_SCORER.acquire(blocking=False):
+        try:
+            return _sql_pool_rows(store, notebook_id, scope_params, needles, like_cap, exclusion)
+        finally:
+            _POOL_SQL_SCORER.release()
+    return _batched_pool_rows(store, notebook_id, scope_params, needles, like_cap, exclusion)
+
+
+def _sql_pool_rows(
+    store: Store,
+    notebook_id: int | None,
+    scope_params: list[str],
+    needles: list[str],
+    like_cap: int,
+    exclusion: str | None,
+) -> list[sqlite3.Row]:
     _, where, params = _pool_candidates(
         notebook_id, scope_params, needles, exclusion, normalized=False,
+    )
+    return store.conn.execute(
+        "".join(("WITH scored AS MATERIALIZED ("
+                 " SELECT n.id, shoin_pool_score(n.text, n.context, ?, ?) AS score", where, ")"
+                 ", ranked AS (SELECT id, score FROM scored WHERE score > 0"
+                 " ORDER BY score DESC, id LIMIT ?)"
+                 " SELECT c.id, c.source_id, c.text, c.context, c.seq"
+                 " FROM ranked JOIN chunks c ON c.id = ranked.id"
+                 " ORDER BY ranked.score DESC, c.id")),
+        [json.dumps(needles), _CTX_BM25_WEIGHT, *params, like_cap],
+    ).fetchall()
+
+
+def _batched_pool_rows(
+    store: Store,
+    notebook_id: int | None,
+    scope_params: list[str],
+    needles: list[str],
+    like_cap: int,
+    exclusion: str | None,
+) -> list[sqlite3.Row]:
+    _, where, params = _pool_candidates(
+        notebook_id, scope_params, needles, exclusion, normalized=False, batched=True,
     )
     query = "".join(("SELECT json_group_array(json_array(id, text, context))"
                      " FROM (SELECT n.id, n.text, n.context", where,
