@@ -592,6 +592,37 @@ context, fake embeddings, and retrieved citation excerpts and provenance.
 This is an equivalence check on synthetic sources, not a real-world
 retrieval-accuracy or OCR benchmark.
 
+### Large text PDFs: process-parallel extraction
+
+For unencrypted PDFs of at least 1,000 pages, up to four local worker
+processes open a private temporary copy and extract contiguous ranges.
+Shoin merges them in page order before applying the existing page
+cleanup and OCR-selection rules. Only one pool runs per Shoin process;
+smaller or encrypted PDFs, pool failures, and ranges exceeding 4 Mi
+characters use the serial extractor.
+
+On a 12-logical-CPU macOS machine with Python 3.12 and pypdf 4.3.1,
+three alternating runs per case gave the following medians. These are
+synthetic text PDFs, with Rust, embeddings, and LLM inference disabled.
+Concurrent load used four loopback HTTP clients asking against a
+separate 49,000-chunk notebook during ingest.
+
+| PDF / load | Ingest wall (ms), serial → thresholded | Peak total RSS (MiB), serial → thresholded | Ask p50 / p95 (ms), serial → thresholded |
+|---|---:|---:|---:|
+| 360 pages, alone | 229 → 227 | 56 → 55 | — |
+| 360 pages, concurrent | 337 → 348 | 65 → 65 | 343 / 383 → 351 / 368 |
+| 1,800 pages, alone | 2,869 → 1,826 | 107 → 299 | — |
+| 1,800 pages, concurrent | 2,969 → 2,119 | 114 → 324 | 10 / 2,251 → 35 / 559 |
+
+At 1,800 pages, ingest was 36% faster alone and 29% faster under
+concurrent load. Peak total RSS is the sampled parent plus descendants;
+the largest observed run reached 329 MiB. This leaves headroom on a
+4 GiB machine for Shoin itself; it does not include a separately
+running model or establish a bound for image-heavy PDFs. Ask counts
+varied with ingest duration (medians 21 → 99 at 1,800 pages, including
+in-flight completions), so latency percentiles describe this workload
+only, not a fixed-rate load or a separate inference benchmark.
+
 ### Follow-up: skip FTS writes for identical rows on refresh
 
 The same benchmark now also repairs the latest 1,108-chunk CSV source
