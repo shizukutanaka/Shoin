@@ -565,6 +565,8 @@ def verify_grounding(
         n: {key for s in sentences if (key := _paraphrase_key(s)) is not None}
         for n, sentences in src_scope.items()
     }
+    src_nominalization_exclusions: dict[int, set[str]] = {}
+    claim_keys: dict[str, tuple[tuple[str, ...] | None, str, set[str]]] = {}
     confirmed: set[int] = set()
     misattributed: set[int] = set()
     # Carry the most recent non-empty claim so that citation-only fragments
@@ -640,11 +642,29 @@ def verify_grounding(
                     claim_n, wording, supported_here, src_scope[n], src_quotes[n],
                 )
                 if require_wording and not confirm_here:
-                    key = _paraphrase_key(wording)
+                    if claim_n not in claim_keys:
+                        claim_keys[claim_n] = (
+                            _paraphrase_key(wording),
+                            _nominalization_source(wording),
+                            _bigrams(claim_n),
+                        )
+                    key, direct, claim_bg = claim_keys[claim_n]
                     confirm_here = key is not None and key in src_paraphrases[n]
+                    if (
+                        not confirm_here and not supported_here
+                        and direct and direct in src_scope[n]
+                        and not _NON_ASSERTION_RE.search(claim_n)
+                    ):
+                        if n not in src_nominalization_exclusions:
+                            src_nominalization_exclusions[n] = {
+                                _evidence_text(part) for part in confirmation_parts[n]
+                                if _NON_ASSERTION_RE.search(part)
+                            }
+                        confirm_here = direct not in src_nominalization_exclusions[n]
+                else:
+                    claim_bg = _bigrams(claim_n)
                 if not confirm_here:
                     unconfirmed.add(n)
-                claim_bg = _bigrams(claim_n)
                 overlap_n = _overlap(claim_bg, src_bg[n])
                 if overlap_n >= CONFIRM_MIN:
                     if confirm_here:
@@ -709,9 +729,13 @@ def _confirmation_parts(parts: list[str]) -> Iterator[str]:
         yield pending
 
 
+_QUOTATION_MARK_RE = re.compile(r'["「」『』“”]')
+_NON_ASSERTION_RE = re.compile(r'["「」『』“”?？]')
+
+
 def _paraphrase_key(wording: str) -> tuple[str, ...] | None:
     """Match only whole sentences with the same day and clause or action stem."""
-    if any(mark in wording for mark in ('"', "「", "」", "『", "』", "“", "”")):
+    if _QUOTATION_MARK_RE.search(wording):
         return None
     front = _DAY_FRONT_RE.fullmatch(wording)
     back = _DAY_BACK_RE.fullmatch(wording) if front is None else None
@@ -734,6 +758,39 @@ def _paraphrase_key(wording: str) -> tuple[str, ...] | None:
     if action:
         return ("ja-action", wording[:action.start()])
     return None
+
+
+_EN_ACTION_PARTICIPLES = MappingProxyType({
+    "adjustment": "adjusted", "calibration": "calibrated", "cleaning": "cleaned",
+    "closure": "closed", "disconnection": "disconnected", "inspection": "inspected",
+    "installation": "installed", "locking": "locked", "movement": "moved",
+    "removal": "removed", "repair": "repaired", "replacement": "replaced",
+    "testing": "tested", "verification": "verified",
+})
+_EN_NOMINAL_OBJECT_RE = re.compile(r"(?:the|an?) [a-z0-9][a-z0-9 -]*")
+_JA_NOMINAL_OBJECT_RE = re.compile(
+    r"の(交換|点検|清掃|試験|検査|校正|取付|取り付け|設置|撤去|修理|施錠|解錠|閉鎖|開錠|移動)"
+    r"を行(?:う|います)$"
+)
+
+
+def _nominalization_source(wording: str) -> str:
+    """Rewrite an action noun to its direct predicate, retaining its arguments and scope."""
+    action, of, rest = wording.partition(" of ")
+    participle = _EN_ACTION_PARTICIPLES.get(action) if of else None
+    if participle:
+        for modality in (" is mandatory", " is required"):
+            obj, found, scope = rest.partition(modality)
+            if (
+                found and (not scope or scope.startswith(" "))
+                and _EN_NOMINAL_OBJECT_RE.fullmatch(obj)
+            ):
+                return f"{obj} must be {participle}{scope}"
+    if wording.endswith(("を行う", "を行います")):
+        match = _JA_NOMINAL_OBJECT_RE.search(wording)
+        if match and match.start():
+            return f"{wording[:match.start()]}を{match[1]}する"
+    return ""
 
 
 # --- numeric consistency (v0.2.184) ------------------------------------------

@@ -254,6 +254,42 @@ excerpts, 31 alternating runs gave a median of 2.16 → 2.55 ms for grounding
 and 18.83 → 19.48 ms for the full citation report. Apart from confirmation,
 all report fields matched across the seven suites (235 answers).
 
+### Citation confirmation for action nouns
+
+`PYTHONPATH=. python scripts/eval_citation.py --suite nominalization --fingerprints`
+measures 20 Japanese and English cases written before the implementation:
+eight supported paraphrases and twelve look-alikes. The check matches a
+short list of action nouns to their predicates, such as English
+“replacement of the battery is mandatory” to “the battery must be
+replaced,” or Japanese `電池の交換を行う` to `電池を交換する`. It
+requires the rewritten claim to match a complete source sentence. It
+does not reorder phrases, remove qualifiers, infer an omitted actor, or
+accept quotations and questions as instances of this rule.
+
+| Suite | Correct confirmations before → after | False confirmations before → after |
+|---|---:|---:|
+| Original citation (per answer) | 9/13 → 9/13 | 0 → 0 |
+| Grounding (per citation) | 17/24 → 17/24 | 0 → 0 |
+| Paraphrase transfer (per citation) | 13/16 → 13/16 | 0 → 0 |
+| Nominalization, English (per citation) | 0/4 → 4/4 | 0 → 0 |
+| Nominalization, Japanese (per citation) | 0/4 → 4/4 | 0 → 0 |
+
+The six suites labeled for numeric, unit, or contradiction warnings do
+not have confirmation labels; their complete report fingerprints
+matched. Across all ten suites, the only report change was the eight
+supported confirmations above. The new controls cover dropped
+conditions, changed polarity, numbers, units, entities, and modality.
+The narrow synthetic set does not establish precision on arbitrary
+paraphrases.
+
+In 31 alternating measurements, full-report p50/p95 was
+**0.5516/0.5674 → 0.5494/0.5592 ms per answer** across the 321 fixtures
+(time per batch divided by its answer count). For a synthetic answer
+repeating 64 citations, p50/p95 was **20.9027/23.6043 →
+20.6659/23.4752 ms**. Offline end-to-end asks with fixed replies
+produced the same eight additions and identical retrieval fingerprints
+with Rust on or off, with and without embeddings.
+
 ### Self-contradiction: date slots and comparative predicates
 
 ```sh

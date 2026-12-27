@@ -1,0 +1,22 @@
+[
+  ["en-condition-retained", ["nominalization-en"], "Replacement of the backup battery is mandatory only after the alarm is silenced [S1].", [1]],
+  ["en-time-retained", ["nominalization-en"], "Inspection of the east reservoir is mandatory before sunrise [S1].", [1]],
+  ["en-frequency-retained", ["nominalization-en"], "Cleaning of the intake filter is mandatory every Thursday [S1].", [1]],
+  ["en-number-unit-retained", ["nominalization-en"], "Testing of the emergency valve is mandatory at 25 psi [S1].", [1]],
+  ["en-condition-omitted", ["nominalization-en"], "Replacement of the backup battery is mandatory [S1].", []],
+  ["en-polarity-changed", ["nominalization-en"], "Movement of the lower sensor is mandatory [S1].", []],
+  ["en-number-changed", ["nominalization-en"], "Testing of the emergency valve is mandatory at 35 psi [S1].", []],
+  ["en-unit-changed", ["nominalization-en"], "Testing of the emergency valve is mandatory at 25 kPa [S1].", []],
+  ["en-entity-changed", ["nominalization-en"], "Inspection of the west reservoir is mandatory before sunrise [S1].", []],
+  ["en-modality-changed", ["nominalization-en"], "Inspection of the east reservoir was completed before sunrise [S1].", []],
+  ["ja-condition-retained", ["nominalization-ja"], "警報が止まった後に限り、非常用電池の交換を行う[S1]。", [1]],
+  ["ja-time-retained", ["nominalization-ja"], "日の出前に東側の貯水槽の点検を行う[S1]。", [1]],
+  ["ja-frequency-retained", ["nominalization-ja"], "毎週木曜日に吸気フィルターの清掃を行う[S1]。", [1]],
+  ["ja-number-unit-retained", ["nominalization-ja"], "25キロパスカルで非常弁の試験を行う[S1]。", [1]],
+  ["ja-condition-omitted", ["nominalization-ja"], "非常用電池の交換を行う[S1]。", []],
+  ["ja-polarity-changed", ["nominalization-ja"], "下段のセンサーの移動を行う[S1]。", []],
+  ["ja-number-changed", ["nominalization-ja"], "35キロパスカルで非常弁の試験を行う[S1]。", []],
+  ["ja-unit-changed", ["nominalization-ja"], "25メガパスカルで非常弁の試験を行う[S1]。", []],
+  ["ja-entity-changed", ["nominalization-ja"], "日の出前に西側の貯水槽の点検を行う[S1]。", []],
+  ["ja-modality-changed", ["nominalization-ja"], "日の出前に東側の貯水槽の点検を終えた[S1]。", []]
+]
