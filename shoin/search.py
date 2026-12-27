@@ -1032,7 +1032,7 @@ def _like_pool_rows(
     return store.conn.execute(
         "WITH scored AS MATERIALIZED ("
         " SELECT n.id, shoin_pool_score(n.text, n.context, ?, ?) AS score"
-        " FROM chunks_search n"
+        " FROM chunks n"
         " JOIN sources s ON s.id = n.source_id"
         " WHERE (? IS NULL OR s.notebook_id = ?)"
         " AND (json_array_length(?) = 0"

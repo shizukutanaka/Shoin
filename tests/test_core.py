@@ -9497,14 +9497,18 @@ class TestSearch(unittest.TestCase):
         ]
         with make_store() as store:
             for text, context in fields:
+                normalized = store.conn.execute(
+                    "SELECT shoin_nfkc(?), shoin_nfkc(?)", (text, context)
+                ).fetchone()
                 for terms in (needles[:3], needles):
                     expected = 0.0
                     for term in terms:
                         pattern = term.replace("|", "||").replace("%", "|%").replace("_", "|_")
+                        body, heading = normalized
                         expected += store.conn.execute(
                             "SELECT (length(lower(?)) - length(replace(lower(?), lower(?), '')))"
                             " / length(?) + CASE WHEN ? LIKE ? ESCAPE '|' THEN 2.0 ELSE 0 END",
-                            (text, text, term, term, context, f"%{pattern}%"),
+                            (body, body, term, term, heading, f"%{pattern}%"),
                         ).fetchone()[0]
                     actual = store.conn.execute(
                         "SELECT shoin_pool_score(?, ?, ?, 2.0)",
@@ -9512,6 +9516,29 @@ class TestSearch(unittest.TestCase):
                     ).fetchone()[0]
                     with self.subTest(text=text, context=context, terms=terms):
                         self.assertEqual(actual, expected)
+
+    def test_fallback_pool_normalizes_without_per_field_sql_callbacks(self) -> None:
+        from shoin import search
+        from shoin.store import normalize_search
+
+        with make_store() as store:
+            notebook = store.create_notebook("Normalization").id
+            source = store.add_source(notebook, "txt", "Glossary", "local", "sha")
+            first, second, _ = store.add_chunks(
+                source.id, ["ＡＢ ＡＢ", "unrelated", "ＡＢ omit"],
+                contexts=["", "ＡＢ", ""],
+            )
+            calls: list[str] = []
+
+            def count_nfkc(text: str) -> str:
+                calls.append(text)
+                return normalize_search(text)
+
+            store.conn.create_function("shoin_nfkc", 1, count_nfkc, deterministic=True)
+            with patch.object(search.accel, "available", return_value=False):
+                hits = bm25_search(store, notebook, "ab -omit", 5)
+            self.assertEqual([hit.chunk_id for hit in hits], [first, second])
+            self.assertEqual(calls, [])
 
     def test_fallback_like_wildcards_escaped(self) -> None:
         """Underscore in a needle is a literal, not a SQL LIKE wildcard.

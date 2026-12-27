@@ -4,14 +4,19 @@ import argparse
 import gc
 import http.client
 import json
+import math
 import os
+import resource
 import sqlite3
 import subprocess
 import sys
 import threading
 import time
-from collections import Counter
-from contextlib import closing
+from collections import Counter, defaultdict
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, redirect_stderr
+from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, cast
@@ -72,11 +77,11 @@ def request(
     port: int, method: str, path: str, status: int, body: bytes | None = None,
     headers: dict[str, str] | None = None, *, disconnect: bool = False,
 ) -> Any:
-    with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=5)) as conn:
+    with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=30)) as conn:
         conn.request(method, path, body, headers or {})
         with conn.getresponse() as response:
             if response.status != status:
-                raise RuntimeError((method, path, response.status, response.read()[:300]))
+                raise UnexpectedStatus(response.status, response.read()[:500])
             if disconnect:
                 assert response.readline() == b"event: meta\n"
                 return None
@@ -85,6 +90,141 @@ def request(
                 assert b"event: done" in data and b'"degraded": true' in data
                 return None
             return json.loads(data)
+
+
+class UnexpectedStatus(RuntimeError):
+    def __init__(self, status: int, body: bytes) -> None:
+        super().__init__(status, body)
+        self.status = status
+        self.body = body.lower()
+
+
+class ServerErrors:
+    def __init__(self) -> None:
+        self.sqlite_busy = 0
+        self.stderr = sys.stderr
+        self.lock = threading.Lock()
+
+    def write(self, message: str) -> int:
+        with self.lock:
+            if any(f"OperationalError: {reason}" in message for reason in (
+                "database is locked", "database table is locked", "database schema is locked",
+                "database is busy",
+            )):
+                self.sqlite_busy += 1
+            return self.stderr.write(message)
+
+    def flush(self) -> None:
+        self.stderr.flush()
+
+
+def concurrent_load(port: int, source: int, requests: int, seconds: float, clients: int) -> None:
+    nb = f"{API}/1"
+    payload = json.dumps({"question": QUERY}).encode()
+    content = {"Content-Type": "application/json"}
+    lock = threading.Lock()
+    stop = threading.Event()
+    ready = threading.Barrier(clients)
+    peak_threads = threading.active_count()
+    elapsed: dict[str, list[float]] = defaultdict(list)
+    errors: Counter[tuple[str, str]] = Counter()
+
+    def observe_threads() -> None:
+        nonlocal peak_threads
+        while not stop.wait(0.005):
+            peak_threads = max(peak_threads, threading.active_count())
+
+    def measure(kind: str, operation: Callable[[], Any]) -> Any:
+        start = time.monotonic()
+        try:
+            return operation()
+        except (UnexpectedStatus, OSError, http.client.HTTPException, ValueError,
+                AssertionError, TypeError, KeyError) as exc:
+            with lock:
+                if isinstance(exc, UnexpectedStatus):
+                    errors[kind, f"http_{exc.status}"] += 1
+                else:
+                    errors[kind, type(exc).__name__] += 1
+            return None
+        finally:
+            with lock:
+                elapsed[kind].append((time.monotonic() - start) * 1000)
+
+    def search() -> None:
+        assert request(port, "POST", f"{nb}/search", 200, payload, content)["hits"]
+
+    def ask() -> None:
+        answer = request(port, "POST", f"{nb}/saved-questions/1/run", 200)
+        assert answer["degraded"] and "[S1]" in answer["answer"]
+
+    def upload(path: str, status: int, text: str) -> None:
+        result = request(port, "POST", path, status, text.encode(), {"X-Filename": "entry.txt"})
+        assert result["n_chunks"] == 1
+
+    def worker(client: int) -> None:
+        ready.wait()
+        for i in range(client, requests, clients):
+            if time.monotonic() >= deadline:
+                break
+            # Offset each client's cycle so a multiple of the cycle length
+            # doesn't permanently assign a worker to one endpoint.
+            slot = (i // clients + client) % 10
+            if slot < 2:
+                measure("notebook", lambda: request(port, "GET", nb, 200))
+            elif slot < 4:
+                measure("search", search)
+            elif slot == 4:
+                measure("ask", ask)
+            elif slot == 5:
+                measure("sse", lambda: request(port, "POST", f"{nb}/ask", 200, payload, content))
+            elif slot == 6:
+                measure("upload", partial(upload, f"{nb}/upload", 201, f"Entry {i}."))
+            elif slot == 7:
+                measure("reextract", partial(
+                    upload,
+                    f"/api/sources/{source}/replace", 200,
+                    f"The evacuation generator starts automatically. Revision {i}.",
+                ))
+            else:
+                note = measure("note_add", lambda: request(
+                    port, "POST", f"{nb}/notes", 201, b'{"title":"Inspection"}', content,
+                ))
+                if note is not None:
+                    measure("note_delete", partial(
+                        request, port, "DELETE", f"/api/notes/{note['id']}", 200,
+                    ))
+
+    observer = threading.Thread(target=observe_threads)
+    observer.start()
+    started = time.monotonic()
+    deadline = started + seconds
+    server_errors = ServerErrors()
+    try:
+        with redirect_stderr(cast(Any, server_errors)), ThreadPoolExecutor(max_workers=clients) as pool:
+            list(pool.map(worker, range(clients)))
+    finally:
+        stop.set()
+        observer.join()
+    endpoints = {}
+    for kind, times in sorted(elapsed.items()):
+        times.sort()
+        endpoints[kind] = {
+            "requests": len(times),
+            "ms": [round(times[math.ceil(len(times) * q) - 1], 2) for q in (.50, .95, .99)],
+            "errors": {label: count for (endpoint, label), count in errors.items()
+                       if endpoint == kind},
+        }
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    attempts = sum(map(len, elapsed.values()))
+    failures = sum(errors.values())
+    print(json.dumps({
+        "clients": clients, "seconds": round(time.monotonic() - started, 2),
+        "requests": attempts, "errors": failures, "error_rate": failures / attempts if attempts else 0,
+        "http_5xx": sum(n for (_, label), n in errors.items() if label.startswith("http_5")),
+        "sqlite_busy": server_errors.sqlite_busy,
+        "peak_rss_mib": round(peak / (1024**2 if sys.platform == "darwin" else 1024), 2),
+        "peak_threads": peak_threads, "endpoints": endpoints,
+    }), flush=True)
 
 
 def sample(
@@ -103,7 +243,7 @@ def sample(
     }), flush=True)
 
 
-def soak(root: Path, chunks: int, requests: int, seconds: float, every: int) -> None:
+def soak(root: Path, chunks: int, requests: int, seconds: float, every: int, clients: int) -> None:
     db, source = seed(root, chunks)
     connections = Connections()
     counts: Counter[str] = Counter()
@@ -122,6 +262,9 @@ def soak(root: Path, chunks: int, requests: int, seconds: float, every: int) -> 
         completed = 0
         cache_notebook = 0
         try:
+            if clients > 1:
+                concurrent_load(port, source, requests, seconds, clients)
+                return
             sample(0, counts, connections, len(handler.questions_cache))
             while completed < requests and time.monotonic() < deadline:
                 slot = completed % 12
@@ -172,19 +315,23 @@ def soak(root: Path, chunks: int, requests: int, seconds: float, every: int) -> 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--chunks", type=int, default=49_000)
-    parser.add_argument("--requests", type=int, default=2400)
+    parser.add_argument("--requests", type=int, default=2400, help="workload iterations (not HTTP attempts)")
     parser.add_argument("--seconds", type=float, default=240)
     parser.add_argument("--sample-every", type=int, default=300)
+    parser.add_argument("--clients", type=int, default=1, help="concurrent clients; 1 uses the serial soak")
     parser.add_argument("--root", type=Path)
     args = parser.parse_args()
     if sys.platform not in ("darwin", "linux"):
         parser.error("requires macOS or Linux")
-    if not (2 <= args.chunks and args.chunks + args.requests // 12 <= MAX_CHUNKS_PER_NOTEBOOK):
+    uploads = args.requests // 12 if args.clients == 1 else (
+        args.clients * math.ceil(args.requests / (10 * args.clients)) if args.clients > 0 else 0
+    )
+    if not (2 <= args.chunks and args.chunks + uploads <= MAX_CHUNKS_PER_NOTEBOOK):
         parser.error("leave room under the notebook cap for uploads")
-    if min(args.requests, args.seconds, args.sample_every) <= 0:
-        parser.error("requests, seconds and sample interval must be positive")
+    if min(args.requests, args.seconds, args.sample_every, args.clients) <= 0:
+        parser.error("requests, seconds, sample interval and clients must be positive")
     with TemporaryDirectory(dir=args.root) as directory:
-        soak(Path(directory), args.chunks, args.requests, args.seconds, args.sample_every)
+        soak(Path(directory), args.chunks, args.requests, args.seconds, args.sample_every, args.clients)
 
 
 if __name__ == "__main__":
