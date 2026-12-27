@@ -664,6 +664,81 @@ client's HTTP error responses also now close after the bounded diagnostic
 read (or immediately for a failed health probe). Warning-focused loopback
 tests cover these paths separately from the offline soak.
 
+### Concurrent offline web requests
+
+```sh
+for clients in 4 8 16; do
+  SHOIN_ACCEL=0 python scripts/soak_server.py --clients "$clients" \
+    --chunks 49000 --requests 160 --seconds 240
+done
+```
+
+Each process seeds the same notebook and mixes JSON loads, searches,
+retrieval-only saved questions, complete SSE answers, one-chunk uploads,
+re-extraction via source replacement, and note creation/deletion. The note
+operation makes two HTTP requests when creation succeeds. The JSON output
+reports total attempts, failures (including timeouts and response validation
+errors), HTTP 5xx responses, and SQLite busy/locked errors reported on server
+stderr. Per-endpoint p50/p95/p99 are nearest-rank wall-clock latencies in ms,
+including failed attempts. RSS is the process high-water mark including
+fixture setup; threads are sampled every 5 ms. Both include the loopback
+driver, so neither is a server-only measurement.
+
+The search query has an FTS hit but expands `evacuation` to `避難`, which
+cannot fit a trigram. The HTTP search and both no-LLM answer routes reach the
+BM25 fallback to cover short variants. With the native accelerator disabled,
+the fallback previously scanned the normalized view, invoking Python through
+SQLite for the body, heading, and score of each row. Native stack samples
+during the mixed workload showed SQLite callbacks waiting for Python's GIL,
+as well as database reads. The fallback now reads raw chunks and performs
+the same NFKC normalization inside the scoring callback, removing two
+SQLite-to-Python transitions per scored row. The candidate score, tie-break,
+cap, source scope, and negation rules remain the same. Indexing, FTS, and
+the optional native path do not change.
+
+A read-only control on the same initial fixture removed HTTP handling,
+generation locking, and concurrent writes. At eight workers, the baseline
+median for the fallback query was 13,977 ms, versus 6.37 ms for
+`generator`, which is completely covered by FTS. With the change those
+medians were 6,750 ms and 5.59 ms, respectively. At one worker they were
+75.71 → 64.71 ms and 0.50 → 0.48 ms. Both queries returned the same ordered
+hit IDs and BM25 scores before and after. This control isolates the fallback
+from HTTP and write contention; it does not assign all its cost to the GIL
+or distinguish the cost of the underlying SQLite scan from normalization.
+
+One before/after pair per client count on macOS arm64 (M4 Pro VM, 16 GiB,
+Python 3.11.18, SQLite 3.53.1). Baseline product code: `52dca77`; both
+versions used the same driver.
+
+| Clients | HTTP attempts | Client errors | HTTP 5xx | SQLite busy/locked | Load time (s) | Peak RSS (MiB) | Peak Python threads |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 4 | 192 each | 0% → 0% | 0 → 0 | 0 → 0 | 29.25 → 18.42 | 55.86 → 56.05 | 12 → 12 |
+| 8 | 192 each | 0% → 0% | 0 → 0 | 0 → 0 | 71.63 → 28.32 | 71.89 → 71.47 | 20 → 20 |
+| 16 | 192 each | 16.67% → 0% | 0 → 0 | 0 → 0 | 84.92 → 25.26 | 119.36 → 100.17 | 52 → 37 |
+
+| Endpoint | 4 clients: p50/p95/p99 (ms) | 8 clients: p50/p95/p99 (ms) | 16 clients: p50/p95/p99 (ms) |
+|---|---:|---:|---:|
+| Saved-question ask | 709/3010/3010 → 616/1859/1859 | 4370/16335/16335 → 2721/8458/8458 | 19805/30012/30012 → 5207/16800/16800 |
+| Note add | 6/29/46 → 6/16/113 | 13/42/88 → 8/32/42 | 12/61/67 → 7/138/139 |
+| Note delete | 7/12/18 → 7/10/25 | 15/34/40 → 9/24/24 | 11/140/169 → 6/48/151 |
+| Notebook JSON | 19/38/39 → 20/34/37 | 77/171/174 → 55/164/200 | 295/554/604 → 37/331/336 |
+| Re-extract | 12/41/41 → 12/24/24 | 29/113/113 → 25/97/97 | 19/115/115 → 12/178/178 |
+| Search | 2989/3235/3252 → 1695/1763/1802 | 13382/16620/16648 → 4318/5408/5493 | 30006/30016/30040 → 7419/9403/9461 |
+| SSE ask | 758/2827/2827 → 610/1413/1413 | 4387/19626/19626 → 3486/9939/9939 | 5468/30009/30009 → 4301/16812/16812 |
+| Upload | 15/35/35 → 14/62/62 | 31/107/107 → 25/135/135 | 11/132/132 → 24/113/113 |
+
+At 16 clients the baseline had 24 search, four saved-question, and four
+SSE socket timeouts (30 s). Several server handlers logged broken pipes
+after clients had timed out, so HTTP 5xx counts do not capture those
+failures. Outstanding handlers can also briefly outlive a timed-out client.
+No SQLite lock error was logged; the read-only control reproduced the slow
+path without concurrent writes. The change does not eliminate the full
+fallback scan or the saved-question generation lock. There are only 16 or
+32 observations per endpoint per run, so p95/p99 are not stable tail
+estimates. Write tails were mixed, replacement shares one small source, and
+the driver exercised neither native acceleration nor real documents, larger
+writes, or model inference.
+
 ## Large-notebook vector and hybrid retrieval
 
 At the same three scales, add deterministic dense 768-dimensional fake

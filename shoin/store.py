@@ -545,6 +545,8 @@ def _pool_needles(
 
 
 def _search_pool_score(text: str, context: str, encoded: str, context_weight: float) -> float:
+    text = normalize_search(text)
+    context = normalize_search(context)
     # Match SQLite's ASCII-only LOWER/LIKE and its NUL-terminated LENGTH/LIKE.
     text = text.partition("\0")[0]
     context = context.partition("\0")[0]
