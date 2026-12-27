@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 from pathlib import Path
 
@@ -26,11 +27,13 @@ def main() -> None:
     }
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--suite", choices=tuple(suites), default="cases")
+    parser.add_argument("--fingerprints", action="store_true", help="hash complete citation reports")
     args = parser.parse_args()
     cases = json.loads((FIXTURES / f"{args.suite}.json").read_text(encoding="utf-8"))
     sources = {path.stem: path.read_text(encoding="utf-8") for path in FIXTURES.glob("*.txt")}
     checks = suites[args.suite]
     counts = {check: [0, 0, 0] for check in checks}
+    digest = hashlib.sha256()
     for label, names, answer, expected_labels, *prior in cases:
         expected = set(expected_labels)
         per_citation = checks == ("confirmed",)
@@ -41,6 +44,8 @@ def main() -> None:
             answer, names, source_bodies=[sources[name] for name in names],
             history=prior[0] if prior else "",
         )
+        if args.fingerprints:
+            digest.update(json.dumps([label, report], sort_keys=True, ensure_ascii=False).encode())
         if per_citation:
             confirmed = set(report.get("confirmed", []))
             for idx, outcomes in enumerate((expected & confirmed, confirmed - expected,
@@ -61,6 +66,8 @@ def main() -> None:
         if expected != actual:
             print(f"{label}: unexpected={sorted(actual - expected)} missed={sorted(expected - actual)}")
     print(f"answers={len(cases)}")
+    if args.fingerprints:
+        print(f"citation-report SHA256: {digest.hexdigest()}")
     for check, (tp, fp, fn) in counts.items():
         precision = f"{tp / (tp + fp):.4f}" if tp + fp else "n/a"
         recall = f"{tp / (tp + fn):.4f}" if tp + fn else "n/a"

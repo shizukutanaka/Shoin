@@ -983,6 +983,81 @@ The four ordered-hit fingerprints in the single-client benchmark matched
 as well. These measurements use synthetic data and do not measure real
 document migration time or native-accelerator latency.
 
+### Offline ask: end-to-end stage profile
+
+```sh
+for clients in 1 8; do
+  PYTHONPATH=. SHOIN_ACCEL=0 python scripts/benchmark_ask.py --clients "$clients" --repeats 6
+done
+```
+
+The driver serves a 50,000-chunk SQLite notebook through loopback HTTP with
+no LLM or embedding backend. It indexes checked-in retrieval documents and
+pads with Japanese/English inspection records. The seven queries include
+English, both directions of cross-language retrieval, a Japanese compound
+question, a number query, `免疫`, and the frequent FTS control `equipment`.
+Each run warms up both routes then times 84 requests: 42 streamed asks with
+normal conversation history and 42 saved-question JSON runs. A separate
+pass times full post-answer citation checks on the citation eval examples
+with sources; no generation is timed in that pass.
+
+Server stage timings are exclusive elapsed times inside each handler
+(including time waiting on SQLite or the GIL), not CPU time. FTS measures
+statement execution through SQLite's first result; candidate hydration and
+other small overheads are not separately attributed. Serialization includes
+response writes. Total HTTP latency also includes request scheduling,
+history, persistence, and waits on the saved-question generation lock.
+Stage percentiles do not sum to the HTTP percentile.
+
+The largest measured stage was the BM25 fallback. In `6d58fd6`, the Python
+scorer checked every scoped row whenever the expanded query exceeded the
+four-needle filter. With no embedding backend this is on the path of both
+offline ask routes. The Python path now uses one flat SQL OR over escaped,
+bound LIKE patterns for up to 16 needles, letting SQLite discard rows
+without any match before invoking Python. The prefilter works over the
+existing normalized fields; score calculation, ordering, pool cap, FTS,
+and the Rust path are unchanged. Larger queries keep the old scan: applying
+more substring predicates increased the tail in a wider-filter trial.
+
+In a no-history control through `qa.ask` on the same notebook, the English
+east-exit question went from 50,000 to 7 scorer calls. The FTS-only
+`equipment` question called the scorer zero times in both versions; the
+wide compound query still called it 50,000 times. All seven complete
+answers, including their ordered hits and reports, hashed identically.
+
+macOS arm64, Python 3.11.18 and SQLite 3.53.1; one run per configuration.
+Values are **p50 / p95 in ms**, baseline → new:
+
+| Stage or endpoint | 1 client | 8 clients |
+|---|---:|---:|
+| Query expansion / PRF terms | 0.37 / 1.34 → 0.36 / 1.40 | 0.45 / 1.72 → 0.42 / 1.52 |
+| FTS | 5.86 / 20.85 → 5.69 / 17.75 | 15.03 / 55.27 → 15.26 / 60.38 |
+| BM25 fallback | 101.16 / 156.04 → 65.28 / 149.90 | 420.43 / 1184.97 → 301.15 / 1486.37 |
+| Vector (disabled) | 0 / 0 → 0 / 0 | 0 / 0 → 0 / 0 |
+| Fusion / source weights | 0.08 / 0.12 → 0.08 / 0.11 | 0.41 / 6.11 → 0.48 / 6.37 |
+| Rerank | 0.27 / 1.05 → 0.26 / 1.02 | 0.26 / 0.92 → 0.26 / 0.91 |
+| MMR / facet selection | 0.17 / 0.25 → 0.16 / 0.25 | 0.16 / 0.23 → 0.16 / 0.23 |
+| Context build / degraded excerpts | 0.26 / 0.71 → 0.25 / 0.75 | 0.47 / 2.11 → 0.48 / 2.42 |
+| Degraded citation report | 2.86 / 7.18 → 2.68 / 6.92 | 2.75 / 6.02 → 2.70 / 6.18 |
+| Full post-answer citation report | 0.68 / 1.27 → 0.67 / 1.15 | 0.70 / 17.80 → 0.69 / 11.12 |
+| JSON / SSE serialization and writes | 0.09 / 0.23 → 0.08 / 0.19 | 0.44 / 6.77 → 0.42 / 10.21 |
+| HTTP saved-question JSON | 103.88 / 182.28 → 52.72 / 174.46 | 1565.85 / 2436.35 → 1092.01 / 2026.43 |
+| HTTP streamed ask | 128.26 / 170.16 → 121.13 / 162.75 | 1734.18 / 2879.86 → 1531.63 / 2169.32 |
+| **HTTP combined** | **112.96 / 180.47 → 78.13 / 173.76** | **1628.31 / 2440.66 → 1286.75 / 2118.00** |
+
+At eight clients the measured HTTP p95 improved, but the fallback p95
+increased. Broad queries still scan and score scoped rows, concurrent asks
+can expand against different conversation histories, and each endpoint
+has only 42 samples. The driver uses synthetic background text and does
+not measure model inference, embeddings, or Rust performance. Citation
+checking is unchanged, so the timing variation there is not a speedup claim.
+
+`scripts/eval_retrieval.py --set all --fingerprints` produced identical
+ordered-hit and score fingerprints on all five sets (121 queries), with
+both `SHOIN_ACCEL=0` and `SHOIN_ACCEL=1`. Running
+`scripts/eval_citation.py --suite <suite> --fingerprints` on all nine suites
+produced identical complete report fingerprints (301 answers).
+
 ## Method
 
 - **Paths measured**: startup (`import shoin.cli`), ingest
