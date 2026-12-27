@@ -9680,6 +9680,35 @@ class TestSearch(unittest.TestCase):
             self.assertEqual(calls, [])
             self.assertCountEqual(scored, [("AB AB", ""), ("unrelated", "AB")])
 
+    def test_fallback_many_needles_prefilter_preserves_pool(self) -> None:
+        from shoin import search
+        from shoin.store import _search_pool_score
+
+        needles = ["ab", "ガス", "a_", "a%", "a|", "É", "猫"]
+        with make_store() as store, patch.object(search.accel, "available", return_value=False):
+            nb = store.create_notebook("Manuals")
+            source = store.add_source(nb.id, "txt", "Glossary", "local", "sha")
+            ids = store.add_chunks(
+                source.id, ["ＡＢ ab", "body", "a_ a% a|", "aX", "é", "\0猫", "É", "猫 skip"],
+                ["", "ｶﾞｽ", "", "", "", "", "", ""],
+            )
+            other = store.add_source(nb.id, "txt", "Other", "local", "other")
+            store.add_chunks(other.id, ["ab ab ab"])
+            scope = search._source_scope_params([source.id])
+            with patch.object(search, "_POOL_LIKE_MAX_NEEDLES", 4):
+                expected = search._like_pool_rows(store, nb.id, scope, needles, 5, "skip")
+            scored: list[str] = []
+
+            def count_score(text: str, context: str, encoded: str, weight: float) -> float:
+                scored.append(text)
+                return _search_pool_score(text, context, encoded, weight)
+
+            store.conn.create_function("shoin_pool_score", 4, count_score, deterministic=True)
+            actual = search._like_pool_rows(store, nb.id, scope, needles, 5, "skip")
+            self.assertEqual(actual, expected)
+            self.assertEqual([r["id"] for r in actual], [ids[2], ids[0], ids[1], ids[6]])
+            self.assertCountEqual(scored, ["AB ab", "body", "a_ a% a|", "É"])
+
     def test_fallback_like_wildcards_escaped(self) -> None:
         """Underscore in a needle is a literal, not a SQL LIKE wildcard.
 
@@ -23014,7 +23043,7 @@ _DYNAMIC_COMPILE_CATALOG = {
     # +21 by the v0.2.747 LIKE-score CTE comment block in bm25_search;
     # +72 by v0.2.750 (imports +2, the LIKE pool's move into
     # _like_pool_rows/_like_pool_accel below bm25_search).
-    "search.py:1176",
+    "search.py:1191",
     # +1: _CJK_RUN_RE — rf-string over the _CJK_WORD_NEG_CLASS constant
     # character class (v0.2.650 suggestion oracle; shifted to 1935 by
     # the v0.2.662 synonym-table block, to 1965 by the v0.2.742 mmr
@@ -23023,7 +23052,7 @@ _DYNAMIC_COMPILE_CATALOG = {
     # by the v0.2.745 import block + bigram-LRU cache block, to 2040
     # by the v0.2.747 LIKE-score CTE comment block, to 2191 by
     # v0.2.750 (the shifts above plus _vector_search_accel).
-    "search.py:2167",
+    "search.py:2182",
     "store.py:635",  # Escaped single-character class for the fallback pool.
 }
 _ERROR_CODE_CATALOG = {
@@ -29123,7 +29152,7 @@ class TestResidualGuards(unittest.TestCase):
             # by the v0.2.747 LIKE-score CTE comment block.
             # The vector scan uses nullcontext for an existing snapshot;
             # the single shared projection also moves the _CJK_RUN_RE site.
-            "search.py": [79, 2167],
+            "search.py": [79, 2182],
             "store.py": [635],
         }
         shoin_dir = Path(__file__).resolve().parent.parent / "shoin"

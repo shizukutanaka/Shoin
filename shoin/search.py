@@ -962,6 +962,9 @@ def bm25_search(
 _POOL_PREFILTER_MAX_NEEDLES = 4
 
 
+_POOL_LIKE_MAX_NEEDLES = 16
+
+
 def _pool_candidates(
     notebook_id: int | None,
     scope_params: list[str],
@@ -973,8 +976,9 @@ def _pool_candidates(
     cte = ""
     source = "chunks_search" if normalized else "chunks"
     prefilter = ""
+    patterns: list[str] = []
     params: list[int | str | None] = []
-    if len(needles) <= _POOL_PREFILTER_MAX_NEEDLES:
+    if normalized and len(needles) <= _POOL_PREFILTER_MAX_NEEDLES:
         source = "chunks_pool_fields"
         cte = (
             "pool_needles AS MATERIALIZED (SELECT CAST(lower(value) AS BLOB) AS value"
@@ -988,6 +992,16 @@ def _pool_candidates(
             " WHERE instr(CAST(lower(n.text) AS BLOB), needle.value) > 0"
             " OR instr(CAST(lower(n.context) AS BLOB), needle.value) > 0)"
         )
+    elif not normalized and len(needles) <= _POOL_LIKE_MAX_NEEDLES:
+        source = "chunks_pool_fields"
+        clauses = " OR ".join(
+            "n.text LIKE ? ESCAPE '|' OR n.context LIKE ? ESCAPE '|'" for _ in needles
+        )
+        prefilter = "".join((" AND (", clauses, ")"))  # ASCII-folded like the Python scorer.
+        for needle in needles:
+            literal = needle.replace("|", "||").replace("%", "|%").replace("_", "|_")
+            pattern = "%" + literal + "%"
+            patterns.extend((pattern, pattern))
     where = (
         " FROM " + source + " n JOIN sources s ON s.id = n.source_id"
         " WHERE (? IS NULL OR s.notebook_id = ?)"
@@ -996,7 +1010,8 @@ def _pool_candidates(
         + " AND (? IS NULL OR NOT (shoin_search_matches(?, n.text)"
         " OR shoin_search_matches(?, n.context)))"
     )
-    params.extend((notebook_id, notebook_id, *scope_params, exclusion, exclusion, exclusion))
+    params.extend((notebook_id, notebook_id, *scope_params, *patterns,
+                   exclusion, exclusion, exclusion))
     return cte, where, params
 
 
