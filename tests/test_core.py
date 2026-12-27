@@ -11,6 +11,7 @@ import re
 import socket
 import sqlite3
 import ssl
+import struct
 import sys
 import tempfile
 import threading
@@ -18,6 +19,7 @@ import unittest
 from collections import deque
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 from queue import SimpleQueue
 from unittest.mock import patch
@@ -820,7 +822,8 @@ class TestStore(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             path = Path(td) / "old.db"
-            with patch.object(store_mod, "MIGRATIONS", MIGRATIONS[:-1]), Store(path) as s:
+            before_normalization = [step for step in MIGRATIONS if step[0] < 19]
+            with patch.object(store_mod, "MIGRATIONS", before_normalization), Store(path) as s:
                 nb = s.create_notebook("Notebook")
                 src = s.add_source(nb.id, "txt", "Manual", "local", "manual")
                 body, heading, unchanged = s.add_chunks(
@@ -8652,6 +8655,7 @@ class TestSearch(unittest.TestCase):
                     return search.vector_search(store, nb.id, vector, 1)[0].chunk_id
 
             with (
+                patch.object(search, "_VECTOR_MATRIX_BUDGET", 0),
                 patch.object(search, "_rank_vector_rows", rank_checked),
                 patch.object(search, "_hydrate_vector_hits", hydrate_checked),
                 ThreadPoolExecutor(max_workers=2) as pool,
@@ -8660,6 +8664,144 @@ class TestSearch(unittest.TestCase):
                 self.assertTrue(first_scanning.wait(5))
                 right = pool.submit(query, [0.0, 1.0])
                 self.assertEqual((left.result(5), right.result(5)), (first, second))
+
+    def test_vector_matrix_budget_lru_and_raw_connection_revision(self) -> None:
+        from shoin import search
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(search.accel, "vector_matrix_available", return_value=True),
+            patch.object(search, "_VECTOR_MATRICES", search.OrderedDict()),
+            patch.object(search, "_VECTOR_MATRIX_BUDGET", 2200),
+            Store(Path(directory) / "matrix.db") as store,
+        ):
+            notebooks = [store.create_notebook(str(i)).id for i in range(3)]
+            sources = [
+                store.add_source(nb, "txt", "Report", "mem://report", "digest").id
+                for nb in notebooks
+            ]
+            chunks = [store.add_chunks(src, ["Passage"])[0] for src in sources]
+            for cid in chunks:
+                store.set_embedding(cid, [1.0, 0.0])
+
+            def hits(nb, scope=None):
+                return [
+                    (hit.chunk_id, hit.vec)
+                    for hit in search.vector_search(store, nb, [1.0, 0.0], 2, scope)
+                ]
+
+            first, second, third = notebooks
+            self.assertEqual(hits(first), [(chunks[0], 1.0)])
+            self.assertEqual(hits(second), [(chunks[1], 1.0)])
+            self.assertEqual(hits(first, [sources[1]]), [])
+            self.assertEqual(hits(third), [(chunks[2], 1.0)])
+            self.assertEqual([key[1] for key in search._VECTOR_MATRICES], [first, third])
+            revision = store.vector_matrix_token()
+            store.set_setting("embed_model", "new-model")
+            self.assertNotEqual(store.vector_matrix_token(), revision)
+            self.assertEqual(hits(first), [(chunks[0], 1.0)])
+            with patch.object(search, "_VECTOR_MATRIX_BUDGET", 0):
+                self.assertEqual(hits(first), [(chunks[0], 1.0)])
+            with closing(sqlite3.connect(str(Path(directory) / "matrix.db"))) as raw:
+                with raw:
+                    raw.execute(
+                        "UPDATE chunks SET embedding=?, embedding_norm=1.0 WHERE id=?",
+                        (struct.pack("=ff", 0.0, 1.0), chunks[0]),
+                    )
+            self.assertEqual(hits(first), [])
+            self.assertEqual(hits(second), [(chunks[1], 1.0)])
+            with closing(sqlite3.connect(str(Path(directory) / "matrix.db"))) as raw:
+                with raw:
+                    raw.execute("UPDATE chunks SET rowid=999 WHERE id=?", (chunks[1],))
+            self.assertEqual(hits(second), [(999, 1.0)])
+
+    def test_vector_matrix_requires_enabled_native_kernel(self) -> None:
+        from shoin import search
+
+        with (
+            Store(":memory:") as store,
+            patch.object(search, "_vector_matrix") as matrix,
+        ):
+            notebook = store.create_notebook("Streaming vectors").id
+            source = store.add_source(notebook, "txt", "Report", "mem://report", "digest")
+            chunk, = store.add_chunks(source.id, ["Passage"])
+            store.set_embedding(chunk, [1.0, 0.0])
+
+            for enabled, native in ((False, search.accel._shoin_accel), (True, object())):
+                with (
+                    self.subTest(enabled=enabled),
+                    patch.object(search.accel, "_ENABLED", enabled),
+                    patch.object(search.accel, "_shoin_accel", native),
+                    patch.object(search.accel, "vector_topk", return_value=None),
+                ):
+                    hits = search.vector_search(store, notebook, [1.0, 0.0], 1)
+                    self.assertEqual([(hit.chunk_id, hit.vec) for hit in hits], [(chunk, 1.0)])
+            matrix.assert_not_called()
+
+    def test_vector_matrix_concurrent_first_use_builds_once(self) -> None:
+        from shoin import search
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(search.accel, "vector_matrix_available", return_value=True),
+            patch.object(search, "_VECTOR_MATRICES", search.OrderedDict()),
+            patch.object(search, "BytesIO", wraps=search.BytesIO) as buffer,
+            Store(Path(directory) / "matrix.db") as writer,
+            ThreadPoolExecutor(max_workers=2) as pool,
+        ):
+            notebook = writer.create_notebook("Concurrent first search").id
+            source = writer.add_source(notebook, "txt", "Report", "mem://report", "digest")
+            chunk, = writer.add_chunks(source.id, ["Passage"])
+            writer.set_embedding(chunk, [1.0, 0.0])
+            ready = threading.Barrier(2)
+
+            def query():
+                with Store(Path(directory) / "matrix.db") as reader:
+                    ready.wait(5)
+                    return search.vector_search(reader, notebook, [1.0, 0.0], 1)[0].chunk_id
+
+            left = pool.submit(query)
+            right = pool.submit(query)
+            self.assertEqual((left.result(5), right.result(5)), (chunk, chunk))
+            self.assertEqual(buffer.call_count, 1)
+
+    def test_vector_matrix_readers_keep_separate_snapshot_revisions(self) -> None:
+        from shoin import search
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(search.accel, "vector_matrix_available", return_value=True),
+            patch.object(search, "_VECTOR_MATRICES", search.OrderedDict()),
+            Store(Path(directory) / "matrix.db") as writer,
+            ThreadPoolExecutor(max_workers=1) as pool,
+        ):
+            notebook = writer.create_notebook("Vector snapshots").id
+            source = writer.add_source(notebook, "txt", "Report", "mem://report", "digest")
+            first, second = writer.add_chunks(source.id, ["Before", "After"])
+            writer.set_embedding(first, [1.0, 0.0])
+            writer.set_embedding(second, [0.0, 1.0])
+            pinned = threading.Event()
+            resume = threading.Event()
+
+            def hits(store):
+                return [h.chunk_id for h in search.vector_search(store, notebook, [1.0, 0.0], 1)]
+
+            def read_old_snapshot():
+                with Store(Path(directory) / "matrix.db") as reader, reader.read_snapshot():
+                    before = hits(reader)
+                    pinned.set()
+                    self.assertTrue(resume.wait(5))
+                    return before, hits(reader)
+
+            old = pool.submit(read_old_snapshot)
+            try:
+                self.assertTrue(pinned.wait(5))
+                writer.set_embedding(first, [0.0, 1.0])
+                writer.set_embedding(second, [1.0, 0.0])
+                self.assertEqual(hits(writer), [second])
+            finally:
+                resume.set()
+            self.assertEqual(old.result(5), ([first], [first]))
 
     def test_vector_search_corrupt_blob_degrades_to_no_signal(self) -> None:
         """v0.2.630: a non-NULL embedding BLOB that does not decode (byte
@@ -23148,13 +23290,13 @@ _DYNAMIC_COMPILE_CATALOG = {
     "citation.py:1451", "citation.py:1899", "citation.py:2240",
     "qa.py:288",  # Escaped query spelling variants with fixed word boundaries.
     # +2 by the v0.2.750 import block (accel / sqlite3).
-    "search.py:79",
+    "search.py:80",
     # shifted +153 by the v0.2.662 synonym-table block (952 -> 1105);
     # +3 by the v0.2.745 search.py import block (threading/OrderedDict/AbstractSet);
     # +21 by the v0.2.747 LIKE-score CTE comment block in bm25_search;
     # +72 by v0.2.750 (imports +2, the LIKE pool's move into
     # _like_pool_rows/_like_pool_accel below bm25_search).
-    "search.py:1222",
+    "search.py:1223",
     # +1: _CJK_RUN_RE — rf-string over the _CJK_WORD_NEG_CLASS constant
     # character class (v0.2.650 suggestion oracle; shifted to 1935 by
     # the v0.2.662 synonym-table block, to 1965 by the v0.2.742 mmr
@@ -23163,8 +23305,8 @@ _DYNAMIC_COMPILE_CATALOG = {
     # by the v0.2.745 import block + bigram-LRU cache block, to 2040
     # by the v0.2.747 LIKE-score CTE comment block, to 2191 by
     # v0.2.750 (the shifts above plus _vector_search_accel).
-    "search.py:2216",
-    "store.py:635",  # Escaped single-character class for the fallback pool.
+    "search.py:2225",
+    "store.py:677",  # Escaped single-character class for the fallback pool.
 }
 _ERROR_CODE_CATALOG = {
     # store.py raises (StoreError)
@@ -25529,7 +25671,7 @@ class TestResidualGuards(unittest.TestCase):
             # v0.2.745: bounded MMR bigram-set LRU — same declared-cache
             # category as qa._QUERY_VEC_CACHE (immutable values, lock-
             # serialized check-and-evict for ThreadingHTTPServer).
-            "search.py": {"_BIGRAM_CACHE"},
+            "search.py": {"_BIGRAM_CACHE", "_VECTOR_MATRICES"},
             "server.py": {"_STRINGS", "_EXPORT_MIME", "_EXPORT_EXT", "_ANSWER_EXT"},
             "store.py": {"MIGRATIONS", "_NB_SETTING_BOUNDS"},
             "studio.py": {"_INSTRUCTIONS", "_STRINGS"},
@@ -26242,7 +26384,7 @@ class TestResidualGuards(unittest.TestCase):
         # +153 lines (702 -> 855); +3 more by v0.2.745's import block
         # (855 -> 858); +2 by v0.2.750's import block (858 -> 860).
         self.assertEqual(
-            sites, ["search.py:857"],
+            sites, ["search.py:858"],
             f"MATCH sites drifted: {sites}",
         )
 
@@ -27107,6 +27249,7 @@ class TestResidualGuards(unittest.TestCase):
                 # ip_address ValueError means a DNS name, which by
                 # definition is not this machine → external.
                 "ValueError", "ValueError",
+                "ValueError",  # Invalid matrix-cache budget falls back to 192 MiB.
                 "json.JSONDecodeError",
             ],
             "evaluate.py": ["UnicodeEncodeError"],
@@ -28618,6 +28761,7 @@ class TestResidualGuards(unittest.TestCase):
             # v0.2.648: source_is_refreshable's is_file() check — the dead-path
             # branch of the shared refreshable predicate.
             "pipeline.py": ["pathlib.Path"],
+            "search.py": ["io.BytesIO"],
             "server.py": ["pathlib.Path"],
             "store.py": ["datetime.UTC", "datetime.datetime",
                          "pathlib.Path"],
@@ -29265,8 +29409,8 @@ class TestResidualGuards(unittest.TestCase):
             # by the v0.2.747 LIKE-score CTE comment block.
             # The vector scan uses nullcontext for an existing snapshot;
             # the single shared projection also moves the _CJK_RUN_RE site.
-            "search.py": [79, 2216],
-            "store.py": [635],
+            "search.py": [80, 2225],
+            "store.py": [677],
         }
         shoin_dir = Path(__file__).resolve().parent.parent / "shoin"
         actual: dict[str, list[int]] = {}
@@ -29317,7 +29461,7 @@ class TestResidualGuards(unittest.TestCase):
         # +21 by the v0.2.747 LIKE-score CTE comment block (1108 -> 1129);
         # +72 by v0.2.750 (imports + the LIKE-pool helper move, 1129 -> 1201).
         self.assertEqual(
-            escaped_interps, ["store.py:635"],
+            escaped_interps, ["store.py:677"],
             "only the fallback pool's escaped character class interpolates runtime values",
         )
         self.assertEqual(

@@ -1832,6 +1832,56 @@ cause for that concurrent slowdown. The Python vector arithmetic is
 unchanged: a faster `math.sumprod` probe changed 20,986 of 50,000 dot
 products, with some differences surviving cosine normalization.
 
+### Offline hybrid ask: native vector matrix cache
+
+An eligible vector query builds a contiguous float32 matrix for its notebook
+and embedding dimension on first use. The Rust kernel scores it directly,
+avoiding a fresh SQLite scan on each request. Ranking still uses the existing
+vector lock, and the top hits are hydrated from the same SQLite snapshot.
+The cache requires an enabled native extension with the matrix kernel.
+`SHOIN_ACCEL=0` or a missing kernel leaves the original streaming scan in
+place and allocates no matrices. Queries without a notebook, queries with
+exclusions, and matrices that cannot fit also use the streaming scan.
+
+The process-wide LRU defaults to **192 MiB**. Set `SHOIN_VECTOR_MATRIX_MIB`
+before startup to change the budget, or set it to `0` to disable the cache.
+With 50,000 384-dimensional vectors, a matrix takes **74.4 MiB per notebook**,
+including chunk IDs, source IDs, and stored norms. Any source, chunk, or
+embedding-model write in any notebook invalidates
+**every matrix for that SQLite database**, even when the write comes from
+another process. A pinned reader can still use its old revision. Old entries
+share the same LRU budget until evicted. Ordinary message and note writes do
+not change the vector revision.
+
+The native prototype was benchmarked against `bf1a360` with 50,000 chunks per
+notebook, deterministic offline 384-dimensional embeddings, and no LLM
+inference. Each row is the median of three warmed runs, with 28 HTTP requests
+for one notebook or 56 for two. The final availability gate leaves this native
+scoring path enabled and removes the prototype's Rust-off matrix path.
+
+| Notebooks | Clients | Hybrid HTTP p50 / p95 before → after (ms) | Vector rank p50 / p95 before → after (ms) | Peak RSS before → after (MiB) |
+|---:|---:|---:|---:|---:|
+| 1 | 1 | 143 / 169 → 103 / 130 | 54 / 57 → 15 / 18 | 51.1 → 126.8 |
+| 1 | 8 | 1,015 / 1,479 → 569 / 909 | 56 / 279 → 16 / 23 | 77.1 → 155.1 |
+| 2 | 1 | 190 / 231 → 136 / 176 | 71 / 75 → 15 / 18 | 51.5 → 201.5 |
+| 2 | 8 | 1,396 / 1,873 → 822 / 1,339 | 90 / 290 → 16 / 19 | 81.2 → 230.5 |
+
+At eight clients, native HTTP p95 fell **39%** with one notebook and **29%**
+with two. Peak RSS increased by **76–78 MiB** for one notebook and **149–150
+MiB** for two. The runs warmed the cache before timing; they do not measure
+first-query latency, write-heavy workloads, or real model inference.
+
+The initial one-notebook, eight-client Rust-on BM25-only control measured
+667 → 758 ms HTTP p95. Five subsequent alternating baseline/final runs
+(28 requests each) measured **412/651 → 371/652 ms** HTTP p50/p95 and
+**70.5 → 70.4 MiB** peak RSS. Individual p95s ranged from 606–681 ms on
+baseline and 591–673 ms on the final branch. The earlier increase did not
+reproduce; BM25-only does not build or score a matrix.
+
+Ordered retrieval and score fingerprints, history-free ask results, and
+complete citation reports matched baseline with Rust on and off, with and
+without embeddings. The Rust-off checks used the original streaming path.
+
 ## Method
 
 - **Paths measured**: startup (`import shoin.cli`), ingest

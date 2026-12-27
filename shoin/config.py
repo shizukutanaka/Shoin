@@ -482,6 +482,15 @@ def accel_enabled() -> bool:
         "0", "false", "no", "off")
 
 
+def vector_matrix_budget_bytes() -> int:
+    """Process-wide native vector matrix budget (SHOIN_VECTOR_MATRIX_MIB)."""
+    try:
+        mib = int(_get("SHOIN_VECTOR_MATRIX_MIB", "192"))
+    except ValueError:
+        mib = 192
+    return max(0, mib) * 1024 * 1024
+
+
 def export_credit_enabled() -> bool:
     """Attribution line on human-readable exports (SHOIN_EXPORT_CREDIT).
 

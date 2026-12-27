@@ -141,6 +141,7 @@ class TestAccelDispatch(unittest.TestCase):
             store.set_embedding(second, [1.0, 1.0])
             native = mock.Mock(vector_topk=mock.Mock(side_effect=fail_after_first_row))
             with (
+                mock.patch.object(search, "_VECTOR_MATRIX_BUDGET", 0),
                 mock.patch.object(accel, "_shoin_accel", native),
                 mock.patch.object(accel, "_ENABLED", True),
             ):
@@ -166,6 +167,16 @@ class TestAccelDispatch(unittest.TestCase):
         for off in ("0", "false", "no", "off"):
             with mock.patch.dict(os.environ, {"SHOIN_ACCEL": off}):
                 self.assertFalse(config.accel_enabled())
+
+    def test_vector_matrix_budget_config(self) -> None:
+        with (
+            mock.patch.object(config, "_file_config", lambda: {}),
+            mock.patch.dict(os.environ, {}, clear=True),
+        ):
+            self.assertEqual(config.vector_matrix_budget_bytes(), 192 * 1024**2)
+            for value, mib in (("0", 0), ("64", 64), ("invalid", 192)):
+                with mock.patch.dict(os.environ, {"SHOIN_VECTOR_MATRIX_MIB": value}):
+                    self.assertEqual(config.vector_matrix_budget_bytes(), mib * 1024**2)
 
 
 def _fixture_store() -> tuple[Store, int]:
@@ -388,6 +399,19 @@ class TestAccelNativeDifferential(unittest.TestCase):
                 native = accel.vector_topk(query, iter(rows), k)
                 self.assertEqual(native, reference(rows, k), f"k={k}")
             self.assertEqual(accel.vector_topk(query, iter([]), 5), [])
+            matrix_rows = [(cid, raw, norm) for cid, raw, norm in rows if len(raw) == 16]
+            vectors = b"".join(raw for _, raw, _ in matrix_rows)
+            ids = array("q", (cid for cid, _, _ in matrix_rows)).tobytes()
+            sources = array("q", (cid % 2 for cid, _, _ in matrix_rows)).tobytes()
+            norms = array("d", (float("nan") if n is None else n
+                                for _, _, n in matrix_rows)).tobytes()
+            for scope in ([], [1]):
+                selected = [r for r in matrix_rows if not scope or r[0] % 2 in scope]
+                for k in (0, 1, 3, 24):
+                    self.assertEqual(
+                        accel.vector_matrix_topk(query, vectors, ids, sources, norms, scope, k),
+                        reference(selected, k),
+                    )
 
     def test_dense_vector_and_hybrid_hits_match_python(self) -> None:
         rng = random.Random(233)
