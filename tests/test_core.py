@@ -8579,6 +8579,39 @@ class TestSearch(unittest.TestCase):
                 )
                 self.assertEqual(search.vector_search(reader, nb.id, [1.0, 0.0], k=1), [])
 
+    def test_vector_scan_reads_current_embeddings_after_writes(self) -> None:
+        from shoin import search
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "vector.db"
+            with Store(path) as reader, Store(path) as writer:
+                nb = writer.create_notebook("vectors")
+                src = writer.add_source(nb.id, "txt", "Report", "mem://report", "digest")
+                first, = writer.add_chunks(src.id, ["Original"])
+                writer.set_embedding(first, [1.0, 0.0])
+                writer.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+                def hits():
+                    return [
+                        (hit.text, hit.vec)
+                        for hit in search.vector_search(reader, nb.id, [1.0, 0.0], k=2)
+                    ]
+
+                with reader.read_snapshot():
+                    self.assertEqual(hits(), [("Original", 1.0)])
+                    writer.set_embedding(first, [0.0, 1.0])
+                    self.assertEqual(hits(), [("Original", 1.0)])
+                self.assertEqual(hits(), [])
+                second, = writer.add_chunks(src.id, ["Added"])
+                writer.set_embedding(second, [1.0, 0.0])
+                self.assertEqual(hits(), [("Added", 1.0)])
+                replacement, = writer.replace_chunks_for_source(src.id, ["Replacement"])
+                writer.set_embedding(replacement, [1.0, 0.0])
+                writer.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                self.assertEqual(hits(), [("Replacement", 1.0)])
+                writer.delete_source(src.id)
+                self.assertEqual(hits(), [])
+
     def test_vector_search_serializes_scans_but_not_hydration(self) -> None:
         from shoin import search
 
@@ -10325,6 +10358,19 @@ class TestDebugAid(unittest.TestCase):
 
 
 class TestQA(unittest.TestCase):
+    def test_retrieve_prepared_only_queues_hybrid_queries(self) -> None:
+        from shoin import qa
+
+        with make_store() as store, patch.object(qa, "retrieve") as retrieve:
+            def record_lock(*args, **kwargs):
+                return qa._HYBRID_RETRIEVAL.locked()
+
+            retrieve.side_effect = record_lock
+            self.assertTrue(qa.retrieve_prepared(store, None, ["query"], [[1.0]]))
+            self.assertFalse(qa.retrieve_prepared(store, None, ["query"], [None]))
+
+        self.assertFalse(qa._HYBRID_RETRIEVAL.locked())
+
     def test_ask_flags_cited_count_that_only_matches_inside_another_count(self) -> None:
         from shoin.qa import ask
 
@@ -23104,7 +23150,7 @@ _DYNAMIC_COMPILE_CATALOG = {
     "citation.py:788", "citation.py:792", "citation.py:804",
     "citation.py:805", "citation.py:842", "citation.py:855",
     "citation.py:1451", "citation.py:1899", "citation.py:2240",
-    "qa.py:288",  # Escaped query spelling variants with fixed word boundaries.
+    "qa.py:289",  # Escaped query spelling variants with fixed word boundaries.
     # +2 by the v0.2.750 import block (accel / sqlite3).
     "search.py:79",
     # shifted +153 by the v0.2.662 synonym-table block (952 -> 1105);
@@ -28431,7 +28477,7 @@ class TestResidualGuards(unittest.TestCase):
             # fields) — monotonic durations, not clock reads.
             "pipeline.py": ["time.monotonic", "time.monotonic"],
             "ocr.py": ["time.monotonic", "time.monotonic"],  # OCR deadline and time remaining.
-            "qa.py": ["threading.Lock", "time.monotonic", "time.monotonic"],
+            "qa.py": ["threading.Lock", "threading.Lock", "time.monotonic", "time.monotonic"],
             # v0.2.745: the bigram-LRU check-and-evict is serialized — same
             # bounded-cache pattern as qa.py's _QUERY_VEC_LOCK.
             # The fallback scorer slot is nonblocking; contention uses batches.

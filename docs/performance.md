@@ -1747,6 +1747,96 @@ measures a synthetic workload on one host, not learned semantic embeddings,
 real inference, cold disks, or concurrent writes. With repeated questions
 the query-embedding stage mostly measures cache hits.
 
+### Offline hybrid ask: admit retrieval before the vector queue
+
+In the 50,000-chunk, 384-dimensional mixed workload with eight clients
+and Rust enabled, a baseline request spent a median 638 ms waiting for
+the server's generation lock and 189 ms in the vector stage (58 ms inside
+ranking). FTS and LIKE fallback took 69 and 100 ms respectively, versus
+under 1 ms for vector hydration or context assembly, 3 ms for citation
+verification of the degraded answer, and 5 ms for the rest of dispatch.
+These are per-stage medians, not additive; they describe different
+requests. The sampled server serializes saved-question runs under the
+generation lock, and SSE asks acquire that lock for generation after
+retrieval. The shared wait is present even when the benchmark's offline
+backend reports that no LLM is available.
+
+A control that narrowed the generation lock to only the model call
+removed that wait, but moved contention into the SQLite retrieval
+stages. In that control, Rust-on eight-client BM25-only HTTP p95 rose
+from 632 to 1,847 ms, and the ungated hybrid retrieval also got slower.
+We retain the generation lock as originally scoped. The prepared hybrid
+retrieval path now admits one whole retrieval at a time, before FTS,
+fallback and vector can contend with one another. It does not hold the
+new lock for embedding or query rewrites, context assembly, generation,
+or citation verification, and requests with no query vectors bypass it.
+The existing vector scan lock still protects direct vector callers.
+This means hybrid requests in different notebooks also wait for their
+turn; it does not cache embeddings, map database files, or change the
+SQLite snapshot, ranking, or score arithmetic.
+
+For the Python fallback, a direct control over 50,000 materialized
+384-float BLOBs took 254 ms with the original array and rounded-product
+sum, 281 ms with `memoryview.cast("f")`, 327 ms with an intermediate
+list, and 357 ms with `struct.unpack`. Those alternatives agreed
+exactly. Python 3.12's `math.sumprod` over a memoryview took 145 ms
+but differed on 20,986 of the 50,000 dot products: it accumulates
+products with more precision instead of summing individually rounded
+products. Division by the norms does not reliably erase the difference:
+one three-dimensional control gave scores `0x1.053c87719d9edp-3` and
+`0x1.053c87719d9efp-3` respectively. The Python scoring kernel is
+unchanged.
+
+```sh
+PYO3_PYTHON="$PWD/.venv/bin/python" rust/shoin-accel/build.sh
+SHOIN_ACCEL=1 PYTHONPATH=. /usr/bin/time -l .venv/bin/python \
+  scripts/benchmark_ask.py --dimensions 384 --chunks 50000 --clients 8 \
+  --notebooks 2 --repeats 2
+```
+
+Both notebooks reside in one database. Each trial warms the queries
+before timing 28 requests with one notebook or 56 with two; the driver
+alternates notebooks after each pair of JSON/SSE requests. For the
+comparison, each run took a fresh copy of a common seeded database.
+Peak RSS includes the benchmark driver and requests, not fixture
+generation. Use `--notebooks 1 --dimensions 0` for the BM25-only control
+and `SHOIN_ACCEL=0` to disable Rust. The driver uses fake offline
+embeddings and does not measure inference on a local model.
+
+Results on macOS arm64, Python 3.12 and SQLite 3.54.1, compared with
+`b91c3b7`. Each number is the median of three non-overlapping runs
+(2,016 measured requests across the matrix). Latencies are p50 / p95
+in ms; peak RSS is in MiB. The vector column excludes the new hybrid
+admission wait but includes any wait for the existing vector lock.
+
+| Workload | Rust | HTTP before → after | Vector before → after | Peak RSS before → after |
+|---|---|---:|---:|---:|
+| 50k, 1 client | On | 133 / 162 → 137 / 168 | 49 / 53 → 52 / 57 | 51 → 51 |
+| 50k, 1 client | Off | 404 / 528 → 413 / 535 | 296 / 309 → 303 / 311 | 51 → 50 |
+| 50k, 8 clients | On | 953 / 1,454 → 1,022 / 1,260 | 146 / 482 → 49 / 53 | 76 → 55 |
+| 50k, 8 clients | Off | 3,516 / 4,443 → 3,311 / 4,079 | 587 / 1,997 → 301 / 317 | 79 → 55 |
+| 2 × 50k, 8 clients total | On | 1,397 / 1,859 → 1,379 / 1,910 | 162 / 526 → 65 / 69 | 82 → 56 |
+| 2 × 50k, 8 clients total | Off | 4,001 / 5,521 → 3,639 / 5,243 | 912 / 1,777 → 317 / 325 | 84 → 54 |
+| BM25 only, 1 client | On | 65 / 88 → 63 / 91 | — | 51 → 51 |
+| BM25 only, 1 client | Off | 86 / 198 → 86 / 199 | — | 50 → 50 |
+| BM25 only, 8 clients | On | 378 / 606 → 455 / 691 | — | 69 → 72 |
+| BM25 only, 8 clients | Off | 547 / 911 → 714 / 1,006 | — | 66 → 67 |
+
+For the Rust-on one-notebook, eight-client workload, FTS p95 was
+389 → 43 ms and fallback p95 was 341 → 100 ms. Median generation-lock
+wait was 638 → 669 ms; the new hybrid queue added a median 176 ms.
+The end-to-end tail improvement comes from less time spent contending
+inside retrieval; it does not eliminate waiting. The one-notebook
+Rust-on median and two-notebook Rust-on p95 did not improve.
+Concurrent ingestion and the lifetime of queued read snapshots were
+not benchmarked.
+
+The BM25-only eight-client timings were noisier than the hybrid result.
+In a separate three-run comparison focused on BM25, HTTP went from
+480 / 670 to 460 / 701 ms with Rust and 549 / 924 to 556 / 930 ms
+without Rust. The large median increase in the table did not repeat.
+The new hybrid lock is not acquired on that path.
+
 ## Method
 
 - **Paths measured**: startup (`import shoin.cli`), ingest

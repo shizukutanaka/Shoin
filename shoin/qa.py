@@ -18,6 +18,7 @@ import time
 import unicodedata
 from collections import Counter, OrderedDict
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from typing import Protocol
 
@@ -886,6 +887,9 @@ def prepare_retrieval(
     return queries, vecs
 
 
+_HYBRID_RETRIEVAL = threading.Lock()
+
+
 def retrieve_prepared(
     store: Store,
     notebook_id: int | None,
@@ -914,11 +918,15 @@ def retrieve_prepared(
         else:
             settings = store.notebook_settings(notebook_id)
             k = int(settings.get("top_k") or TOP_K)
-    if len(queries) == 1:
-        return retrieve(
-            store, notebook_id, queries[0], query_vec=vecs[0], k=k, source_ids=source_ids
-        )
-    return retrieve_multi(store, notebook_id, queries, vecs, k=k, source_ids=source_ids)
+    # A competing hybrid query can run FTS or fallback while a vector scan
+    # holds its own lock, competing for the GIL at every SQLite cursor step.
+    # Admit the whole hybrid retrieval together; BM25-only requests stay out.
+    with _HYBRID_RETRIEVAL if any(vecs) else nullcontext():
+        if len(queries) == 1:
+            return retrieve(
+                store, notebook_id, queries[0], query_vec=vecs[0], k=k, source_ids=source_ids
+            )
+        return retrieve_multi(store, notebook_id, queries, vecs, k=k, source_ids=source_ids)
 
 
 def check_source_scope(
