@@ -607,6 +607,48 @@ MIGRATIONS: list[tuple[int, str]] = [
           FROM chunks c LEFT JOIN chunks_normalized n ON n.id=c.id;
         """,
     ),
+    (
+        20,
+        """
+        CREATE TABLE IF NOT EXISTS vector_matrix_revision (
+            id INTEGER PRIMARY KEY CHECK(id = 1),
+            token BLOB NOT NULL
+        );
+        INSERT OR IGNORE INTO vector_matrix_revision VALUES (1, randomblob(16));
+        CREATE TRIGGER IF NOT EXISTS vector_matrix_chunk_insert AFTER INSERT ON chunks BEGIN
+            UPDATE vector_matrix_revision SET token = randomblob(16) WHERE id = 1;
+        END;
+        CREATE TRIGGER IF NOT EXISTS vector_matrix_chunk_delete AFTER DELETE ON chunks BEGIN
+            UPDATE vector_matrix_revision SET token = randomblob(16) WHERE id = 1;
+        END;
+        CREATE TRIGGER IF NOT EXISTS vector_matrix_chunk_update
+            AFTER UPDATE ON chunks BEGIN
+            UPDATE vector_matrix_revision SET token = randomblob(16) WHERE id = 1;
+        END;
+        CREATE TRIGGER IF NOT EXISTS vector_matrix_source_insert AFTER INSERT ON sources BEGIN
+            UPDATE vector_matrix_revision SET token = randomblob(16) WHERE id = 1;
+        END;
+        CREATE TRIGGER IF NOT EXISTS vector_matrix_source_delete AFTER DELETE ON sources BEGIN
+            UPDATE vector_matrix_revision SET token = randomblob(16) WHERE id = 1;
+        END;
+        CREATE TRIGGER IF NOT EXISTS vector_matrix_source_update
+            AFTER UPDATE ON sources BEGIN
+            UPDATE vector_matrix_revision SET token = randomblob(16) WHERE id = 1;
+        END;
+        CREATE TRIGGER IF NOT EXISTS vector_matrix_model_insert
+            AFTER INSERT ON settings WHEN new.key = 'embed_model' BEGIN
+            UPDATE vector_matrix_revision SET token = randomblob(16) WHERE id = 1;
+        END;
+        CREATE TRIGGER IF NOT EXISTS vector_matrix_model_delete
+            AFTER DELETE ON settings WHEN old.key = 'embed_model' BEGIN
+            UPDATE vector_matrix_revision SET token = randomblob(16) WHERE id = 1;
+        END;
+        CREATE TRIGGER IF NOT EXISTS vector_matrix_model_update
+            AFTER UPDATE ON settings WHEN old.key = 'embed_model' OR new.key = 'embed_model' BEGIN
+            UPDATE vector_matrix_revision SET token = randomblob(16) WHERE id = 1;
+        END;
+        """,
+    ),
 ]
 
 
@@ -1230,6 +1272,10 @@ class Store:
 
     def close(self) -> None:
         self.conn.close()
+
+    def vector_matrix_token(self) -> bytes | None:
+        row = self.conn.execute("SELECT token FROM vector_matrix_revision WHERE id = 1").fetchone()
+        return bytes(row[0]) if row is not None else None
 
     def __enter__(self) -> Store:
         return self

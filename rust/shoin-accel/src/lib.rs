@@ -135,32 +135,104 @@ fn rank_vectors<const COMPENSATED: bool>(
         if dim != query.len() {
             continue; // dimension mismatch scores 0.0 in Python → excluded
         }
-        let vn = match stored {
-            Some(v) => v,
-            None => sum_floats::<COMPENSATED>(blob_floats(bytes).map(|v| v * v)).sqrt(),
-        };
-        if vn == 0.0 {
-            continue; // zero norm scores 0.0 in Python → excluded
-        }
-        let dot =
-            sum_floats::<COMPENSATED>(query.iter().zip(blob_floats(bytes)).map(|(q, v)| q * v));
-        let score = dot / (qn * vn);
-        if score.is_finite() && score > 0.0 {
-            let hit = VectorHit { score, order, id };
-            if best.len() < k {
-                best.push(hit);
-            } else if let Some(mut worst) = best.peek_mut() {
-                if hit < *worst {
-                    *worst = hit;
-                }
-            }
-        }
+        offer_vector::<COMPENSATED>(&mut best, k, query, qn, id, order, bytes, stored);
     }
     Ok(best
         .into_sorted_vec()
         .into_iter()
         .map(|h| (h.id, h.score))
         .collect())
+}
+
+#[pyfunction]
+fn vector_matrix_topk(
+    query: Vec<f64>,
+    vectors: &Bound<'_, PyBytes>,
+    ids: &Bound<'_, PyBytes>,
+    sources: &Bound<'_, PyBytes>,
+    norms: &Bound<'_, PyBytes>,
+    source_ids: Vec<i64>,
+    k: usize,
+) -> PyResult<Vec<(i64, f64)>> {
+    let py = vectors.py();
+    let version = py.version_info();
+    let (vectors, ids, sources, norms) = (
+        vectors.as_bytes(), ids.as_bytes(), sources.as_bytes(), norms.as_bytes(),
+    );
+    let stride = query.len() * 4;
+    let count = ids.len() / 8;
+    if ids.len() != count * 8 || sources.len() != ids.len() || norms.len() != ids.len()
+        || stride.checked_mul(count) != Some(vectors.len())
+    {
+        return Err(PyValueError::new_err("inconsistent vector matrix dimensions"));
+    }
+    if stride == 0 || k == 0 {
+        return Ok(Vec::new());
+    }
+    Ok(py.allow_threads(|| {
+        let rows = vectors.chunks_exact(stride).zip(ids.chunks_exact(8))
+            .zip(sources.chunks_exact(8)).zip(norms.chunks_exact(8))
+            .enumerate().filter_map(|(order, (((blob, id), source), norm))| {
+                if !source_ids.is_empty()
+                    && !source_ids.contains(&i64::from_ne_bytes(source.try_into().unwrap()))
+                {
+                    return None;
+                }
+                Some((order, i64::from_ne_bytes(id.try_into().unwrap()), blob,
+                      f64::from_ne_bytes(norm.try_into().unwrap())))
+            });
+        if (version.major, version.minor) >= (3, 12) {
+            rank_matrix::<true>(&query, rows, k)
+        } else {
+            rank_matrix::<false>(&query, rows, k)
+        }
+    }))
+}
+
+fn rank_matrix<'a, const COMPENSATED: bool>(
+    query: &[f64],
+    rows: impl Iterator<Item = (usize, i64, &'a [u8], f64)>,
+    k: usize,
+) -> Vec<(i64, f64)> {
+    let qn = sum_floats::<COMPENSATED>(query.iter().map(|v| v * v)).sqrt();
+    let mut best = BinaryHeap::<VectorHit>::new();
+    if qn != 0.0 {
+        for (order, id, blob, norm) in rows {
+            let stored = (!norm.is_nan()).then_some(norm);
+            offer_vector::<COMPENSATED>(&mut best, k, query, qn, id, order, blob, stored);
+        }
+    }
+    best.into_sorted_vec().into_iter().map(|h| (h.id, h.score)).collect()
+}
+
+fn offer_vector<const COMPENSATED: bool>(
+    best: &mut BinaryHeap<VectorHit>,
+    k: usize,
+    query: &[f64],
+    qn: f64,
+    id: i64,
+    order: usize,
+    blob: &[u8],
+    stored: Option<f64>,
+) {
+    let vn = stored.unwrap_or_else(|| {
+        sum_floats::<COMPENSATED>(blob_floats(blob).map(|v| v * v)).sqrt()
+    });
+    if vn == 0.0 {
+        return;
+    }
+    let dot = sum_floats::<COMPENSATED>(query.iter().zip(blob_floats(blob)).map(|(q, v)| q * v));
+    let score = dot / (qn * vn);
+    if score.is_finite() && score > 0.0 {
+        let hit = VectorHit { score, order, id };
+        if best.len() < k {
+            best.push(hit);
+        } else if let Some(mut worst) = best.peek_mut() {
+            if hit < *worst {
+                *worst = hit;
+            }
+        }
+    }
 }
 
 /// ASCII-only lowercase, byte-wise — SQLite `LOWER()` semantics (SQLite
@@ -469,6 +541,7 @@ fn tail(text: &str, tokens: i64, bounds: &Bound<'_, PyBytes>) -> PyResult<String
 #[pymodule]
 fn _shoin_accel(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(vector_topk, m)?)?;
+    m.add_function(wrap_pyfunction!(vector_matrix_topk, m)?)?;
     m.add_function(wrap_pyfunction!(needle_pool, m)?)?;
     m.add_function(wrap_pyfunction!(estimate_tokens, m)?)?;
     m.add_function(wrap_pyfunction!(tail, m)?)?;

@@ -28,6 +28,7 @@ from collections.abc import Iterator, Sequence
 from collections.abc import Set as AbstractSet
 from contextlib import nullcontext
 from dataclasses import dataclass, field
+from io import BytesIO
 
 from . import accel
 from .chunk import (
@@ -39,7 +40,7 @@ from .chunk import (
     is_cjk,
 )
 from .citation import _ERAS, _KANJI_DIGIT, _numbers_expanded
-from .config import BIGRAM_CACHE_SIZE, TOP_K
+from .config import BIGRAM_CACHE_SIZE, TOP_K, vector_matrix_budget_bytes
 from .store import Store, _search_pool_score, normalize_search
 
 _WORD_RE = re.compile(r"[A-Za-z0-9_]+")
@@ -1403,6 +1404,14 @@ def _rank_vector_rows(
     scope_params: list[str],
     exclusion: str | None,
 ) -> list[tuple[int, float]]:
+    if (
+        notebook_id is not None and exclusion is None and _VECTOR_MATRIX_BUDGET
+        and accel.vector_matrix_available()
+    ):
+        matrix = _vector_matrix(store, notebook_id, len(query_vec))
+        if matrix is not None:
+            return matrix.rank(query_vec, k, json.loads(scope_params[0]))
+
     def _scan() -> sqlite3.Cursor:
         cur = store.conn.cursor()
         cur.row_factory = None
@@ -2386,3 +2395,102 @@ def _synonym_phrases(query: str) -> list[str]:
                     found[phrase] = None
         end = word.end()
     return list(found)
+
+
+_VECTOR_MATRIX_BUDGET = vector_matrix_budget_bytes()
+
+
+@dataclass(frozen=True, slots=True)
+class _VectorMatrix:
+    vectors: bytes
+    ids: bytes
+    sources: bytes
+    norms: bytes
+
+    @property
+    def size(self) -> int:
+        return len(self.vectors) + len(self.ids) + len(self.sources) + len(self.norms) + 1024
+
+    def rank(
+        self, query: list[float], k: int, source_ids: list[int],
+    ) -> list[tuple[int, float]]:
+        ranked = accel.vector_matrix_topk(
+            query, self.vectors, self.ids, self.sources, self.norms, source_ids, k,
+        )
+        if ranked is not None:
+            return ranked
+        vecs = memoryview(self.vectors).cast("f")
+        ids = memoryview(self.ids).cast("q")
+        sources = memoryview(self.sources).cast("q")
+        norms = memoryview(self.norms).cast("d")
+        dim = len(query)
+        qn = _vec_norm(query)
+        allowed = set(source_ids)
+
+        def positive() -> Iterator[tuple[int, float]]:
+            for offset, (cid, sid, norm) in enumerate(zip(ids, sources, norms, strict=True)):
+                if allowed and sid not in allowed:
+                    continue
+                vec = vecs[offset * dim:(offset + 1) * dim]
+                vn = _vec_norm(vec) if math.isnan(norm) else norm
+                score = _cosine_with_norms(query, qn, vec, vn)
+                if score > 0.0:
+                    yield cid, score
+
+        return heapq.nlargest(k, positive(), key=lambda hit: hit[1])
+
+
+# Cache lookups, builds and eviction all run under _VECTOR_SCORER.
+_VECTOR_MATRICES: OrderedDict[tuple[bytes, int, int], _VectorMatrix] = OrderedDict()
+
+
+def _vector_matrix(store: Store, notebook_id: int, dim: int) -> _VectorMatrix | None:
+    # The revision SELECT is in the same WAL snapshot as the corpus and hydration,
+    # including when the caller pinned that snapshot before entering vector_search.
+    token = store.vector_matrix_token()
+    if token is None:
+        return None
+    key = (token, notebook_id, dim)
+    existing = _VECTOR_MATRICES.get(key)
+    if existing is not None:
+        _VECTOR_MATRICES.move_to_end(key)
+        return existing
+    stride = dim * 4
+    count = store.conn.execute(
+        "SELECT count(*) FROM chunks c JOIN sources s ON s.id = c.source_id"
+        " WHERE s.notebook_id = ? AND typeof(c.embedding) = 'blob' AND length(c.embedding) = ?",
+        (notebook_id, stride),
+    ).fetchone()[0]
+    size = count * (stride + 24) + 1024
+    if not count or size > _VECTOR_MATRIX_BUDGET:
+        return None
+    total = sum(matrix.size for matrix in _VECTOR_MATRICES.values())
+    while total + size > _VECTOR_MATRIX_BUDGET:
+        total -= _VECTOR_MATRICES.popitem(last=False)[1].size
+    vectors = BytesIO()
+    vectors.seek(count * stride - 1)
+    vectors.write(b"\0")
+    vectors.seek(0)
+    ids = array.array("q")
+    sources = array.array("q")
+    norms = array.array("d")
+    cursor = store.conn.cursor()
+    cursor.row_factory = None
+    cursor.execute(
+        "SELECT c.id, c.embedding, c.embedding_norm, c.source_id FROM chunks c"
+        " JOIN sources s ON s.id = c.source_id"
+        " WHERE (? IS NULL OR s.notebook_id = ?) AND c.embedding IS NOT NULL",
+        (notebook_id, notebook_id),
+    )
+    for cid, blob, norm, sid in cursor:
+        if not isinstance(blob, bytes) or len(blob) != stride:
+            continue
+        if norm is not None and not isinstance(norm, (int, float)):
+            return None
+        vectors.write(blob)
+        ids.append(cid)
+        sources.append(sid)
+        norms.append(math.nan if norm is None else norm)
+    matrix = _VectorMatrix(vectors.getvalue(), ids.tobytes(), sources.tobytes(), norms.tobytes())
+    _VECTOR_MATRICES[key] = matrix
+    return matrix

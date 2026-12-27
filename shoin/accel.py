@@ -73,6 +73,30 @@ def vector_topk(
     return _call(native.vector_topk, query, rows, k)
 
 
+def _vector_matrix_kernel() -> Callable[..., list[tuple[int, float]]] | None:
+    native = _shoin_accel
+    if native is None or not _ENABLED:
+        return None
+    kernel: Callable[..., list[tuple[int, float]]] | None = getattr(
+        native, "vector_matrix_topk", None,
+    )
+    return kernel
+
+
+def vector_matrix_available() -> bool:
+    """True when the enabled extension includes the matrix kernel."""
+    return _vector_matrix_kernel() is not None
+
+
+def vector_matrix_topk(
+    query: list[float], vectors: bytes, ids: bytes, sources: bytes, norms: bytes,
+    source_ids: list[int], k: int,
+) -> list[tuple[int, float]] | None:
+    kernel = _vector_matrix_kernel()
+    return None if kernel is None else _call(kernel, query, vectors, ids, sources, norms,
+                                             source_ids, k)
+
+
 def needle_pool(
     rows: Iterator[tuple[int, str, str]],
     needles: list[str],
