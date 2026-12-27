@@ -1168,6 +1168,41 @@ citation reports matched the baseline with Rust and deterministic
 embeddings independently on and off. An injected failure on the second
 chunk left no partial rows or FTS changes and restored the trigger.
 
+## Startup with a legacy database
+
+Opening a synthetic 50,000-chunk database on the PR #537 baseline took
+4.94 s at schema 4, 3.64 s at schema 15, and 1.79 s at schema 18.
+Reopening an already migrated file took about 1 ms. A per-migration
+profile of the schema-4 upgrade attributed nearly all elapsed time
+to the intermediate FTS backfill (v5), normalized FTS rebuild (v16),
+and normalized search-field backfill (v19).
+
+A direct schema-4 upgrade now applies v5–v16 in one write transaction
+and builds only the final FTS index. Intermediate-version upgrades still
+build the index appropriate to their target schema. If the combined
+transaction fails, it rolls back and retries with the original
+per-version upgrades, which keep the intermediate indexes usable.
+The v19 backfill also computes each normalized field once per row
+and stores only fields that differ from the originals.
+
+The medians below are from three interleaved opens per version, using
+fresh copies of the same database with English and full-width Japanese
+search terms. Timings include migration and commit but not copying the
+database or closing the connection. Measured on a shared Mac with
+Python 3.12 and SQLite 3.54.1:
+
+| Starting schema | Wall time before → after | Process CPU before → after |
+|---|---:|---:|
+| 4 | 4.98 → 3.05 s (39% less) | 4.08 → 2.33 s |
+| 15 | 3.27 → 2.63 s (20% less) | 2.75 → 2.27 s |
+| 18 | 1.45 → 0.90 s (38% less) | 1.30 → 0.78 s |
+
+The final schema and data, ranked FTS matches and scores, retrieval,
+answers, and citation reports matched for upgrades from schemas 4, 6,
+15, and 18 with Rust and deterministic embeddings independently enabled
+and disabled. SQLite's internal FTS pages and random cache revision
+tokens are not application outputs.
+
 ## Large-notebook lexical retrieval
 
 Run the offline benchmark from the repository root:
