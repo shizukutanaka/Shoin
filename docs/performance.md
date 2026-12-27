@@ -915,6 +915,74 @@ process peak RSS across the entire three-size run including fixture creation
 was 122.7 → 121.0 MiB. These are synthetic lexical results, not a measurement
 of real-document recall, embeddings, or the optional native accelerator.
 
+### Short-term BM25 candidate prefilter
+
+FTS5 trigram cannot index terms such as `避難` by themselves. Before this
+change, the fallback called the Python scorer on every in-scope chunk, or
+streamed every normalized row into Rust. In a 50,000-chunk probe, a single
+match for `避難` took 50,000 Python scorer calls before and one after. The
+FTS-only control (`inspection`) took zero scorer calls on both versions.
+
+Migration 19 stores only fields that differ under NFKC, leaving the citation
+text and trigram index untouched. For up to four needles, SQLite scans the
+normalized fields for literal substrings and sends only possible matches to
+the existing scorers. The match check may admit extra rows (e.g. past a NUL
+on the Python path); it does not change the score, tie-break, or pool cap.
+The prefilter still scans scoped rows and helps less on frequent substrings.
+Queries with more than four needles keep the original scan: applying the SQL
+filter to the 66-needle era query in a trial was slower than scoring directly.
+
+On macOS arm64, Python 3.11.18 / SQLite 3.53.1, versus `c724038`:
+
+```sh
+SHOIN_ACCEL=0 python scripts/benchmark_retrieval.py --chunks 50000 --repeats 7 --profile
+for clients in 4 8 16; do
+  SHOIN_ACCEL=0 python scripts/soak_server.py --clients "$clients" --chunks 49000 --requests 160
+done
+```
+
+| 50,000 chunks, one client (median ms) | Before | After |
+|---|---:|---:|
+| Short Japanese (`免疫`) | 104.54 | 33.17 |
+| English (`evacuation generator`, expands to `避難`) | 148.12 | 80.93 |
+| Era/budget (66 needles) | 388.05 | 389.42 |
+| Compound | 473.22 | 468.69 |
+
+| Concurrent clients, 49,000 starting chunks | Search p50 / p95 / p99 before (ms) | After (ms) | Peak RSS before → after (MiB) |
+|---:|---:|---:|---:|
+| 4 | 1538.34 / 1691.68 / 1693.67 | 476.39 / 489.52 / 491.47 | 63.47 → 56.52 |
+| 8 | 4843.75 / 5277.53 / 5380.79 | 767.44 / 875.21 / 886.82 | 71.95 → 64.03 |
+| 16 | 6912.61 / 9079.59 / 9141.58 | 860.15 / 1091.68 / 1137.81 | 99.95 → 85.38 |
+
+The mixed HTTP runs used one run per configuration (32 searches and 192
+total requests each), with zero request errors, HTTP 5xx, or logged busy
+errors. Treat p99 as an observed tail, not a stable percentile estimate.
+Latency measurements used the Python fallback, not Rust.
+
+In three separate Store trials per version, adding a 2,000-section Markdown
+document to 48,000 synthetic chunks took 51.37 → 46.74 ms median; replacing
+it with changed text via re-extraction took 84.38 → 81.10 ms. These small
+timing differences do not establish a write speedup. The checkpointed DB
+grew from 18,432,000 to 18,923,520 bytes (+2.7%); 4,800 seed rows contained
+width variants. Size overhead depends on how much text NFKC changes.
+
+`PYTHONPATH=. python scripts/eval_retrieval.py --set all --fingerprints`
+hashes ordered retrieval results including hit text, provenance, and scores.
+All 121 cases matched before and after with both `SHOIN_ACCEL=0` and
+`SHOIN_ACCEL=1`. Matching SHA-256 prefixes:
+
+| Set | Cases | Digest prefix |
+|---|---:|---|
+| dev | 19 | `5203cee926363c22` |
+| heldout | 44 | `5cf5d5ae3e4b88987` |
+| crosslingual | 16 | `4e90e3c0f552db5c` |
+| compound | 32 | `7f928730403289e9` |
+| transfer | 10 | `25e56ffd10440d84` |
+
+The four ordered-hit fingerprints in the single-client benchmark matched
+as well. These measurements use synthetic data and do not measure real
+document migration time or native-accelerator latency.
+
 ## Method
 
 - **Paths measured**: startup (`import shoin.cli`), ingest

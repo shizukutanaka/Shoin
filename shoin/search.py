@@ -959,6 +959,47 @@ def bm25_search(
     return like_hits[:k]
 
 
+_POOL_PREFILTER_MAX_NEEDLES = 4
+
+
+def _pool_candidates(
+    notebook_id: int | None,
+    scope_params: list[str],
+    needles: list[str],
+    exclusion: str | None,
+    *,
+    normalized: bool,
+) -> tuple[str, str, list[int | str | None]]:
+    cte = ""
+    source = "chunks_search" if normalized else "chunks"
+    prefilter = ""
+    params: list[int | str | None] = []
+    if len(needles) <= _POOL_PREFILTER_MAX_NEEDLES:
+        source = "chunks_pool_fields"
+        cte = (
+            "pool_needles AS MATERIALIZED (SELECT CAST(lower(value) AS BLOB) AS value"
+            " FROM json_each(?)), "
+        )
+        # Check literal ASCII-folded bytes like the scorers. Matches past a
+        # NUL can pass the filter, but the Python scorer still ignores them.
+        params.append(json.dumps(needles))
+        prefilter = (
+            " AND EXISTS (SELECT 1 FROM pool_needles AS needle"
+            " WHERE instr(CAST(lower(n.text) AS BLOB), needle.value) > 0"
+            " OR instr(CAST(lower(n.context) AS BLOB), needle.value) > 0)"
+        )
+    where = (
+        " FROM " + source + " n JOIN sources s ON s.id = n.source_id"
+        " WHERE (? IS NULL OR s.notebook_id = ?)"
+        " AND (json_array_length(?) = 0 OR s.id IN (SELECT value FROM json_each(?)))"
+        + prefilter
+        + " AND (? IS NULL OR NOT (shoin_search_matches(?, n.text)"
+        " OR shoin_search_matches(?, n.context)))"
+    )
+    params.extend((notebook_id, notebook_id, *scope_params, exclusion, exclusion, exclusion))
+    return cte, where, params
+
+
 def _like_pool_accel(
     store: Store,
     notebook_id: int | None,
@@ -973,24 +1014,20 @@ def _like_pool_accel(
     same candidate set (score > 0 under the SQL's own formula — ASCII-
     folded non-overlapping occurrence counts in text plus the flat
     context bonus), the same order (score DESC, id ASC), the same cap.
-    It streams (id, text, context) from a plain SELECT instead of
-    evaluating a per-needle SQL expression over LOWER()ed text for every
-    row, and only the <=cap survivors are hydrated with the wide
-    columns. _needle_score still computes every pooled chunk's real
-    score in Python afterwards, exactly as on the SQL path.
+    It streams (id, text, context) into Rust and hydrates only the <=cap
+    survivors. _needle_score still computes every pooled chunk's final
+    score in Python, exactly as on the SQL path.
     """
+    cte, where, params = _pool_candidates(
+        notebook_id, scope_params, needles, exclusion, normalized=True,
+    )
     rows = store.conn.cursor()
     rows.row_factory = None
     try:
         rows.execute(
-            "SELECT n.id, n.text, n.context FROM chunks_search n"
-            " JOIN sources s ON s.id = n.source_id"
-            " WHERE (? IS NULL OR s.notebook_id = ?)"
-            " AND (json_array_length(?) = 0"
-            " OR s.id IN (SELECT value FROM json_each(?)))"
-            " AND (? IS NULL OR NOT (shoin_search_matches(?, n.text)"
-            " OR shoin_search_matches(?, n.context)))",
-            (notebook_id, notebook_id, *scope_params, exclusion, exclusion, exclusion),
+            "".join(("WITH ", cte, "candidates AS (SELECT n.id, n.text, n.context", where,
+                     ") SELECT id, text, context FROM candidates")),
+            params,
         )
         pool = accel.needle_pool(iter(rows), needles, like_cap, _CTX_BM25_WEIGHT)
     finally:
@@ -1020,34 +1057,29 @@ def _like_pool_rows(
     """Candidate rows for bm25_search's LIKE fallback, best first.
 
     The Rust kernel is tried first (see _like_pool_accel); when absent,
-    disabled, or failed, score each row with a single SQLite callback.
+    disabled, or failed, score positive candidates with a SQLite callback.
     """
     like_cap = max(k * 10, 2000)
     if accel.available():
         pooled = _like_pool_accel(store, notebook_id, scope_params, needles, like_cap, exclusion)
         if pooled is not None:
             return pooled
+    cte, where, params = _pool_candidates(
+        notebook_id, scope_params, needles, exclusion, normalized=False,
+    )
+    prefix_params = params[:1] if cte else []
+    scope = params[1:] if cte else params
     # Materialize only scores and IDs, not normalized copies of the notebook.
     # Rank by the combined score before applying the pool cap.
     return store.conn.execute(
-        "WITH scored AS MATERIALIZED ("
-        " SELECT n.id, shoin_pool_score(n.text, n.context, ?, ?) AS score"
-        " FROM chunks n"
-        " JOIN sources s ON s.id = n.source_id"
-        " WHERE (? IS NULL OR s.notebook_id = ?)"
-        " AND (json_array_length(?) = 0"
-        " OR s.id IN (SELECT value FROM json_each(?)))"
-        " AND (? IS NULL OR NOT (shoin_search_matches(?, n.text)"
-        " OR shoin_search_matches(?, n.context))))"
+        "".join(("WITH ", cte, "scored AS MATERIALIZED ("
+        " SELECT n.id, shoin_pool_score(n.text, n.context, ?, ?) AS score", where, ")"
         ", ranked AS (SELECT id, score FROM scored WHERE score > 0"
         " ORDER BY score DESC, id LIMIT ?)"
         " SELECT c.id, c.source_id, c.text, c.context, c.seq"
         " FROM ranked JOIN chunks c ON c.id = ranked.id"
-        " ORDER BY ranked.score DESC, c.id",
-        [
-            json.dumps(needles), _CTX_BM25_WEIGHT, notebook_id, notebook_id, *scope_params,
-            exclusion, exclusion, exclusion, like_cap,
-        ],
+        " ORDER BY ranked.score DESC, c.id")),
+        [*prefix_params, json.dumps(needles), _CTX_BM25_WEIGHT, *scope, like_cap],
     ).fetchall()
 
 
