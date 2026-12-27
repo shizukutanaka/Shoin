@@ -739,6 +739,94 @@ estimates. Write tails were mixed, replacement shares one small source, and
 the driver exercised neither native acceleration nor real documents, larger
 writes, or model inference.
 
+### Concurrent large-source writes
+
+```sh
+SHOIN_ACCEL=0 python scripts/soak_server.py --clients 8 --chunks 33000 \
+  --large-source-chunks 2000 --requests 160
+SHOIN_ACCEL=0 python scripts/soak_server.py --clients 16 --chunks 49000 --requests 160
+```
+
+The large-source run starts with 41,000 chunks, including four 2,000-chunk
+Markdown sources. Four clients each upload one new 2,000-chunk source, then
+replace their own preseeded source 19 times with new content. Two other
+clients create and delete notes, and two search the notebook until the last
+large writer finishes. The search query (`generator`) uses FTS without the
+short-term fallback, so it does not reproduce the read bottleneck above.
+The small-source comparison repeats the 16-client mix above unchanged.
+All requests are loopback and use no LLM.
+
+An instrumented baseline run timed the wait for `BEGIN IMMEDIATE` separately
+from the time through commit. Note-add transactions took a median 0.43 ms
+after admission, but waited a median 106 ms and up to 1,793 ms to begin.
+Note deletion held the writer slot for at most 1.28 ms but waited up to
+1,049 ms. A source replacement held it for a median 125 ms, including a
+median 87 ms executing the chunk INSERTs and their FTS triggers, and 25 ms
+committing. The archive, live chunks, FTS changes and revision metadata
+have to commit together; breaking them into separate commits would expose
+inconsistent source and citation snapshots. A control skipped all HTTP
+searches but kept the concurrent writes: note creation and deletion still
+waited up to 1,687 ms and 2,364 ms for `BEGIN IMMEDIATE`, respectively.
+
+Before the change, each request independently competed for SQLite's one
+writer slot. With the busy handler retrying on separate connections, a
+short write could wait through multiple source transactions. Source and
+chunk writes, note changes, chat messages and usage metrics now queue in
+arrival order per database file within a Shoin process. Only the head
+enters SQLite; commit or rollback completes before the next waiter starts.
+Extraction, embedding, and WAL snapshot reads do not join the queue. The
+SQLite busy timeout remains in place for other processes and write paths.
+The queue covers source creation/deletion, chunk addition/replacement,
+note mutation, chat message append and usage counters, not all SQLite
+writes. Source and note transaction boundaries and the schema are unchanged.
+
+Large-source measurements below are medians of three per-run nearest-rank
+percentiles (macOS arm64, Python 3.11.18, SQLite 3.53.1). The baseline is
+`9c6c512` and both versions use the same driver.
+
+| Large-source workload | p50/p95/p99 before (ms) | p50/p95/p99 after (ms) |
+|---|---:|---:|
+| Upload | 152.21 / 1097.86 / 1097.86 | 280.39 / 566.69 / 566.69 |
+| Re-extract | 206.42 / 1341.24 / 4594.47 | 469.81 / 748.95 / 762.80 |
+| Note add | 145.72 / 2295.30 / 3724.61 | 436.94 / 693.65 / 736.48 |
+| Note delete | 2.25 / 487.63 / 1061.82 | 350.16 / 475.54 / 591.17 |
+| Search | 3.13 / 7.72 / 14.95 | 3.10 / 7.98 / 14.67 |
+
+There were zero failed requests, zero HTTP 5xx responses and zero logged
+SQLite busy/locked errors in either set of large-source runs (2,114 and
+2,315 HTTP attempts respectively). The note and search clients keep working
+until the writers finish, so their request counts differ. Median elapsed
+load time rose from 9.08 s to 10.54 s; median process peak RSS rose from
+53.42 to 56.12 MiB. The largest sampled Python thread count was 20 in both
+sets. FIFO reduces the worst waits but increases median write latency in
+this workload: a newly arriving short write no longer skips queued large
+writes. There are only four upload observations per run, so its p95 and p99
+both represent the maximum, not reliable tail estimates.
+
+The 16-client, one-chunk comparison is the median of two per-run percentiles
+per version. There were no errors, 5xx responses, or logged SQLite busy/locked
+errors in 384 attempts per version. Median run time was 25.46 → 26.24 s,
+median peak RSS 100.13 → 99.99 MiB, and the largest sampled thread count
+37 → 36.
+
+| Small-source workload | p50/p95/p99 before (ms) | p50/p95/p99 after (ms) |
+|---|---:|---:|
+| Upload | 13.38 / 198.00 / 198.00 | 42.13 / 172.86 / 172.86 |
+| Re-extract | 12.91 / 71.72 / 71.72 | 17.05 / 77.19 / 77.19 |
+| Note add | 5.79 / 41.50 / 93.94 | 10.86 / 44.88 / 116.97 |
+| Note delete | 6.42 / 61.14 / 76.31 | 10.84 / 52.43 / 55.73 |
+| Search | 7026.53 / 9372.58 / 9547.44 | 6966.99 / 8928.22 / 9172.39 |
+| Notebook JSON | 40.36 / 317.10 / 367.38 | 51.91 / 367.53 / 377.91 |
+| Saved-question ask | 5399.50 / 16168.67 / 16168.67 | 6300.12 / 15942.45 / 15942.45 |
+| SSE ask | 4326.06 / 17399.59 / 17399.59 | 4375.29 / 16496.26 / 16496.26 |
+
+The small-source write tails were mixed: upload and note-delete improved
+in this sample, while note-add and re-extract did not. The queue does not
+make SQLite transactions faster and does not address the fallback read
+cost in this mix. These tests cover one local Shoin process using synthetic
+sources, not contention from other processes, production-scale load,
+native acceleration, or model inference.
+
 ## Large-notebook vector and hybrid retrieval
 
 At the same three scales, add deterministic dense 768-dimensional fake
