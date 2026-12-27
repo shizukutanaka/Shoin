@@ -318,6 +318,37 @@ On a 2,015-character synthetic answer with 64 non-conflicting claims,
 the contradiction check took 69.71 → 72.32 ms (median of 31 alternating
 runs per version). The six other citation suites were unchanged.
 
+### Citation verification on long Studio outputs
+
+On a synthetic 160-sentence English output with eight source excerpts,
+`cProfile` attributed 0.61 of 1.14 seconds to repeated-span detection,
+0.44 seconds to self-contradiction checks, and 0.05 seconds to grounding.
+The repeated-span regex tried many possible lengths at each offset, even
+when the next copy did not start with the same six characters.
+
+For normalized outputs of at least 512 characters, the span scan finds
+candidate copies by their six-character prefix and compares the entire
+span only when all three prefixes match. It preserves the regex's
+leftmost start, shortest qualifying span, and greedy consumption of
+adjacent repeats. Short outputs and sentence-level repeat counts are
+unchanged.
+
+On the 50,000-chunk notebook with a fixed 160-sentence English model reply,
+median Studio time fell from **849 to 333 ms (61% less)**. These are nine
+interleaved runs per version after warm-up on a Mac under varying
+background load; model inference was stubbed. In a separate five-pair
+check with source bodies, median process CPU time for citation reports
+went from 908 to 348 ms for English (160 sentences), 300 to 151 ms for
+Japanese (160 sentences), and 211 to 210 ms for a repetitive bilingual
+control (162 sentences). The control already consumed long repeat runs
+quickly in the regex. Self-contradiction checks are unchanged and can
+dominate workloads where the span scan was already cheap.
+
+Serialized reports matched across 321 citation fixtures and three long
+outputs. Studio results, retrieval ranks and scores, and offline answers
+also matched with Rust and deterministic embeddings independently on
+and off.
+
 ## Offline retrieval evidence quality
 
 ```sh

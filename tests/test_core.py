@@ -12985,6 +12985,23 @@ class TestDegenerateSpans(unittest.TestCase):
         text = "猫は液体である。犬は固体である。鳥は空を飛ぶものである。"
         self.assertEqual(degenerate_spans(text), [])
 
+    def test_long_span_scan_preserves_regex_match_order(self) -> None:
+        from shoin.citation import _DEGEN_SPAN_RE, _consecutive_repeats, degenerate_spans
+
+        prefix = "".join(f"点検記録番号{i}は非常用設備です。" for i in range(160))
+        tails = (
+            "abcabc" * 6,
+            "abcdefxabcdefyabcdefz" * 3,
+            "確認は停電後に行う" * 2 + "確認は停電前に行う",
+            ("定期" * 25 + "点検") * 3 + "x" + "発電機の点検作業" * 3,
+        )
+        for tail in tails:
+            with self.subTest(tail=tail):
+                text = prefix + "!" + tail
+                expected = [m.group(1) for m in _DEGEN_SPAN_RE.finditer(text)]
+                self.assertEqual(list(_consecutive_repeats(text)), expected)
+                self.assertEqual(degenerate_spans(text), sorted({s[:40] for s in expected}))
+
     def test_short_filler_repeats_stay_silent(self) -> None:
         """Sub-threshold units (はい/です etc.) recur legitimately."""
         from shoin.citation import degenerate_spans
@@ -28704,6 +28721,7 @@ class TestResidualGuards(unittest.TestCase):
             # and never reaches `rest[:end]`) (v0.2.675)
             "config.py": 1,
             "archive.py": 6,  # Element.find() returns None, checked at each site.
+            "citation.py": 2,  # Both find() results are guarded by the repeat-scan loop.
             # includes 7 Element.find() sites checked against None, plus the
             # meta-quote probe whose <0 miss returns before slicing.
             "ingest.py": 12,
