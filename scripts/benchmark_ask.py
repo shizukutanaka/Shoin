@@ -72,9 +72,21 @@ class Connection(sqlite3.Connection):
         return execute(sql, parameters)
 
 
+class TimedLock:
+    def __init__(self, lock: Any, stage: str):
+        self.lock = lock
+        self.acquire = track(stage, lock.__enter__)
+
+    def __enter__(self) -> None:
+        self.acquire()
+
+    def __exit__(self, *exc: object) -> None:
+        self.lock.__exit__(*exc)
+
+
 def seed(
-    db: Path, chunks: int, query_set: str = "mixed", dimensions: int = 0,
-) -> list[tuple[str, int]]:
+    db: Path, chunks: int, query_set: str = "mixed", dimensions: int = 0, notebooks: int = 1,
+) -> list[tuple[int, str, int]]:
     fixtures = DOCS / "retrieval-fixtures"
     mix = [(".", 0), ("crosslingual", 0), ("crosslingual", 8), ("compound", 0),
            ("heldout", 8)]
@@ -86,40 +98,43 @@ def seed(
         questions = ["免疫", "避難"]
     elif query_set == "wide":
         questions = questions[3:5]
+    requests = []
     with Store(db) as store:
-        nb = store.create_notebook("Offline ask benchmark")
-        count = 0
-        for folder in sorted({fixtures / path for path, _ in mix}):
-            for path in sorted(folder.iterdir()):
-                if path.suffix in {".md", ".csv"}:
-                    count += index_source(store, nb.id, str(path)).n_chunks
-        if count > chunks:
-            raise ValueError(f"benchmark needs at least {count} chunks for the fixture sources")
-        for start in range(count, chunks, 500):
-            source = store.add_source(nb.id, "txt", "Inspection records", "local", str(start))
-            store.add_chunks(source.id, [
-                f"{BACKGROUND[i % len(BACKGROUND)]} Record {i}."
-                for i in range(start, min(start + 500, chunks))
-            ])
+        for _ in range(notebooks):
+            nb = store.create_notebook("Offline ask benchmark")
+            count = 0
+            for folder in sorted({fixtures / path for path, _ in mix}):
+                for path in sorted(folder.iterdir()):
+                    if path.suffix in {".md", ".csv"}:
+                        count += index_source(store, nb.id, str(path)).n_chunks
+            if count > chunks:
+                raise ValueError(f"benchmark needs at least {count} chunks for the fixture sources")
+            for start in range(count, chunks, 500):
+                source = store.add_source(nb.id, "txt", "Inspection records", "local", str(start))
+                store.add_chunks(source.id, [
+                    f"{BACKGROUND[i % len(BACKGROUND)]} Record {i}."
+                    for i in range(start, min(start + 500, chunks))
+                ])
+            requests.append([(nb.id, q, store.add_saved_question(nb.id, q)) for q in questions])
         if dimensions:
             embedder = OfflineEmbeddings(dimensions)
             store.set_setting(EMBED_MODEL_SETTING_KEY, embedder.embedding_model)
             with store.conn:
                 for cid, body in store.conn.execute("SELECT id, text FROM chunks"):
                     store.set_embedding(cid, embedder.embed_one(body), commit=False)
-        return [(q, store.add_saved_question(nb.id, q)) for q in questions]
+    return [item for group in zip(*requests, strict=True) for item in group]
 
 
 def run(
-    db: Path, questions: list[tuple[str, int]], clients: int, repeats: int, dimensions: int = 0,
+    db: Path, questions: list[tuple[int, str, int]], clients: int, repeats: int, dimensions: int = 0,
 ) -> None:
     connect = sqlite3.connect
     samples: dict[str, list[float]] = defaultdict(list)
 
     def request(i: int) -> dict[str, float]:
-        question, saved = questions[i // 2 % len(questions)]
+        notebook, question, saved = questions[i // 2 % len(questions)]
         sse = i % 2 == 0
-        path = "/api/notebooks/1"
+        path = f"/api/notebooks/{notebook}"
         path += "/ask" if sse else f"/saved-questions/{saved}/run"
         start = perf_counter()
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=120)
@@ -136,7 +151,7 @@ def run(
         return {"http_sse" if sse else "http_json": elapsed, "http_all": elapsed}
 
     handler = server._Handler
-    dispatch = handler._dispatch
+    dispatch = track("dispatch_other", handler._dispatch)
 
     def profiled_dispatch(self: Any, *args: Any, **kwargs: Any) -> Any:
         LOCAL.times = defaultdict(float)
@@ -154,8 +169,15 @@ def run(
         (search, "fts_query", "expansion"), (search, "_fallback_needles", "expansion"),
         (search, "_search_terms", "expansion"), (search, "_search_variants", "expansion"),
         (search, "_prf_terms", "expansion"),
-        (search, "_like_pool_rows", "fallback"), (search, "_needle_score", "fallback"),
-        (search, "vector_search", "vector"), (search, "rrf_fuse", "fusion"),
+        (search, "_like_pool_rows", "fallback_other"),
+        (search, "_needle_score", "fallback_other"),
+        (search, "vector_search", "vector_other"),
+        (search, "_rank_vector_rows", "vector_rank"),
+        (search, "_hydrate_vector_hits", "vector_hydrate"),
+        (search, "_like_pool_accel", "fallback_native"),
+        (search, "_sql_pool_rows", "fallback_sql"),
+        (search, "_batched_pool_rows", "fallback_batch"),
+        (search, "rrf_fuse", "fusion"),
         (search, "_apply_source_weights", "fusion"), (search, "rerank", "rerank"),
         (search, "_facet_coverage", "final_selection"), (search, "mmr", "final_selection"),
         (qa, "expand_query", "expansion"), (server, "expand_query", "expansion"),
@@ -164,6 +186,8 @@ def run(
         (qa, "build_context", "context"), (server, "build_context", "context"),
         (qa, "degraded_context", "context"), (server, "degraded_context", "context"),
         (qa, "make_report", "citation_degraded"), (server, "make_report", "citation_degraded"),
+        (Store, "__init__", "store_open"), (Store, "add_message", "message_write"),
+        (Store, "record_saved_question_run", "saved_run_write"),
         (handler, "_json", "serialization"), (handler, "_sse", "serialization"),
     )
     with ExitStack() as stack:
@@ -174,6 +198,14 @@ def run(
                                         lambda *a, **kw: connect(*a, **kw, factory=Connection)))
         llm = OfflineEmbeddings(dimensions) if dimensions else _NoEmbed()
         httpd = stack.enter_context(server.make_server(db=str(db), llm=llm))
+        handler_cls: Any = httpd.RequestHandlerClass
+        stack.enter_context(patch.object(
+            handler_cls, "generation_lock",
+            TimedLock(handler_cls.generation_lock, "generation_wait"),
+        ))
+        stack.enter_context(patch.object(
+            search, "_VECTOR_SCORER", TimedLock(search._VECTOR_SCORER, "vector_wait"),
+        ))
         port = httpd.server_address[1]
         thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.05})
         thread.start()
@@ -193,6 +225,11 @@ def run(
     stages = {stage for result in stage_results for stage in result}
     for stage in stages:
         samples[stage] = [result.get(stage, 0.0) for result in stage_results]
+    for name, parts in (
+        ("vector", ("vector_other", "vector_wait", "vector_rank", "vector_hydrate")),
+        ("fallback", ("fallback_other", "fallback_native", "fallback_sql", "fallback_batch")),
+    ):
+        samples[name] = [sum(result.get(part, 0.0) for part in parts) for result in stage_results]
     for name in ("vector", "final_selection"):
         samples.setdefault(name, [0.0] * len(stage_results))
 
@@ -218,34 +255,35 @@ def run(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--chunks", type=int, default=50_000)
+    parser.add_argument("--chunks", type=int, default=50_000, help="chunks per notebook")
     parser.add_argument("--clients", type=int, default=1)
     parser.add_argument("--repeats", type=int, default=4)
+    parser.add_argument("--notebooks", type=int, default=1)
     parser.add_argument("--dimensions", type=int, default=0, help="enable fake offline embeddings")
     parser.add_argument("--query-set", choices=("mixed", "frequent", "wide"), default="mixed")
     parser.add_argument("--fingerprints", action="store_true", help="hash serial, history-free asks")
     args = parser.parse_args()
-    if min(args.chunks, args.clients, args.repeats) < 1:
-        parser.error("chunks, clients and repeats must be positive")
+    if min(args.chunks, args.clients, args.repeats, args.notebooks) < 1:
+        parser.error("chunks, clients, repeats and notebooks must be positive")
     if args.dimensions < 0:
         parser.error("dimensions must be non-negative")
     with TemporaryDirectory() as tmp:
         db = Path(tmp) / "ask.db"
-        questions = seed(db, args.chunks, args.query_set, args.dimensions)
+        questions = seed(db, args.chunks, args.query_set, args.dimensions, args.notebooks)
         if args.fingerprints:
             digest = hashlib.sha256()
             retrieval = hashlib.sha256()
             llm = OfflineEmbeddings(args.dimensions) if args.dimensions else _NoEmbed()
             with Store(db) as store:
-                for question, _ in questions:
-                    answer = qa.ask(store, llm, 1, question, persist=False, use_history=False)
+                for notebook, question, _ in questions:
+                    answer = qa.ask(store, llm, notebook, question, persist=False, use_history=False)
                     digest.update(json.dumps(
                         asdict(answer), ensure_ascii=False, sort_keys=True,
                     ).encode())
                     if args.dimensions:
                         vec = llm.embed_one(question)
-                        hits = (search.vector_search(store, 1, vec, 24),
-                                search.retrieve(store, 1, question, vec))
+                        hits = (search.vector_search(store, notebook, vec, 24),
+                                search.retrieve(store, notebook, question, vec))
                         retrieval.update(json.dumps(
                             [[asdict(hit) for hit in ranked] for ranked in hits],
                             ensure_ascii=False, sort_keys=True,

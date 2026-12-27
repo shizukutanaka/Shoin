@@ -8579,6 +8579,39 @@ class TestSearch(unittest.TestCase):
                 )
                 self.assertEqual(search.vector_search(reader, nb.id, [1.0, 0.0], k=1), [])
 
+    def test_vector_scan_reads_current_embeddings_after_writes(self) -> None:
+        from shoin import search
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "vector.db"
+            with Store(path) as reader, Store(path) as writer:
+                nb = writer.create_notebook("vectors")
+                src = writer.add_source(nb.id, "txt", "Report", "mem://report", "digest")
+                first, = writer.add_chunks(src.id, ["Original"])
+                writer.set_embedding(first, [1.0, 0.0])
+                writer.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+                def hits():
+                    return [
+                        (hit.text, hit.vec)
+                        for hit in search.vector_search(reader, nb.id, [1.0, 0.0], k=2)
+                    ]
+
+                with reader.read_snapshot():
+                    self.assertEqual(hits(), [("Original", 1.0)])
+                    writer.set_embedding(first, [0.0, 1.0])
+                    self.assertEqual(hits(), [("Original", 1.0)])
+                self.assertEqual(hits(), [])
+                second, = writer.add_chunks(src.id, ["Added"])
+                writer.set_embedding(second, [1.0, 0.0])
+                self.assertEqual(hits(), [("Added", 1.0)])
+                replacement, = writer.replace_chunks_for_source(src.id, ["Replacement"])
+                writer.set_embedding(replacement, [1.0, 0.0])
+                writer.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                self.assertEqual(hits(), [("Replacement", 1.0)])
+                writer.delete_source(src.id)
+                self.assertEqual(hits(), [])
+
     def test_vector_search_serializes_scans_but_not_hydration(self) -> None:
         from shoin import search
 
@@ -9669,6 +9702,8 @@ class TestSearch(unittest.TestCase):
             ("Éé Ａ＿ ２０", "免疫"),
             ("aX aY", "aZ"),
             ("aa\x00aa猫", "免疫\x00猫"),
+            ("猫猫 AAAA", "\x00猫"),
+            ("猫猫 AAAA", ""),
             ("é", "É"),
             ("", ""),
         ]
@@ -9693,6 +9728,13 @@ class TestSearch(unittest.TestCase):
                     ).fetchone()[0]
                     with self.subTest(text=text, context=context, terms=terms):
                         self.assertEqual(actual, expected)
+
+    def test_fallback_final_score_preserves_casefold_multiplicity(self) -> None:
+        from shoin.search import _needle_score
+
+        terms = tuple(needle.casefold() for needle in ("Straße", "STRASSE", "猫", "ss"))
+        self.assertEqual(_needle_score("ＳＴＲＡＳＳＥ 猫猫", "", terms), 5.0)
+        self.assertEqual(_needle_score("ＳＴＲＡＳＳＥ 猫猫", "Straße 猫猫", terms), 13.0)
 
     def test_fallback_pool_normalizes_without_per_field_sql_callbacks(self) -> None:
         from shoin import search
@@ -23112,7 +23154,7 @@ _DYNAMIC_COMPILE_CATALOG = {
     # +21 by the v0.2.747 LIKE-score CTE comment block in bm25_search;
     # +72 by v0.2.750 (imports +2, the LIKE pool's move into
     # _like_pool_rows/_like_pool_accel below bm25_search).
-    "search.py:1224",
+    "search.py:1222",
     # +1: _CJK_RUN_RE — rf-string over the _CJK_WORD_NEG_CLASS constant
     # character class (v0.2.650 suggestion oracle; shifted to 1935 by
     # the v0.2.662 synonym-table block, to 1965 by the v0.2.742 mmr
@@ -23121,7 +23163,7 @@ _DYNAMIC_COMPILE_CATALOG = {
     # by the v0.2.745 import block + bigram-LRU cache block, to 2040
     # by the v0.2.747 LIKE-score CTE comment block, to 2191 by
     # v0.2.750 (the shifts above plus _vector_search_accel).
-    "search.py:2218",
+    "search.py:2216",
     "store.py:635",  # Escaped single-character class for the fallback pool.
 }
 _ERROR_CODE_CATALOG = {
@@ -29223,7 +29265,7 @@ class TestResidualGuards(unittest.TestCase):
             # by the v0.2.747 LIKE-score CTE comment block.
             # The vector scan uses nullcontext for an existing snapshot;
             # the single shared projection also moves the _CJK_RUN_RE site.
-            "search.py": [79, 2218],
+            "search.py": [79, 2216],
             "store.py": [635],
         }
         shoin_dir = Path(__file__).resolve().parent.parent / "shoin"
