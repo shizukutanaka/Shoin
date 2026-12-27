@@ -2132,7 +2132,7 @@ def retrieve(
     # below k when fewer than k chunks are actually relevant, instead of
     # padding context with the tail.
     ranked = rerank(clean, fused)
-    result = mmr(_tail_cut(ranked), k) if query_vec else _facet_coverage(clean, ranked, k)
+    result = _facet_coverage(clean, ranked, k)
     if _debug_enabled():
         _debug_print("retrieve", query, negs, len(bm25_hits), len(vec_hits), result)
     return result
@@ -2207,7 +2207,7 @@ def retrieve_multi(
     # Same pool cut as retrieve(): multi-query fusion produces a deeper pool,
     # so the tail is longer and the clip more valuable.
     ranked = rerank(clean, fused)
-    result = mmr(_tail_cut(ranked), k) if any(vecs) else _facet_coverage(clean, ranked, k)
+    result = _facet_coverage(clean, ranked, k)
     if _debug_enabled():
         _debug_print(
             f"retrieve_multi({len(queries)} queries)",
