@@ -22,6 +22,7 @@ def main() -> None:
         "cases": CHECKS, "numeric": ("numeric_mismatch",), "units": ("unit_mismatch",),
         "contradictions": ("self_contradiction",), "grounding": ("confirmed",),
         "rounding": ("numeric_mismatch",), "paraphrase-transfer": ("confirmed",),
+        "nominalization": ("confirmed",),
         "contradiction-transfer": ("self_contradiction",),
         "converted-rounding": ("numeric_mismatch", "unit_mismatch"),
     }
