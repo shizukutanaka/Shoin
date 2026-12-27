@@ -1416,6 +1416,7 @@ class _Handler(BaseHTTPRequestHandler):
             ) as tmp:
                 tmp_path = Path(tmp.name)
                 tmp.write(data)
+                data = b""
             with Store(self.db) as store:
                 # Pass the user's original filename as title so add_source commits it
                 # in a single transaction — no separate update_source_title needed,

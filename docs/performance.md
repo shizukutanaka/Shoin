@@ -712,6 +712,42 @@ requests, long-running server caches, document-specific parsers/OCR, or an
 LLM/embedding backend's memory. It is not a system-wide memory estimate for
 a 4–8 GB machine.
 
+### Release the web upload buffer before indexing
+
+Web uploads and file replacements stage the request body in a temporary file.
+The indexer reads that file back independently. Dropping the original bytes
+after staging keeps extraction and indexing from retaining both copies. The
+10 MiB limit, request framing, temporary-file cleanup, and ingest path are
+unchanged. CLI ingest and re-extraction do not have the extra HTTP buffer.
+
+On macOS arm64 (CPython 3.12.15), three alternating baseline (`3284964`) and candidate runs
+used fresh server processes, loopback HTTP, one 10 MiB TXT upload per client
+in separate notebooks, and no Rust, embeddings, or LLM. The padded fixture
+contains 250 repeated English paragraphs followed by
+spaces; the dense fixture fills the same size with paragraphs. The sender
+reuses one immutable body buffer. Peak RSS is for the benchmark process
+(including that sender buffer); it excludes OS page cache.
+
+| Fixture | Clients | Peak RSS (MiB), before → after | Median request (ms), before → after | Slowest request (ms), before → after |
+|---|---:|---:|---:|---:|
+| Padded TXT | 1 | 79.33 → 69.22 | 30.32 → 30.52 | 30.32 → 30.52 |
+| Padded TXT | 8 | 182.86 → 122.58 | 151.23 → 141.83 | 204.03 → 193.51 |
+| Dense TXT | 4 | 289.00 → 248.33 | 3112.53 → 3177.29 | 4231.03 → 4310.59 |
+
+Each cell is the median of the three run-level measurements. These do not
+establish a latency improvement or estimate production p95; the dense
+fixture's median and slowest request were about 2% slower. The receive
+phase can still hold a full request body.
+Staging in smaller blocks also reduced peak RSS but increased eight-client
+median request time in the padded fixture (136 → 153 ms with 1 MiB blocks),
+so it was not used.
+
+The before/after upload and replacement fingerprints matched with Rust and
+deterministic 384-dimensional embeddings independently on and off. They cover
+HTTP response payloads, live and archived chunks, embedding bytes, ranked
+BM25/vector/hybrid scores, answers, and the citation report. This comparison
+excludes the randomly named staging path and timing metrics.
+
 ## Offline web server soak
 
 ```sh

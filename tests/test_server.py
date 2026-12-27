@@ -17,6 +17,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import wave
+import weakref
 import xml.etree.ElementTree as ET
 import zipfile
 from collections.abc import Iterator
@@ -26,7 +27,8 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from shoin.config import API_VERSION  # noqa: E402
-from shoin.server import _THEME_CSS_LIMIT, make_server  # noqa: E402
+from shoin.pipeline import index_source  # noqa: E402
+from shoin.server import _THEME_CSS_LIMIT, _Handler, make_server  # noqa: E402
 from shoin.store import Store  # noqa: E402
 
 
@@ -2172,6 +2174,36 @@ class ServerTest(unittest.TestCase):
         )
         self.assertEqual(status, 400)
         self.assertEqual(json.loads(raw)["error"]["code"], "INGEST_FILE_TOO_LARGE")
+
+    def test_upload_releases_staged_body_before_indexing(self) -> None:
+        _, nb = self._json("POST", "/api/notebooks", {"name": "upload-memory"})
+        payload = b"Generator inspection and battery maintenance records."
+        live_bodies: list[weakref.ReferenceType[bytearray]] = []
+
+        class Body(bytearray):
+            pass
+
+        class RequestStream:
+            def read(self, size: int) -> Body:
+                body = Body(payload[:size])
+                live_bodies.append(weakref.ref(body))
+                return body
+
+        handler = _Handler.__new__(self.server.RequestHandlerClass)
+        with (
+            patch.object(handler, "rfile", RequestStream(), create=True),
+            patch.object(handler, "_request_content_length", return_value=len(payload)),
+            patch.object(handler, "_json") as respond,
+            patch("shoin.server.index_source", wraps=index_source) as index,
+        ):
+            def check_body_released(*args, **kwargs):
+                self.assertEqual(len(live_bodies), 1)
+                self.assertIsNone(live_bodies[0]())
+                return index_source(*args, **kwargs)
+
+            index.side_effect = check_body_released
+            handler._upload_source_file(nb["id"], "inspection.txt")
+        self.assertEqual(respond.call_args.args[1], 201)
 
     def test_upload_short_body_is_rejected_not_indexed(self) -> None:
         """A half-closed upload shorter than Content-Length must fail loudly.
