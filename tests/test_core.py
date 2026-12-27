@@ -30976,6 +30976,67 @@ class TestNbExportImport(unittest.TestCase):
         store.set_embedding(store.chunks_for_source(src_ids[0])[0].id, [0.1, 0.2])
         return nb_id, src_ids
 
+    def test_bulk_import_indexes_normalized_rows_and_restores_trigger(self) -> None:
+        with make_store() as s:
+            nb = s.create_notebook("source")
+            src = s.add_source(nb.id, "txt", "source", "mem://source", "sha-src")
+            s.add_chunks(src.id, ["ＡＢＣ避難経路", "inspection record"], ["ＮＯＲＴＨ", ""])
+            before = s.conn.execute(
+                "SELECT sql FROM sqlite_schema WHERE name='chunks_ai'"
+            ).fetchone()[0]
+            statements: list[str] = []
+            s.conn.set_trace_callback(statements.append)
+            with patch("shoin.store._DEFER_IMPORT_FTS_MIN", 2):
+                cloned = s.import_notebook(self._tree_doc(s, nb.id))
+            s.conn.set_trace_callback(None)
+            self.assertIn("DROP TRIGGER chunks_ai", statements)
+            self.assertEqual(s.conn.execute(
+                "SELECT sql FROM sqlite_schema WHERE name='chunks_ai'"
+            ).fetchone()[0], before)
+            self.assertEqual(len(bm25_search(s, nb.id, "ABC", 8)), 1)
+            self.assertEqual(len(bm25_search(s, cloned.id, "ABC", 8)), 1)
+            self.assertEqual(len(bm25_search(s, cloned.id, "NORTH", 8)), 1)
+            s.add_chunks(s.sources_for_notebook(cloned.id)[0].id, ["secondary pump"])
+            self.assertEqual(len(bm25_search(s, cloned.id, "secondary", 8)), 1)
+
+    def test_bulk_import_failure_rolls_back_rows_fts_and_trigger(self) -> None:
+        with make_store() as s:
+            nb = s.create_notebook("source")
+            src = s.add_source(nb.id, "txt", "source", "mem://source", "sha-src")
+            s.add_chunks(src.id, ["first generator", "second generator"])
+            doc = self._tree_doc(s, nb.id)
+            s.conn.execute(
+                "CREATE TRIGGER fail_import BEFORE INSERT ON chunks "
+                "WHEN new.text='second generator' BEGIN SELECT RAISE(ABORT,'second chunk'); END"
+            )
+            def state():
+                return (
+                    [tuple(row) for row in s.conn.execute("SELECT * FROM notebooks ORDER BY id")],
+                    [tuple(row) for row in s.conn.execute("SELECT * FROM sources ORDER BY id")],
+                    [tuple(row) for row in s.conn.execute("SELECT * FROM chunks ORDER BY id")],
+                    [tuple(row) for row in s.conn.execute(
+                        "SELECT rowid, rank FROM chunks_fts WHERE chunks_fts MATCH 'generator'"
+                        " ORDER BY rowid"
+                    )],
+                    s.conn.execute(
+                        "SELECT sql FROM sqlite_schema WHERE name='chunks_ai'"
+                    ).fetchone()[0],
+                )
+            before = state()
+            statements: list[str] = []
+            s.conn.set_trace_callback(statements.append)
+            with (
+                patch("shoin.store._DEFER_IMPORT_FTS_MIN", 2),
+                self.assertRaisesRegex(sqlite3.IntegrityError, "second chunk"),
+            ):
+                s.import_notebook(doc)
+            s.conn.set_trace_callback(None)
+            self.assertIn("DROP TRIGGER chunks_ai", statements)
+            self.assertFalse(s.conn.in_transaction)
+            self.assertEqual(state(), before)
+            s.add_chunks(src.id, ["tertiary pump"])
+            self.assertEqual(len(bm25_search(s, nb.id, "tertiary", 8)), 1)
+
     def test_export_document_shape(self) -> None:
         with make_store() as s:
             nb_id, _ = self._seed_with_report(s)

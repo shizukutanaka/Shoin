@@ -1121,6 +1121,16 @@ def _settings_of(row: sqlite3.Row) -> dict[str, Any]:
     return parsed if isinstance(parsed, dict) else {}
 
 
+_DEFER_IMPORT_FTS_MIN = 1_000
+_SQLITE_MAX_ROWID = (1 << 63) - 1
+
+# The migration-16 definition as stored by SQLite in sqlite_schema.
+_CHUNKS_FTS_INSERT_TRIGGER = """CREATE TRIGGER chunks_ai AFTER INSERT ON chunks BEGIN
+          INSERT INTO chunks_fts(rowid, context, text)
+          VALUES (new.id, shoin_nfkc(new.context), shoin_nfkc(new.text));
+        END"""
+
+
 # INSERT shapes shared by the tree writers (_insert_tree_rows, trash
 # restores, duplicate_notebook) and the single-row adders — one source of
 # truth per column list so sibling writers cannot drift apart (v0.2.737).
@@ -2123,8 +2133,8 @@ class Store:
         re-keyed like duplicate_notebook. citation_report source ids are
         remapped through the new source ids (_remap_report_source_ids);
         entries whose source did not come along are dropped. Embedding
-        BLOBs decode back verbatim — same model, zero re-embed cost —
-        and chunk INSERTs re-fire the FTS triggers, so the notebook is
+        BLOBs decode back verbatim — same model, zero re-embed cost.
+        FTS is updated in the same transaction, so the notebook is
         searchable the moment import returns.
 
         The payload is untrusted bytes: file-path origins it carries are
@@ -2290,9 +2300,28 @@ class Store:
                     (name, ts, ts, nb_settings_text),
                 )
                 new_id = int(cur.lastrowid or 0)
+                fts_after = None
+                if len(chunks) >= _DEFER_IMPORT_FTS_MIN and self.conn.execute(
+                    "SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='chunks_ai'"
+                    " AND sql=?", (_CHUNKS_FTS_INSERT_TRIGGER,),
+                ).fetchone():
+                    last = int(self.conn.execute(
+                        "SELECT COALESCE(MAX(id), 0) FROM chunks"
+                    ).fetchone()[0])
+                    # At INTEGER PRIMARY KEY exhaustion SQLite can allocate lower rowids.
+                    if last <= _SQLITE_MAX_ROWID - len(chunks):
+                        fts_after = last
+                        self.conn.execute("DROP TRIGGER chunks_ai")
                 self._insert_tree_rows(
                     new_id, sources, chunks, notes, studio_outputs, messages, history=history,
                 )
+                if fts_after is not None:
+                    self.conn.execute(
+                        "INSERT INTO chunks_fts(rowid, context, text)"
+                        " SELECT id, context, text FROM chunks_search WHERE id>? ORDER BY id",
+                        (fts_after,),
+                    )
+                    self.conn.execute(_CHUNKS_FTS_INSERT_TRIGGER)
                 self._insert_saved_question_rows(new_id, saved_questions)
         except sqlite3.InterfaceError as exc:
             # Unbindable value types (dict where TEXT belongs) are a
@@ -2323,8 +2352,8 @@ class Store:
         targets an existing one. Source ids are re-keyed through
         id_map; citation_report source_id_map is rewritten through the
         same map so reports never point at dead or wrong sources.
-        Chunk INSERTs re-fire the FTS triggers, so merged/imported
-        content is searchable the moment the transaction commits.
+        The caller may batch FTS inserts instead of using the chunk insert
+        trigger, but must index every chunk in the same transaction.
         """
         # v0.2.679: dedupe sources by sha256 before inserting. UNIQUE is
         # (notebook_id, sha256), so a merge whose source notebook shares

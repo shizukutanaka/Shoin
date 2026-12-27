@@ -1074,6 +1074,36 @@ cosine and final scores. The old native 3.11 scores could differ in their
 last bits due to applying 3.12 summation on 3.11. Fake embeddings are a
 correctness and performance fixture, not a measure of real model recall.
 
+## Large notebook import
+
+Import already wrote the notebook and its children in one SQLite transaction.
+On a 50,000-chunk synthetic notebook, profiling attributed 2.82 of 3.31
+seconds to SQLite execute calls and another 0.37 seconds to commit.
+An exploratory run took 3.10–3.17 seconds with the existing inserts,
+3.07 seconds with `executemany`, 2.87 seconds with `executemany` and
+deferred creation of the chunk source index, and 1.83 seconds with
+`executemany` and an FTS rebuild. A rebuild would also reindex every other
+notebook in the destination.
+
+Instead, imports of at least 1,000 chunks defer only the standard FTS insert
+trigger and index just the new chunk rows in one ordered INSERT. The original
+trigger is restored before commit. The existing transaction and automatic
+row ID allocation are unchanged; other notebook writers and small imports
+still use the per-row trigger.
+
+On a 12-logical-CPU Mac (Python 3.12, SQLite 3.54.1), the median of three
+interleaved 50,000-chunk imports into fresh files with 15,000 pre-existing
+chunks fell from **3.04 to 1.72 seconds (43% less wall time)**. Median
+process CPU time fell from 2.89 to 1.57 seconds. The timing covers store
+validation, database writes, indexing, and commit, not reading or parsing
+the export file. These are synthetic, single-import measurements.
+
+In a separate bilingual 50,000-chunk fixture, imported rows, ranked FTS
+matches and scores, retrieval ranks and scores, offline answers, and
+citation reports matched the baseline with Rust and deterministic
+embeddings independently on and off. An injected failure on the second
+chunk left no partial rows or FTS changes and restored the trigger.
+
 ## Large-notebook lexical retrieval
 
 Run the offline benchmark from the repository root:
