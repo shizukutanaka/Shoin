@@ -3,11 +3,12 @@ from __future__ import annotations
 import os
 import subprocess
 import unittest
+from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from shoin.ingest import IngestError, extract_file
+from shoin.ingest import IngestError, extract_file, pdf_to_text
 from shoin.pipeline import index_source
 from shoin.search import retrieve
 from shoin.store import Store
@@ -32,6 +33,58 @@ def fake_ocr(command: list[str], *, stdout: int, **options: object) -> None:
 
 
 class TestOCR(unittest.TestCase):
+    def test_pdf_pool_preserves_page_order_and_falls_back_on_spawn_failure(self) -> None:
+        from pypdf import PdfWriter
+        from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+
+        writer = PdfWriter()
+        font = DictionaryObject({
+            NameObject("/Type"): NameObject("/Font"),
+            NameObject("/Subtype"): NameObject("/Type1"),
+            NameObject("/BaseFont"): NameObject("/Helvetica"),
+        })
+        for i in range(1, 5):
+            page = writer.add_blank_page(200, 200)
+            page[NameObject("/Resources")] = DictionaryObject({
+                NameObject("/Font"): DictionaryObject({NameObject("/F1"): font}),
+            })
+            content = DecodedStreamObject()
+            content.set_data(f"BT /F1 10 Tf 20 80 Td (Inspection record {i}) Tj ET".encode())
+            page[NameObject("/Contents")] = content
+        stream = BytesIO()
+        writer.write(stream)
+        data = stream.getvalue()
+        expected = ("\n\n".join(f"Inspection record {i}" for i in range(1, 5)), 0)
+        with patch("shoin.ingest.ProcessPoolExecutor") as pool:
+            self.assertEqual(pdf_to_text(data), expected)
+            pool.assert_not_called()
+        with (
+            patch("shoin.ingest._PDF_PARALLEL_MIN_PAGES", 4),
+            patch("shoin.ingest.os.cpu_count", return_value=3),
+            patch("shoin.ingest._pdf_page_text", side_effect=AssertionError("serial read")),
+        ):
+            self.assertEqual(pdf_to_text(data), expected)
+        with (
+            patch("shoin.ingest._PDF_PARALLEL_MIN_PAGES", 4),
+            patch("shoin.ingest.os.cpu_count", return_value=3),
+            patch("shoin.ingest.ProcessPoolExecutor", side_effect=OSError("spawn failed")) as pool,
+        ):
+            self.assertEqual(pdf_to_text(data), expected)
+            pool.assert_called_once()
+
+    def test_encrypted_pdf_stays_on_the_serial_path(self) -> None:
+        with (
+            patch("shoin.ingest._PDF_PARALLEL_MIN_PAGES", 2),
+            patch("shoin.ingest.os.cpu_count", return_value=5),
+            patch("pypdf.PdfReader") as reader,
+            patch("shoin.ingest.ProcessPoolExecutor") as pool,
+            patch("shoin.ingest._pdf_page_text", return_value=("native text", "", "", False)),
+        ):
+            reader.return_value.pages = [object(), object()]
+            reader.return_value.is_encrypted = True
+            self.assertEqual(pdf_to_text(b"pdf"), ("native text\n\nnative text", 0))
+            pool.assert_not_called()
+
     def test_images_and_configured_executable(self) -> None:
         with (
             TemporaryDirectory() as temp, patch.dict(os.environ, SHOIN_TESSERACT="/local/ocr"),

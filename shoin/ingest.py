@@ -12,16 +12,20 @@ import html
 import http.client
 import io
 import ipaddress
+import multiprocessing
 import os
 import re
 import socket
 import ssl
+import tempfile
+import threading
 import urllib.parse
 import zipfile
 import zlib
 from bisect import bisect_right
 from collections import Counter, deque
 from collections.abc import Callable, Iterator
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from io import BytesIO
@@ -640,6 +644,74 @@ def _pdf_has_image_xobject(page: Any) -> bool:
         return False
 
 
+_PDF_PARALLEL_MIN_PAGES = 1000
+_PDF_PARALLEL_RANGE_CHARS = 4 * 1024 * 1024
+_PDF_POOL_LOCK = threading.Lock()
+
+
+def _pdf_read_range(
+    args: tuple[str, int, int, int],
+) -> list[tuple[str, str, str, bool]] | None:
+    from pypdf import PdfReader
+
+    path, start, end, total = args
+    with open(path, "rb") as stream, PdfReader(stream) as reader:
+        pages = reader.pages
+        rows = []
+        chars = 0
+        for i in range(start, end):
+            page = pages[i]
+            raw, header, footer, image = _pdf_page_text(page)
+            chars += len(raw)
+            if chars > min(MAX_EXTRACT_CHARS, _PDF_PARALLEL_RANGE_CHARS):
+                return None
+            if (
+                footer and raw.strip() == footer
+                and _pdf_footer_key(footer, i + 1, total) == ("", True)
+            ):
+                image = image or _pdf_has_image_xobject(page)
+            rows.append((raw, header, footer, image))
+        return rows
+
+
+def _pdf_read_parallel(
+    data: bytes, pages: int, workers: int,
+) -> list[tuple[str, str, str, bool]] | None:
+    if not _PDF_POOL_LOCK.acquire(blocking=False):
+        return None
+    try:
+        with tempfile.TemporaryDirectory(prefix="shoin-pdf-") as directory:
+            path = Path(directory) / "document.pdf"
+            path.write_bytes(data)
+            width = (pages + workers - 1) // workers
+            jobs = [
+                (str(path), start, min(start + width, pages), pages)
+                for start in range(0, pages, width)
+            ]
+            with ProcessPoolExecutor(
+                max_workers=workers, mp_context=multiprocessing.get_context("spawn"),
+            ) as pool:
+                pending = [pool.submit(_pdf_read_range, job) for job in jobs]
+                rows = []
+                chars = 0
+                for future in pending:
+                    if future.exception() is not None:
+                        return None
+                    part = future.result()
+                    if part is None:
+                        return None
+                    chars += sum(len(row[0]) for row in part)
+                    if chars > MAX_EXTRACT_CHARS:
+                        return None
+                    rows.extend(part)
+                return rows
+    except (OSError, RuntimeError, ValueError):
+        # Re-read serially to retain the original parse errors and per-page recovery.
+        return None
+    finally:
+        _PDF_POOL_LOCK.release()
+
+
 def pdf_to_text(data: bytes) -> tuple[str, int]:
     """Extract native PDF text and count unreadable pages, without running OCR."""
     pages, failed, _ = _pdf_pages(data)
@@ -699,13 +771,21 @@ def _pdf_pages(data: bytes) -> tuple[list[tuple[int, str]], int, list[int]]:
     numbered_scans: list[int] = []
     n_failed = 0
     total = 0
+    parallel = None
+    if n_pages >= _PDF_PARALLEL_MIN_PAGES and not reader.is_encrypted:
+        workers = min(4, (os.cpu_count() or 1) - 1)
+        if workers > 1:
+            parallel = _pdf_read_parallel(data, n_pages, workers)
     for i in range(n_pages):
-        try:
-            page = page_seq[i]
-            raw, header, footer_line, inline_image = _pdf_page_text(page)
-        except Exception:
-            n_failed += 1
-            continue
+        if parallel is None:
+            try:
+                page = page_seq[i]
+                raw, header, footer_line, inline_image = _pdf_page_text(page)
+            except Exception:
+                n_failed += 1
+                continue
+        else:
+            raw, header, footer_line, inline_image = parallel[i]
         total += len(raw)
         if total > MAX_EXTRACT_CHARS:
             raise IngestError(
@@ -716,7 +796,9 @@ def _pdf_pages(data: bytes) -> tuple[list[tuple[int, str]], int, list[int]]:
         text = raw.strip()
         footer = _pdf_footer_key(footer_line, i + 1, n_pages)
         if footer_line and text == footer_line:
-            if footer == ("", True) and (inline_image or _pdf_has_image_xobject(page)):
+            if footer == ("", True) and (
+                inline_image or (parallel is None and _pdf_has_image_xobject(page))
+            ):
                 numbered_scans.append(i + 1)
             footer = ("", False)
         pages.append((i + 1, text, header, footer))

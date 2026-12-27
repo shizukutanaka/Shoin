@@ -27187,6 +27187,7 @@ class TestResidualGuards(unittest.TestCase):
             #     the setup wizard is the first writer of config.json, and
             #     ~/.config/shoin may not exist on a first run.
             "server.py": 3,  # upload staging and cleanup, plus private WAV staging
+            "ingest.py": 2,  # private immutable PDF snapshot for local workers
             "ocr.py": 4,  # Staging directory, input, language list, and raster cleanup.
             "search.py": 1,  # In-memory BytesIO.truncate; no filesystem mutation.
             "store.py": 7,   # mkdir x2 + os.open(O_CREAT,0600) x2 + os.chmod x3
@@ -27455,6 +27456,7 @@ class TestResidualGuards(unittest.TestCase):
                 "(AttributeError,IndexError,KeyError,PdfReadError,"
                 "RecursionError,TypeError,ValueError)",
                 "Exception", "Exception", "Exception", "Exception",
+                "(OSError,RuntimeError,ValueError)",  # Pool setup falls back to serial PDF reads.
                 "ImportError",
                 "OSError",
                 # v0.2.619: urlparse raises ValueError on unclosed IPv6
@@ -27669,7 +27671,7 @@ class TestResidualGuards(unittest.TestCase):
             # byte-faithful Latin-1 text rather than inventing another
             # decoding policy (wave 279).
             # ingest.py +1: a CSV parse failure preserves the original text.
-            "config.py": 9, "evaluate.py": 1, "export.py": 1, "ingest.py": 4,
+            "config.py": 9, "evaluate.py": 1, "export.py": 1, "ingest.py": 5,
             # llm.py +1: malformed redirect URL authority/port syntax means
             # "no safely comparable origin" — the conservative credential
             # verdict, while urllib's normal request validation remains the
@@ -28798,6 +28800,7 @@ class TestResidualGuards(unittest.TestCase):
             # v0.2.652: index_source/ask latency spans (structured-log ms
             # fields) — monotonic durations, not clock reads.
             "pipeline.py": ["time.monotonic", "time.monotonic"],
+            "ingest.py": ["threading.Lock"],  # Admit at most one PDF pool per process.
             "ocr.py": ["time.monotonic", "time.monotonic"],  # OCR deadline and time remaining.
             "qa.py": ["threading.Lock", "time.monotonic", "time.monotonic"],
             # v0.2.745: the bigram-LRU check-and-evict is serialized — same
@@ -29274,7 +29277,7 @@ class TestResidualGuards(unittest.TestCase):
         baseline = {
             "audio.py": ["http.client", "subprocess"],  # fixed loopback VOICEVOX / local Piper
             "ocr.py": ["subprocess"],
-            "ingest.py": ["http.client", "socket", "ssl"],
+            "ingest.py": ["concurrent.futures", "http.client", "multiprocessing", "socket", "ssl"],
             "llm.py": ["http.client"],
         }
         actual: dict[str, list[str]] = {}
