@@ -349,6 +349,39 @@ outputs. Studio results, retrieval ranks and scores, and offline answers
 also matched with Rust and deterministic embeddings independently on
 and off.
 
+### Self-contradiction checks on long outputs
+
+After optimizing repeat detection, profiling the same synthetic English
+report (160 sentences, eight source excerpts) attributed 0.45 of 0.67
+seconds to self-contradiction checks. Character alignment was the largest
+cost; the check also extracted antonyms and expanded numbers over 3,000
+times each, despite having only 160 sentences.
+
+Each check now reuses sentence polarity and number features, and the
+character index for the right side of a comparison, within that report
+only. It still compares the same sentence pairs in the same direction
+and order, including prior assistant turns. Numbers are still expanded
+only after a pair qualifies for the single-difference numeric check.
+
+Median wall time on a Mac, seven interleaved runs per version after
+warm-up, with fixed model output and no model inference:
+
+| Synthetic output | Contradiction check | Full citation report |
+|---|---:|---:|
+| English, 160 sentences | 316 → 93 ms | 389 → 184 ms (53% less) |
+| Japanese, 160 sentences | 189 → 26 ms | 139 → 53 ms (62% less) |
+| Mixed Japanese/English, 162 sentences | 153 → 19 ms | 162 → 35 ms (79% less) |
+| English, 160 sentences plus 48 history sentences | 269 → 90 ms | 338 → 163 ms (52% less) |
+
+The check and full report were timed separately. Results vary with
+sentence composition and host load. The pair scan is still quadratic in
+the number of sentences in the worst case.
+
+All 321 fixture reports, four long reports, and 1,000 randomized
+answer/history contradiction comparisons matched the baseline. Studio
+results, retrieval ranks and scores, and answers also matched across
+all four Rust and embedding configurations.
+
 ## Offline retrieval evidence quality
 
 ```sh

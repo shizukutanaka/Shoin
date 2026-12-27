@@ -12912,6 +12912,21 @@ class TestSelfContradictions(unittest.TestCase):
             ["成長率は20%である。"],
         )
 
+    def test_intra_answer_flags_keep_pair_order_before_history_flags(self) -> None:
+        from shoin.citation import self_contradictions
+
+        text = (
+            "The meeting room is wider.\nThe loading door is taller.\n"
+            "The loading door is shorter.\nThe meeting room is narrower.\n"
+            "The filter works."
+        )
+        history = "The filter does not work. The meeting room is wider."
+        self.assertEqual(self_contradictions(text, history=history), [
+            "The meeting room is narrower.",
+            "The loading door is shorter.",
+            "The filter works.",
+        ])
+
     def test_cross_turn_controls_stay_silent(self) -> None:
         """Repeating last turn's claim is not a contradiction (degenerate_spans
         owns repetition), a different-subject contrast stays silent, and
@@ -23487,7 +23502,7 @@ _DYNAMIC_COMPILE_CATALOG = {
     "citation.py:697", "citation.py:698",
     "citation.py:845", "citation.py:849", "citation.py:861",
     "citation.py:862", "citation.py:899", "citation.py:912",
-    "citation.py:1508", "citation.py:1956", "citation.py:2297",
+    "citation.py:1508", "citation.py:1956", "citation.py:2304",
     "qa.py:288",  # Escaped query spelling variants with fixed word boundaries.
     # +2 by the v0.2.750 import block (accel / sqlite3).
     "search.py:80",
@@ -29604,7 +29619,7 @@ class TestResidualGuards(unittest.TestCase):
         baseline: dict[str, list[int]] = {
             # +1 by the v0.2.750 accel import in chunk.py (212 -> 213).
             "chunk.py": [215],
-            "citation.py": [697, 698, 845, 849, 861, 862, 912, 1508, 1956, 2297],
+            "citation.py": [697, 698, 845, 849, 861, 862, 912, 1508, 1956, 2304],
             # +1: _CJK_RUN_RE interpolates _CJK_WORD_NEG_CLASS, a module
             # constant character class — same static-constant category as
             # the other sites (v0.2.650 suggestion oracle). Both search.py

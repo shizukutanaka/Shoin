@@ -2204,36 +2204,8 @@ def _structured_flip(a: str, b: str) -> bool:
     return bool(left and right and left[0] == right[0] and left[1] != right[1])
 
 
-def _single_diff_flip(a: str, b: str) -> bool:
-    """a and b differ in a single predicate flip or one contiguous span —
-    the contradiction precision rule shared by the intra-answer and
-    cross-turn comparisons."""
-    if a == b:
-        return False
-    if _with_without_flip(a, b):
-        return True
-    ops = [
-        op
-        for op in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes()
-        if op[0] != "equal"
-    ]
-    if len(ops) != 1:
-        return _do_support_flip(a, b) or _do_support_flip(b, a) or _structured_flip(a, b)
-    if _neg_parity(a) != _neg_parity(b):
-        return True
-    ant_a, ant_b = _ant_signs(a), _ant_signs(b)
-    if any(ant_a[c] != ant_b[c] for c in ant_a.keys() & ant_b.keys()):
-        return True
-    # Compare whole-sentence number sets, not the raw diff span: difflib
-    # minimises the opcode to the differing characters, so "50%"→"30%"
-    # yields span "5"→"3" — a single digit that the significance rule
-    # filters, silencing a real value flip. With exactly one non-equal
-    # opcode any set difference must originate inside that span, so the
-    # whole-sentence sets are safe to compare; single-digit-only swaps
-    # ("第3版"→"第4版") still yield empty sets and stay silent.
-    num_a = _numbers_expanded(a)
-    num_b = _numbers_expanded(b)
-    return bool(num_a) and bool(num_b) and num_a != num_b
+def _multispan_flip(a: str, b: str) -> bool:
+    return _do_support_flip(a, b) or _do_support_flip(b, a) or _structured_flip(a, b)
 
 
 def self_contradictions(text: str, *, history: str = "") -> list[str]:
@@ -2264,6 +2236,41 @@ def self_contradictions(text: str, *, history: str = "") -> list[str]:
     sents = _claim_sents(_strip_fences(text))
     # reassigned values inside code aren't contradictions
     hist = [n for n, _ in _claim_sents(_strip_fences(history))] if history else []
+    signs: dict[str, tuple[int, dict[str, int]]] = {}
+    numbers: dict[str, set[str]] = {}
+    matchers: dict[str, difflib.SequenceMatcher[str]] = {}
+
+    def polarity(claim: str) -> tuple[int, dict[str, int]]:
+        if claim not in signs:
+            signs[claim] = _neg_parity(claim), _ant_signs(claim)
+        return signs[claim]
+
+    def values(claim: str) -> set[str]:
+        if claim not in numbers:
+            numbers[claim] = _numbers_expanded(claim)
+        return numbers[claim]
+
+    def flips(a: str, b: str) -> bool:
+        if a == b:
+            return False
+        if ("without" in a or "without" in b) and _with_without_flip(a, b):
+            return True
+        # SequenceMatcher indexes its right-hand string; keep the original
+        # comparison direction so ties in alignment are resolved as before.
+        matcher = matchers.get(b)
+        if matcher is None:
+            matcher = matchers[b] = difflib.SequenceMatcher(None, b=b, autojunk=False)
+        matcher.set_seq1(a)
+        if sum(op[0] != "equal" for op in matcher.get_opcodes()) != 1:
+            return _multispan_flip(a, b)
+        neg_a, ant_a = polarity(a)
+        neg_b, ant_b = polarity(b)
+        if neg_a != neg_b or any(ant_a[c] != ant_b[c] for c in ant_a.keys() & ant_b.keys()):
+            return True
+        # Use whole-sentence numbers: a 50%→30% diff might expose only "5"→"3".
+        num_a, num_b = values(a), values(b)
+        return bool(num_a) and bool(num_b) and num_a != num_b
+
     out: list[str] = []
     flagged: set[int] = set()
     for i, (a, _) in enumerate(sents):
@@ -2271,13 +2278,13 @@ def self_contradictions(text: str, *, history: str = "") -> list[str]:
             b, raw_b = sents[j]
             if j in flagged:
                 continue
-            if _single_diff_flip(a, b):
+            if flips(a, b):
                 out.append(raw_b)
                 flagged.add(j)
     for i, (a, raw_a) in enumerate(sents):
         if i in flagged:
             continue
-        if any(_single_diff_flip(h, a) for h in hist):
+        if any(flips(h, a) for h in hist):
             out.append(raw_a)
             flagged.add(i)
     return out
