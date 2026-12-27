@@ -579,10 +579,13 @@ MIGRATIONS: list[tuple[int, str]] = [
           context TEXT
         );
         INSERT OR IGNORE INTO chunks_normalized(id, text, context)
-          SELECT id, NULLIF(shoin_nfkc(text), text), NULLIF(shoin_nfkc(context), context)
-          FROM chunks
-          WHERE NOT EXISTS (SELECT 1 FROM schema_migrations WHERE version=19)
-          AND (shoin_nfkc(text) != text OR shoin_nfkc(context) != context);
+          SELECT id, body, heading FROM (
+            SELECT id, NULLIF(shoin_nfkc(text), text) AS body,
+                       NULLIF(shoin_nfkc(context), context) AS heading
+            FROM chunks
+            WHERE NOT EXISTS (SELECT 1 FROM schema_migrations WHERE version=19)
+            LIMIT -1
+          ) WHERE body IS NOT NULL OR heading IS NOT NULL;
         CREATE TRIGGER IF NOT EXISTS chunks_normalized_ai AFTER INSERT ON chunks BEGIN
           INSERT INTO chunks_normalized(id, text, context)
             SELECT new.id, body, heading FROM (
@@ -1456,6 +1459,8 @@ class Store:
         self.conn.commit()
         row = self.conn.execute("SELECT MAX(version) AS v FROM schema_migrations").fetchone()
         current = int(row["v"] or 0)
+        if current == 4:
+            current = self._migrate_legacy_fts()
         for version, sql in MIGRATIONS:
             if version <= current:
                 continue
@@ -1507,6 +1512,33 @@ class Store:
                     raise
             current = version
         return current
+
+    def _migrate_legacy_fts(self) -> int:
+        """Skip the v5 index population only when v16 rebuilds it in the same transaction."""
+        steps = [(v, sql) for v, sql in MIGRATIONS if 5 <= v <= 16]
+        backfill = (
+            "INSERT INTO chunks_fts(rowid, context, text)\n"
+            "          SELECT id, context, text FROM chunks;"
+        )
+        if [v for v, _ in steps] != list(range(5, 17)) or backfill not in steps[0][1]:
+            return 4
+        statements = ["BEGIN IMMEDIATE;"]
+        for version, sql in steps:
+            if version == 5:
+                sql = sql.replace(backfill, "", 1)
+            statements.extend((
+                sql,
+                f"INSERT OR IGNORE INTO schema_migrations(version) VALUES ({int(version)});",
+            ))
+        statements.append("COMMIT;")
+        try:
+            self.conn.executescript("\n".join(statements))
+        except sqlite3.Error:
+            # Preserve per-version recovery from the last committed schema.
+            self.conn.rollback()
+            row = self.conn.execute("SELECT MAX(version) AS v FROM schema_migrations").fetchone()
+            return int(row["v"] or 0)
+        return 16
 
     def _scrub_url_userinfo_once(self) -> None:
         """One-time lazy scrub of URL userinfo persisted before the

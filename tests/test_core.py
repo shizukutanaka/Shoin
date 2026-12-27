@@ -867,6 +867,42 @@ class TestStore(unittest.TestCase):
             self.assertTrue(stripped.endswith("COMMIT;"), f"v{version}: missing COMMIT")
             self.assertIn(f"VALUES ({version})", stripped)
 
+    def test_v4_direct_upgrade_keeps_intermediate_fts_consistent_on_failure(self) -> None:
+        import shoin.store as store_mod
+
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "before-context.db"
+            with patch.object(store_mod, "MIGRATIONS", MIGRATIONS[:4]), Store(path) as s:
+                nb = s.create_notebook("n")
+                src = s.add_source(nb.id, "txt", "Manual", "manual.txt", "manual")
+                with s.conn:
+                    s.conn.execute(
+                        "INSERT INTO chunks(source_id, seq, text) VALUES (?, 0, ?)",
+                        (src.id, "太陽光 ＡＢＣ"),
+                    )
+                broken = [
+                    (v, sql if v != 16 else "SELECT * FROM missing_for_test;")
+                    for v, sql in MIGRATIONS
+                ]
+                statements: list[str] = []
+                s.conn.set_trace_callback(statements.append)
+                with patch.object(store_mod, "MIGRATIONS", broken), self.assertRaisesRegex(
+                    sqlite3.OperationalError, "missing_for_test",
+                ):
+                    s.migrate()
+                s.conn.rollback()
+                s.conn.set_trace_callback(None)
+                self.assertTrue(any(sql.strip() == "BEGIN IMMEDIATE;" for sql in statements))
+                self.assertEqual(s.conn.execute(
+                    "SELECT MAX(version) FROM schema_migrations"
+                ).fetchone()[0], 15)
+                s.conn.execute(
+                    "INSERT INTO chunks_fts(chunks_fts, rank) VALUES('integrity-check', 1)"
+                )
+                self.assertEqual([h.chunk_id for h in bm25_search(s, nb.id, "太陽光", 5)], [1])
+            with Store(path) as s:
+                self.assertEqual([h.chunk_id for h in bm25_search(s, nb.id, "ABC", 5)], [1])
+
     def test_migration_4_index_exists(self) -> None:
         """Migration 4 must create idx_messages_notebook_id_desc for query performance."""
         with make_store() as s:
@@ -23521,7 +23557,7 @@ _DYNAMIC_COMPILE_CATALOG = {
     # by the v0.2.747 LIKE-score CTE comment block, to 2191 by
     # v0.2.750 (the shifts above plus _vector_search_accel).
     "search.py:2225",
-    "store.py:788",  # Escaped single-character class for the fallback pool.
+    "store.py:791",  # Escaped single-character class for the fallback pool.
 }
 _ERROR_CODE_CATALOG = {
     # store.py raises (StoreError)
@@ -27670,6 +27706,8 @@ class TestResidualGuards(unittest.TestCase):
                 "sqlite3.IntegrityError", "sqlite3.IntegrityError",
                 "sqlite3.IntegrityError",
                 "sqlite3.OperationalError", "sqlite3.OperationalError",
+                # The legacy FTS fast path rolls back and retries each migration.
+                "sqlite3.Error",
                 # wave 309: _scrub_url_userinfo_once skips an unparseable
                 # trash payload rather than failing the database open —
                 # the row is unrestorable regardless, and a legacy blob
@@ -29631,7 +29669,7 @@ class TestResidualGuards(unittest.TestCase):
             # The vector scan uses nullcontext for an existing snapshot;
             # the single shared projection also moves the _CJK_RUN_RE site.
             "search.py": [80, 2225],
-            "store.py": [788],
+            "store.py": [791],
         }
         shoin_dir = Path(__file__).resolve().parent.parent / "shoin"
         actual: dict[str, list[int]] = {}
@@ -29682,7 +29720,7 @@ class TestResidualGuards(unittest.TestCase):
         # +21 by the v0.2.747 LIKE-score CTE comment block (1108 -> 1129);
         # +72 by v0.2.750 (imports + the LIKE-pool helper move, 1129 -> 1201).
         self.assertEqual(
-            escaped_interps, ["store.py:788"],
+            escaped_interps, ["store.py:791"],
             "only the fallback pool's escaped character class interpolates runtime values",
         )
         self.assertEqual(
