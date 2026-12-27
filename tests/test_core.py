@@ -8579,6 +8579,55 @@ class TestSearch(unittest.TestCase):
                 )
                 self.assertEqual(search.vector_search(reader, nb.id, [1.0, 0.0], k=1), [])
 
+    def test_vector_search_serializes_scans_but_not_hydration(self) -> None:
+        from shoin import search
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "vector.db"
+            with Store(path) as store:
+                nb = store.create_notebook("vectors")
+                src = store.add_source(nb.id, "txt", "Report", "mem://report", "digest")
+                first, second = store.add_chunks(src.id, ["First", "Second"])
+                store.set_embedding(first, [1.0, 0.0])
+                store.set_embedding(second, [0.0, 1.0])
+
+            rank = search._rank_vector_rows
+            hydrate = search._hydrate_vector_hits
+            first_scanning = threading.Event()
+            second_starting = threading.Event()
+            second_scanning = threading.Event()
+
+            def rank_checked(store, notebook, query, k, scope, exclusion):
+                self.assertTrue(search._VECTOR_SCORER.locked())
+                if query[0]:
+                    first_scanning.set()
+                    self.assertTrue(second_starting.wait(5))
+                    self.assertFalse(second_scanning.is_set())
+                else:
+                    second_scanning.set()
+                return rank(store, notebook, query, k, scope, exclusion)
+
+            def hydrate_checked(store, ranked):
+                if ranked[0][0] == first:
+                    self.assertTrue(second_scanning.wait(5))
+                return hydrate(store, ranked)
+
+            def query(vector):
+                with Store(path) as store:
+                    if not vector[0]:
+                        second_starting.set()
+                    return search.vector_search(store, nb.id, vector, 1)[0].chunk_id
+
+            with (
+                patch.object(search, "_rank_vector_rows", rank_checked),
+                patch.object(search, "_hydrate_vector_hits", hydrate_checked),
+                ThreadPoolExecutor(max_workers=2) as pool,
+            ):
+                left = pool.submit(query, [1.0, 0.0])
+                self.assertTrue(first_scanning.wait(5))
+                right = pool.submit(query, [0.0, 1.0])
+                self.assertEqual((left.result(5), right.result(5)), (first, second))
+
     def test_vector_search_corrupt_blob_degrades_to_no_signal(self) -> None:
         """v0.2.630: a non-NULL embedding BLOB that does not decode (byte
         length not a multiple of 4 — a corrupt row, e.g. written by an older
@@ -23072,7 +23121,7 @@ _DYNAMIC_COMPILE_CATALOG = {
     # by the v0.2.745 import block + bigram-LRU cache block, to 2040
     # by the v0.2.747 LIKE-score CTE comment block, to 2191 by
     # v0.2.750 (the shifts above plus _vector_search_accel).
-    "search.py:2215",
+    "search.py:2218",
     "store.py:635",  # Escaped single-character class for the fallback pool.
 }
 _ERROR_CODE_CATALOG = {
@@ -28386,7 +28435,8 @@ class TestResidualGuards(unittest.TestCase):
             # v0.2.745: the bigram-LRU check-and-evict is serialized — same
             # bounded-cache pattern as qa.py's _QUERY_VEC_LOCK.
             # The fallback scorer slot is nonblocking; contention uses batches.
-            "search.py": ["threading.Lock", "threading.Lock"],
+            # The vector scorer serializes SQLite cursor scans, not hydration.
+            "search.py": ["threading.Lock", "threading.Lock", "threading.Lock"],
             # v0.2.691: the in-flight request cap — a bounded semaphore is
             # the concurrency primitive, not a new thread source.
             "server.py": [
@@ -29173,7 +29223,7 @@ class TestResidualGuards(unittest.TestCase):
             # by the v0.2.747 LIKE-score CTE comment block.
             # The vector scan uses nullcontext for an existing snapshot;
             # the single shared projection also moves the _CJK_RUN_RE site.
-            "search.py": [79, 2215],
+            "search.py": [79, 2218],
             "store.py": [635],
         }
         shoin_dir = Path(__file__).resolve().parent.parent / "shoin"

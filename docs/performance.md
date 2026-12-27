@@ -1620,6 +1620,133 @@ Per-stage results:
 </details>
 
 
+### Offline hybrid ask: vector scan contention
+
+The hybrid benchmark uses the mixed question set over 50,000 chunks and a
+deterministic 384-dimensional pseudo-embedding for each chunk and question.
+The fake backend never generates text or calls an endpoint. Both SSE and
+saved-question JSON go through the HTTP server on loopback and generate
+retrieval-backed, citation-checked degraded answers. Each run first warms all
+14 query/endpoint pairs; the recorded run has 28 HTTP requests. The stage
+timings are exclusive where instrumented stages nest. Vector timing includes
+waiting for admission, scanning and scoring, and hydrating the selected hits.
+
+```sh
+PYO3_PYTHON="$PWD/.venv/bin/python" rust/shoin-accel/build.sh
+SHOIN_ACCEL=1 PYTHONPATH=. /usr/bin/time -l .venv/bin/python \
+  scripts/benchmark_ask.py --dimensions 384 --clients 8 --repeats 2
+SHOIN_ACCEL=1 PYTHONPATH=. .venv/bin/python \
+  scripts/benchmark_ask.py --dimensions 384 --fingerprints
+SHOIN_ACCEL=1 PYTHONPATH=. .venv/bin/python \
+  scripts/eval_retrieval.py --set all --dimensions 384 --fingerprints
+```
+
+Repeat with `SHOIN_ACCEL=0`, at 1 and 8 clients, and with
+`--dimensions 0` for BM25-only. The RSS values include DB creation and
+are the process peak, not an isolated measure of retrieval memory.
+
+On the original hybrid route, ranking streams one SQLite row at a time.
+Python scores each decoded float32 vector with its cached norm; the Rust
+kernel instead scores the same BLOB after pulling it through a Python cursor
+iterator. SQLite gives up the GIL for each step and needs it back to deliver
+the next row. Concurrent scans compete at that boundary, even with the
+native dot product. The new process-local gate admits one vector scan at a
+time, for either scorer, while leaving the BM25 leg and hydration outside the
+gate. Ranking and hydration still use the caller's one read snapshot. There
+is no vector cache, migration, extra retained corpus copy, or change to
+embeddings, cosine accumulation, or tie ordering.
+
+In a separate eight-way vector-only control on the same-sized corpus, the
+original scanner took 26.78 s median. Replacing cosine and top-k with a
+drain of the same Python cursor iterator still took 28.09 s. Serializing
+the unchanged native scan dropped the median to 0.22 s and returned the
+same top-k scores and order. Stack samples in an exploratory HTTP run
+showed `pysqlite_cursor_iternext` dropping and reacquiring the GIL around
+SQLite steps. The control isolates concurrent cursor delivery as a major
+cost; it does not partition GIL wait from database read time.
+
+#### Results
+
+Baseline: `aa4c4b2` (merged PR #523). macOS arm64, CPython 3.12.15,
+SQLite 3.54.1; three serial runs per condition, alternating version order.
+The table entries are the medians of the run-level p50 / p95 in ms, or
+the median process peak in MiB. All 48 timed runs completed successfully.
+
+| Workload | Clients | Metric | Main Rust off | Main Rust on | Gated Rust off | Gated Rust on |
+|---|---:|---|---:|---:|---:|---:|
+| Hybrid | 1 | HTTP | 413.44 / 544.32 | 136.16 / 165.16 | 411.81 / 525.05 | 137.54 / 166.59 |
+| Hybrid | 1 | Vector | 304.14 / 313.16 | 50.84 / 54.32 | 296.85 / 311.81 | 51.41 / 53.29 |
+| Hybrid | 1 | Peak RSS | 47.31 | 47.81 | 47.39 | 47.75 |
+| Hybrid | 8 | HTTP | 6179.74 / 14615.52 | 3996.87 / 11949.29 | 3401.88 / 4425.18 | 968.79 / 1466.96 |
+| Hybrid | 8 | Vector | 1259.69 / 11058.20 | 946.32 / 10837.68 | 616.54 / 1839.86 | 133.46 / 411.47 |
+| Hybrid | 8 | Peak RSS | 76.48 | 77.52 | 73.77 | 73.05 |
+| BM25 only | 1 | HTTP | 88.30 / 204.04 | 68.44 / 92.46 | 88.32 / 203.27 | 65.72 / 90.74 |
+| BM25 only | 1 | Peak RSS | 47.00 | 47.38 | 46.97 | 47.31 |
+| BM25 only | 8 | HTTP | 555.73 / 1013.23 | 351.07 / 630.57 | 561.20 / 909.28 | 372.17 / 667.38 |
+| BM25 only | 8 | Peak RSS | 63.30 | 65.75 | 62.58 | 66.14 |
+
+The eight-client hybrid HTTP p95 improved by 88% (Rust on) and 70%
+(Rust off). The gated Rust path was faster than the gated Python path at
+both client counts. The hybrid single-client Rust-on HTTP p95 was 1.43 ms
+higher than the baseline median, inside the baseline run range of
+161.75–168.75 ms. The BM25-only vector stage was 0.00 ms in every run; it
+does not acquire the gate. Its eight-client Rust-on HTTP p95 was 6% higher
+in this sample while Rust-off p95 was 10% lower; the lexical path is
+unchanged.
+
+<details>
+<summary>Other hybrid stages (p50 / p95 in ms)</summary>
+
+| 1 client | Main Rust off | Main Rust on | Gated Rust off | Gated Rust on |
+|---|---:|---:|---:|---:|
+| HTTP SSE | 450.64 / 530.75 | 139.28 / 164.73 | 450.80 / 511.62 | 141.22 / 163.18 |
+| HTTP JSON | 392.82 / 555.14 | 116.85 / 166.33 | 379.91 / 528.25 | 117.60 / 167.76 |
+| Query embedding | 0.00 / 0.01 | 0.00 / 0.00 | 0.00 / 0.01 | 0.00 / 0.00 |
+| Expansion | 0.39 / 1.66 | 0.37 / 1.51 | 0.39 / 1.46 | 0.39 / 1.53 |
+| FTS | 13.38 / 36.82 | 13.26 / 35.23 | 13.25 / 34.42 | 13.17 / 36.02 |
+| BM25 fallback | 94.82 / 200.06 | 60.41 / 94.93 | 95.76 / 192.65 | 61.22 / 97.13 |
+| RRF and source weights | 0.08 / 0.10 | 0.07 / 0.09 | 0.07 / 0.10 | 0.07 / 0.10 |
+| Rerank | 0.46 / 0.89 | 0.46 / 0.90 | 0.47 / 0.85 | 0.46 / 0.97 |
+| Final selection | 0.57 / 0.81 | 0.56 / 0.77 | 0.54 / 0.85 | 0.58 / 0.80 |
+| Context | 0.30 / 0.59 | 0.27 / 0.54 | 0.28 / 0.53 | 0.34 / 0.55 |
+| Degraded-answer report | 3.43 / 6.58 | 3.32 / 7.22 | 3.28 / 7.50 | 3.74 / 6.49 |
+| Fixture-answer report | 0.69 / 1.17 | 0.68 / 1.17 | 0.70 / 1.25 | 0.71 / 1.21 |
+| Serialization | 0.09 / 0.13 | 0.09 / 0.22 | 0.09 / 0.16 | 0.09 / 0.21 |
+
+| 8 clients | Main Rust off | Main Rust on | Gated Rust off | Gated Rust on |
+|---|---:|---:|---:|---:|
+| HTTP SSE | 7043.13 / 14621.52 | 4000.54 / 11954.69 | 3684.73 / 4682.69 | 1219.92 / 1468.07 |
+| HTTP JSON | 5527.80 / 14894.45 | 3894.75 / 12030.72 | 2940.66 / 4317.79 | 891.93 / 1505.22 |
+| Query embedding | 0.00 / 0.05 | 0.00 / 0.05 | 0.00 / 0.05 | 0.00 / 0.05 |
+| Expansion | 0.44 / 1.76 | 0.44 / 1.51 | 0.42 / 1.57 | 0.43 / 1.59 |
+| FTS | 55.45 / 408.34 | 34.68 / 378.95 | 48.57 / 373.56 | 47.14 / 404.47 |
+| BM25 fallback | 114.21 / 1833.02 | 88.27 / 515.07 | 103.93 / 825.57 | 93.07 / 339.61 |
+| RRF and source weights | 0.29 / 9.82 | 0.18 / 10.24 | 0.30 / 0.99 | 0.15 / 0.30 |
+| Rerank | 0.39 / 0.81 | 0.38 / 0.75 | 0.37 / 0.75 | 0.37 / 0.79 |
+| Final selection | 0.62 / 0.86 | 0.60 / 0.85 | 0.56 / 0.76 | 0.58 / 0.86 |
+| Context | 0.62 / 3.22 | 0.51 / 5.51 | 0.46 / 1.07 | 0.37 / 1.28 |
+| Degraded-answer report | 3.06 / 7.91 | 3.03 / 6.73 | 3.07 / 6.82 | 3.02 / 5.88 |
+| Fixture-answer report | 0.69 / 4.04 | 0.69 / 4.66 | 0.69 / 7.29 | 0.69 / 6.85 |
+| Serialization | 0.39 / 8.38 | 0.37 / 6.85 | 0.29 / 7.52 | 0.25 / 6.98 |
+
+</details>
+
+Ranked-hit fingerprints matched across both revisions and acceleration
+modes for all five retrieval sets (121 queries) in both hybrid and BM25-only
+modes. The seven history-free asks on the 50,000-chunk notebook matched in
+both modes, including their citation reports. The hybrid ask fingerprint
+was `297450f26015385d4f9aa04ccdab348a89a6047d33cd74816771ea11e28d1088`;
+the associated ordered vector and hybrid hit fingerprint was
+`f2a6c65724cd158ba7204102a6da749feb2045c077cfd3fe7878aa6493fd945c`.
+All nine standalone citation suites (301 answers) also matched.
+
+The tradeoff is that vector scans in different notebooks also queue within
+one process. The optimization does not reduce the number of rows examined,
+speed up a single dot product, or coordinate separate processes. This
+measures a synthetic workload on one host, not learned semantic embeddings,
+real inference, cold disks, or concurrent writes. With repeated questions
+the query-embedding stage mostly measures cache hits.
+
 ## Method
 
 - **Paths measured**: startup (`import shoin.cli`), ingest
