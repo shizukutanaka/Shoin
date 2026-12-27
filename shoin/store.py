@@ -649,6 +649,117 @@ MIGRATIONS: list[tuple[int, str]] = [
         END;
         """,
     ),
+    (
+        21,
+        """
+        CREATE TABLE IF NOT EXISTS vector_matrix_notebook_revision (
+            notebook_id INTEGER PRIMARY KEY,
+            token BLOB NOT NULL
+        );
+        INSERT OR IGNORE INTO vector_matrix_notebook_revision
+            SELECT notebook_id, randomblob(16) FROM sources GROUP BY notebook_id;
+        CREATE TABLE IF NOT EXISTS vector_matrix_model_revision (
+            id INTEGER PRIMARY KEY CHECK(id = 1),
+            token BLOB NOT NULL
+        );
+        INSERT OR IGNORE INTO vector_matrix_model_revision VALUES (1, randomblob(16));
+        -- A version-20 reader without a token safely falls back to streaming.
+        DELETE FROM vector_matrix_revision WHERE id = 1;
+
+        DROP TRIGGER IF EXISTS vector_matrix_chunk_insert;
+        DROP TRIGGER IF EXISTS vector_matrix_chunk_delete;
+        DROP TRIGGER IF EXISTS vector_matrix_chunk_update;
+        DROP TRIGGER IF EXISTS vector_matrix_source_insert;
+        DROP TRIGGER IF EXISTS vector_matrix_source_delete;
+        DROP TRIGGER IF EXISTS vector_matrix_source_update;
+        DROP TRIGGER IF EXISTS vector_matrix_model_insert;
+        DROP TRIGGER IF EXISTS vector_matrix_model_update;
+
+        -- REPLACE may delete a conflicting row without firing its DELETE trigger.
+        CREATE TRIGGER IF NOT EXISTS vector_matrix_chunk_before_insert
+            BEFORE INSERT ON chunks BEGIN
+            UPDATE vector_matrix_notebook_revision SET token = randomblob(16)
+            WHERE notebook_id = (
+                SELECT s.notebook_id FROM chunks c JOIN sources s ON s.id = c.source_id
+                WHERE c.id = new.id AND c.source_id <> new.source_id
+            );
+        END;
+        CREATE TRIGGER IF NOT EXISTS vector_matrix_chunk_before_update
+            BEFORE UPDATE ON chunks WHEN new.id <> old.id BEGIN
+            UPDATE vector_matrix_notebook_revision SET token = randomblob(16)
+            WHERE notebook_id = (
+                SELECT s.notebook_id FROM chunks c JOIN sources s ON s.id = c.source_id
+                WHERE c.id = new.id AND c.source_id NOT IN (old.source_id, new.source_id)
+            );
+        END;
+        CREATE TRIGGER IF NOT EXISTS vector_matrix_chunk_after_insert
+            AFTER INSERT ON chunks BEGIN
+            UPDATE vector_matrix_notebook_revision SET token = randomblob(16)
+            WHERE notebook_id = (SELECT notebook_id FROM sources WHERE id = new.source_id);
+        END;
+        CREATE TRIGGER IF NOT EXISTS vector_matrix_chunk_after_delete
+            AFTER DELETE ON chunks BEGIN
+            UPDATE vector_matrix_notebook_revision SET token = randomblob(16)
+            WHERE notebook_id = (SELECT notebook_id FROM sources WHERE id = old.source_id);
+        END;
+        CREATE TRIGGER IF NOT EXISTS vector_matrix_chunk_after_update
+            AFTER UPDATE ON chunks BEGIN
+            UPDATE vector_matrix_notebook_revision SET token = randomblob(16)
+            WHERE notebook_id IN (
+                SELECT notebook_id FROM sources WHERE id IN (old.source_id, new.source_id)
+            );
+        END;
+        CREATE TRIGGER IF NOT EXISTS vector_matrix_source_before_insert
+            BEFORE INSERT ON sources BEGIN
+            UPDATE vector_matrix_notebook_revision SET token = randomblob(16)
+            WHERE notebook_id = (
+                SELECT notebook_id FROM sources WHERE id = new.id AND notebook_id <> new.notebook_id
+            );
+        END;
+        CREATE TRIGGER IF NOT EXISTS vector_matrix_source_before_update
+            BEFORE UPDATE ON sources WHEN new.id <> old.id BEGIN
+            UPDATE vector_matrix_notebook_revision SET token = randomblob(16)
+            WHERE notebook_id = (
+                SELECT notebook_id FROM sources WHERE id = new.id
+                AND notebook_id NOT IN (old.notebook_id, new.notebook_id)
+            );
+        END;
+        CREATE TRIGGER IF NOT EXISTS vector_matrix_source_after_insert
+            AFTER INSERT ON sources BEGIN
+            INSERT INTO vector_matrix_notebook_revision VALUES (new.notebook_id, randomblob(16))
+            ON CONFLICT(notebook_id) DO UPDATE SET token = excluded.token;
+        END;
+        CREATE TRIGGER IF NOT EXISTS vector_matrix_source_after_delete
+            AFTER DELETE ON sources BEGIN
+            UPDATE vector_matrix_notebook_revision SET token = randomblob(16)
+            WHERE notebook_id = old.notebook_id;
+        END;
+        CREATE TRIGGER IF NOT EXISTS vector_matrix_source_after_update
+            AFTER UPDATE ON sources BEGIN
+            UPDATE vector_matrix_notebook_revision SET token = randomblob(16)
+            WHERE notebook_id = old.notebook_id AND old.notebook_id <> new.notebook_id;
+            INSERT INTO vector_matrix_notebook_revision VALUES (new.notebook_id, randomblob(16))
+            ON CONFLICT(notebook_id) DO UPDATE SET token = excluded.token;
+        END;
+        -- The ingest path re-stamps the current model even when it has not changed.
+        CREATE TRIGGER IF NOT EXISTS vector_matrix_model_before_insert
+            BEFORE INSERT ON settings
+            WHEN new.key = 'embed_model'
+            AND (SELECT value FROM settings WHERE key = new.key) IS NOT new.value BEGIN
+            UPDATE vector_matrix_model_revision SET token = randomblob(16) WHERE id = 1;
+        END;
+        CREATE TRIGGER IF NOT EXISTS vector_matrix_model_after_update
+            AFTER UPDATE ON settings
+            WHEN (old.key = 'embed_model' OR new.key = 'embed_model')
+            AND (old.key IS NOT new.key OR old.value IS NOT new.value) BEGIN
+            UPDATE vector_matrix_model_revision SET token = randomblob(16) WHERE id = 1;
+        END;
+        CREATE TRIGGER IF NOT EXISTS vector_matrix_model_after_delete
+            AFTER DELETE ON settings WHEN old.key = 'embed_model' BEGIN
+            UPDATE vector_matrix_model_revision SET token = randomblob(16) WHERE id = 1;
+        END;
+        """,
+    ),
 ]
 
 
@@ -1273,9 +1384,13 @@ class Store:
     def close(self) -> None:
         self.conn.close()
 
-    def vector_matrix_token(self) -> bytes | None:
-        row = self.conn.execute("SELECT token FROM vector_matrix_revision WHERE id = 1").fetchone()
-        return bytes(row[0]) if row is not None else None
+    def vector_matrix_token(self, notebook_id: int) -> bytes | None:
+        row = self.conn.execute(
+            "SELECT n.token, r.token FROM vector_matrix_notebook_revision n"
+            " CROSS JOIN vector_matrix_model_revision r WHERE n.notebook_id = ? AND r.id = 1",
+            (notebook_id,),
+        ).fetchone()
+        return bytes(row[0]) + bytes(row[1]) if row is not None else None
 
     def __enter__(self) -> Store:
         return self

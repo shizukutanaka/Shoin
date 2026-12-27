@@ -1846,12 +1846,13 @@ exclusions, and matrices that cannot fit also use the streaming scan.
 The process-wide LRU defaults to **192 MiB**. Set `SHOIN_VECTOR_MATRIX_MIB`
 before startup to change the budget, or set it to `0` to disable the cache.
 With 50,000 384-dimensional vectors, a matrix takes **74.4 MiB per notebook**,
-including chunk IDs, source IDs, and stored norms. Any source, chunk, or
-embedding-model write in any notebook invalidates
-**every matrix for that SQLite database**, even when the write comes from
-another process. A pinned reader can still use its old revision. Old entries
-share the same LRU budget until evicted. Ordinary message and note writes do
-not change the vector revision.
+including chunk IDs, source IDs, and stored norms. Source and chunk writes
+invalidate the affected notebook(s), even from another connection or process.
+An embedding-model change still invalidates the whole database; the ingest
+path's re-stamp of the same model and ordinary message and note writes do not.
+A pinned reader can still use its old revision. Old and new entries can
+coexist within the same LRU budget until evicted.
+Version-20 readers opening the upgraded database fall back to streaming.
 
 The native prototype was benchmarked against `bf1a360` with 50,000 chunks per
 notebook, deterministic offline 384-dimensional embeddings, and no LLM
@@ -1881,6 +1882,58 @@ reproduce; BM25-only does not build or score a matrix.
 Ordered retrieval and score fingerprints, history-free ask results, and
 complete citation reports matched baseline with Rust on and off, with and
 without embeddings. The Rust-off checks used the original streaming path.
+
+#### Concurrent writes and cold rebuilds
+
+Compared with the database-wide revision at `55d439b`, the notebook revision
+eliminated every rebuild triggered solely by a different notebook's writes.
+With two warm 50,000-vector notebooks, the first vector query after updating
+one embedding from a second connection took **96 → 16 ms** when the update
+was in the other notebook (matrix lookup/build **81 → <1 ms**; peak RSS
+**196 → 196 MiB**). Updating the queried notebook still took **97 → 98 ms**
+(matrix build **81 → 83 ms**; peak RSS **196 → 196 MiB**). With only one
+notebook cached, a same-notebook rebuild raised peak RSS from about **121 to
+196 MiB** in both versions: the old and new matrices fit in the 192 MiB
+matrix budget. With two notebooks already cached, the budget instead evicts
+an entry before allocation.
+
+The mixed-write runs used the large-source soak's local HTTP client and
+Markdown generator. One writer performed four 500-chunk replacements or
+source deletions, or added 16 notes, while 1 or 8 clients asked questions in
+one notebook. Source replacement includes offline re-embedding. Both
+50,000-chunk notebooks were warmed up; replacement rather than addition
+keeps the ingest workload within the notebook chunk limit. The reader used
+both SSE and saved-question requests, with 384-dimensional offline embeddings
+and no LLM. Each cell is the median of three fresh process runs. Latencies
+cover all 16 or 24 asks in each burst, not only those overlapping a write;
+typically 1–3 single-client or 8–11 eight-client requests overlapped writes.
+
+| Write | Notebook | Clients | Ask p50/p95 before → after (ms) | Rebuilds before → after | Peak RSS before → after (MiB) |
+|---|---|---:|---:|---:|---:|
+| Replace | Same | 1 | 160/277 → 161/280 | 2 → 2 | 209 → 208 |
+| Replace | Other | 1 | 164/283 → 158/227 | 2 → 0 | 209 → 209 |
+| Add note | Same | 1 | 152/173 → 160/179 | 0 → 0 | 202 → 202 |
+| Add note | Other | 1 | 154/171 → 157/181 | 0 → 0 | 202 → 201 |
+| Delete source | Same | 1 | 146/182 → 155/188 | 1 → 1 | 216 → 216 |
+| Delete source | Other | 1 | 150/184 → 158/193 | 1 → 0 | 218 → 218 |
+| Replace | Same | 8 | 1,044/1,870 → 985/1,945 | 2 → 2 | 305 → 234 |
+| Replace | Other | 8 | 1,092/1,761 → 1,105/1,616 | 2 → 0 | 233 → 232 |
+| Add note | Same | 8 | 915/1,406 → 990/1,256 | 0 → 0 | 229 → 229 |
+| Add note | Other | 8 | 949/1,510 → 976/1,256 | 0 → 0 | 229 → 228 |
+| Delete source | Same | 8 | 988/1,338 → 906/1,455 | 1 → 1 | 244 → 246 |
+| Delete source | Other | 8 | 990/1,705 → 910/1,288 | 1 → 0 | 246 → 246 |
+
+At eight clients, other-notebook replacements previously spent a median
+**216 ms** per burst rebuilding the queried notebook, and deletions spent
+**152 ms**; both now spend zero. The small bursts do not establish an
+across-the-board latency or RSS gain: same-notebook replacement and deletion
+still rebuilt, their eight-client ask p95 rose, and writer replacement p95
+also rose (same notebook **432 → 563 ms**, other notebook **445 → 571 ms**).
+The note runs changed no cache revisions on either build.
+In three alternating eight-client read-only controls (28 asks each),
+Rust-on BM25-only HTTP p50/p95 was **404/686 → 463/669 ms**, while
+Rust-off hybrid was **3,702/4,855 → 3,585/4,689 ms**. Neither uses the
+matrix; the control does not establish equal wall-clock latency.
 
 ## Method
 
