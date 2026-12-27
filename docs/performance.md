@@ -1935,6 +1935,54 @@ Rust-on BM25-only HTTP p50/p95 was **404/686 → 463/669 ms**, while
 Rust-off hybrid was **3,702/4,855 → 3,585/4,689 ms**. Neither uses the
 matrix; the control does not establish equal wall-clock latency.
 
+#### Reducing same-notebook matrix rebuild time
+
+On `cb0eeb1`, cProfile over 21 single-client Rust-off hybrid asks (50,000
+chunks, 384 dimensions) measured **478 ms/ask**, of which vector ranking used
+**360 ms**, BM25 (including fallback) **106 ms**, citation reporting **6 ms**
+and vector hydration **0.15 ms**. The sums, dominated by Python's dot products,
+used **262 ms/ask** of exclusive time. The previous 50,000-vector microbenchmark
+found no faster exact layout (array **254 ms**, memoryview **281 ms**, list
+**327 ms**, struct **357 ms**); `math.sumprod` took **145 ms** but changed
+**20,986** dot products. The Rust-off scoring and memory path are unchanged.
+
+For the native cache, a fresh build previously counted matching embedding BLOBs
+before scanning chunk rows across the database. The build now gets an upper
+bound and chunk-ID range from the covering source/chunk indexes, then fetches
+that range in chunk-ID order so tied results keep their original order. If the
+upper bound exceeds the matrix budget it still counts valid BLOBs exactly
+before allocating; otherwise it can reserve more than it ultimately keeps
+when a notebook contains missing or mismatched embeddings and evict entries
+earlier. The resulting buffer is trimmed to the actual vectors. The budget,
+cache-hit path, and snapshot rules are unchanged.
+
+| Cached notebooks | First vector query after write p50/p95 before → after (ms) | Median rebuild (ms) | Peak RSS before → after (MiB) |
+|---:|---:|---:|---:|
+| 1 | 82 / 85 → 66 / 68 | 65 → 50 | 198 → 198 |
+| 2 | 99 / 101 → 63 / 64 | 83 → 49 | 198 → 198 |
+
+Medians of three alternating runs, 20 first queries per run. Each query
+followed a committed same-notebook embedding write from a second connection,
+using the same embedding bytes to isolate the forced rebuild. Both notebooks
+were warmed before each two-notebook run. These timings exclude the write,
+BM25, and HTTP; they are not improvements to Rust-off hybrid p95 or to warm
+asks. Widely interleaved notebook chunk IDs can still require scanning a
+large row-ID range.
+
+Eight-client read-only HTTP controls (one notebook, p50/p95 in ms):
+
+| Mode | Before → after | Peak RSS before → after (MiB) |
+|---|---:|---:|
+| Hybrid, Rust on | 591 / 951 → 616 / 969 | 156.2 → 154.9 |
+| Hybrid, Rust off | 4,051 / 4,663 → 3,735 / 4,849 | 79.3 → 79.9 |
+| BM25-only, Rust on | 395 / 625 → 404 / 624 | 71.3 → 71.4 |
+
+The hybrid controls are medians of three pairs of 28 asks; the Rust-off path
+cannot enter the matrix builder. The BM25-only numbers are medians of four
+112-ask pairs with alternating run order and the matrix builder set to
+fail if reached. An earlier five-pair 28-ask BM25-only control measured
+406/641 → 398/687 ms; its p95 increase did not reproduce in the longer runs.
+
 ## Method
 
 - **Paths measured**: startup (`import shoin.cli`), ingest
