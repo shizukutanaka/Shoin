@@ -556,6 +556,41 @@ The regression tests also compare the previous and current writers, check
 the FTS index against the live rows, and inject a failure mid-replacement
 to check that rows, vectors, postings, and revisions roll back together.
 
+### Follow-up: avoid rescanning oversized blocks during re-extraction
+
+The unchanged-refresh profile on `0618e04` spent 0.93 s of 1.63 s in
+chunk preparation, including 0.54 s estimating tokens. An oversized
+block, such as a CSV table, was counted in full before being scanned
+again to find chunk boundaries. The chunker now checks a prefix first:
+if it already exceeds the budget, the whole block cannot fit. A
+fitting prefix still requires counting the complete block. Within each
+oversized block, counts for repeated short sentences are cached
+locally, and accumulated counts are reused to decide when a piece
+needs character-window splitting. This does not skip source extraction
+or compare a file digest in place of checking the live chunks.
+
+The same 12,000-record/360-page fixture and fake embedder were run in
+three alternating baseline/branch trials per configuration on macOS
+arm64. The numbers below are median end-to-end wall times, including
+disk I/O, FTS and embedding work, where applicable.
+
+| Workload | Rust off, before → after (ms) | Rust on, before → after (ms) |
+|---|---:|---:|
+| CSV ingest | 627 → 467 | 416 → 402 |
+| Repair one indexed passage in the latest CSV | 584 → 425 | 383 → 366 |
+| Re-extract four unchanged local sources | 729 → 597 | 370 → 361 |
+| Repair all four sources | 2,450 → 2,231 | 2,108 → 2,044 |
+
+Without Rust, chunking for the latest CSV repair fell from 264 to 121
+ms; the full repair was 27% faster. In three more alternating trials
+using process CPU time instead of wall time, the same repair fell
+from 515 to 369 ms (28% lower CPU). Peak process RSS across each wall
+trial was 186.14 → 186.20 MiB with Rust off and 200.16 → 200.28 MiB
+with Rust on. All four chunk counts and all three refresh fingerprints
+matched; the latter cover ordered chunks, embeddings and retrieved
+citation context. These are synthetic fixtures with repetitive records,
+not estimates for arbitrary PDFs or non-repetitive content.
+
 ## Peak process memory on large offline notebooks
 
 ```sh
