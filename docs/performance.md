@@ -1198,6 +1198,229 @@ All five retrieval and nine citation fingerprints still matched
 `main`. Retrieval and all three ask fingerprints also matched with the
 batched path forced and the native accelerator disabled.
 
+### Native Rust follow-up
+
+Measured `14d447b` and the stored-normalization change on an Apple M4 Pro
+arm64 VM (macOS 26.6.2, Python 3.11.18, SQLite 3.53.1). The benchmark
+seeds 50,000 synthetic chunks per run, warms both saved-question JSON and
+ask SSE endpoints, and uses no LLM or embeddings. Run each query set and
+client count three times with `SHOIN_ACCEL=0` and `SHOIN_ACCEL=1`:
+
+```sh
+PYTHONPATH=. SHOIN_ACCEL=1 /usr/bin/time -l python scripts/benchmark_ask.py \
+    --chunks 50000 --query-set mixed --clients 1 --repeats 4
+```
+
+Use `--clients 1` or `8` and `--query-set mixed`, `frequent`, or `wide`.
+On macOS, `time -l` reports maximum resident set size in bytes for the
+whole process (database seed, HTTP benchmark, and citation fixture pass),
+not the server alone. Each run measures 56 HTTP requests for mixed and
+16 each for frequent and wide; tail estimates for the latter are noisy.
+Stage timings include scheduling delays, and stage percentiles do not
+add up to the HTTP percentile.
+
+The documented accelerator build script expects a Linux `.so`. On this
+macOS host, Cargo needed dynamic symbol lookup for Python, and produced
+a `.dylib`. From the repo root, use the benchmark's Python interpreter:
+
+```sh
+PYO3_PYTHON="$(command -v python)" \
+    RUSTFLAGS="-C link-arg=-undefined -C link-arg=dynamic_lookup" \
+    rust/shoin-accel/build.sh
+# Cargo succeeds; the script's final cp fails because this is macOS.
+cp rust/shoin-accel/target/release/lib_shoin_accel.dylib shoin/_shoin_accel.so
+SHOIN_ACCEL=1 PYTHONPATH=. python -c 'from shoin import accel; assert accel.available()'
+```
+
+For wide queries the prefilter is off, so the Rust selector scans all
+eligible rows. The old source was the FTS content view, which crossed
+from SQLite into Python for NFKC normalization on both fields of every
+row. The existing normalized pool view already supplies the same fields
+from database-maintained overrides. Reusing it leaves candidate scoring,
+ordering, scope and filtering unchanged; survivors still hydrate from
+the raw chunks for final scoring and citations.
+
+A single-client control measured the native candidate pool directly,
+without HTTP or FTS. For the 42- and 55-needle queries, swapping only the
+view removed 100,000 normalization callbacks per query and changed the
+median from 54.05 / 56.79 ms to 37.75 / 41.84 ms, preserving ordered IDs.
+Replacing Rust scoring with a consumer that only drained the cursor
+still took 32.54 / 33.61 ms with the old view and 16.63 / 16.66 ms with
+the stored view. Normalization was therefore a substantial part of
+row-production cost but not the only cost: row fetching, Python-to-Rust
+conversion and scoring remain, and this control does not separate those
+last two costs. Queries with at most four needles already used the stored
+view, so they do not benefit directly from this change.
+
+With eight workers, reusing the stored view cut the direct pool median
+from 34.42 to 23.29 s (42 needles) and from 35.84 to 27.52 s (55 needles);
+both sets of ordered IDs still matched. The cursor-only control also
+got faster (25.83 to 7.20 s and 29.80 to 19.77 s, respectively).
+A stack sample of the original native scan showed
+`needle_pool → pysqlite_cursor_iternext → sqlite3_step → func_callback`,
+as well as cursor iteration waiting for the GIL. The change removes the
+normalization callback; it does not eliminate row-by-row SQLite/Python
+handoffs or their contention.
+
+All five retrieval sets (121 queries), nine citation suites (301 answers),
+and three history-free ask fingerprints matched across the original and
+updated code, with Rust both enabled and disabled.
+
+Results below are the median of the three run-level p50/p95 values (ms),
+or the median of the three peak RSS readings (MiB). All 72 runs finished;
+no HTTP benchmark assertions failed. Runs were sequential with baseline
+and updated order reversed on the second run.
+
+<details>
+<summary>Mixed, 1 client</summary>
+
+| Stage | Baseline Python | Baseline Rust | Updated Python | Updated Rust |
+|---|---:|---:|---:|---:|
+| citation_answer | 0.74 / 1.31 | 0.75 / 1.35 | 0.78 / 1.35 | 0.74 / 1.35 |
+| citation_degraded | 3.15 / 7.58 | 3.08 / 8.63 | 3.28 / 7.78 | 3.05 / 8.24 |
+| context | 0.27 / 0.78 | 0.29 / 0.69 | 0.29 / 0.78 | 0.29 / 0.72 |
+| expansion | 0.42 / 1.69 | 0.45 / 1.59 | 0.45 / 1.61 | 0.41 / 1.60 |
+| fallback | 73.04 / 165.11 | 49.92 / 73.45 | 73.14 / 168.92 | 39.61 / 57.78 |
+| final_selection | 0.18 / 0.31 | 0.18 / 0.31 | 0.18 / 0.29 | 0.17 / 0.28 |
+| fts | 6.02 / 19.59 | 6.20 / 20.40 | 6.42 / 19.87 | 6.20 / 19.99 |
+| fusion | 0.09 / 0.15 | 0.08 / 0.15 | 0.09 / 0.14 | 0.08 / 0.11 |
+| http_all | 83.79 / 194.92 | 68.99 / 104.49 | 86.17 / 423.61 | 56.07 / 142.46 |
+| http_json | 53.17 / 197.11 | 59.00 / 101.65 | 56.44 / 299.57 | 46.53 / 291.50 |
+| http_sse | 134.57 / 260.60 | 75.67 / 465.62 | 140.70 / 692.03 | 67.02 / 78.67 |
+| rerank | 0.28 / 1.18 | 0.30 / 1.15 | 0.30 / 1.13 | 0.28 / 1.15 |
+| Peak RSS (MiB) | 46.50 | 46.05 | 46.53 | 46.02 |
+| serialization | 0.12 / 0.29 | 0.12 / 0.28 | 0.13 / 0.29 | 0.11 / 0.24 |
+| vector | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 |
+
+</details>
+
+<details>
+<summary>Mixed, 8 clients</summary>
+
+| Stage | Baseline Python | Baseline Rust | Updated Python | Updated Rust |
+|---|---:|---:|---:|---:|
+| citation_answer | 0.74 / 7.39 | 0.78 / 8.61 | 0.77 / 11.85 | 0.76 / 10.50 |
+| citation_degraded | 2.83 / 9.06 | 2.92 / 7.75 | 3.00 / 7.34 | 3.00 / 6.67 |
+| context | 0.59 / 4.87 | 0.54 / 2.32 | 0.59 / 3.98 | 0.50 / 4.12 |
+| expansion | 0.51 / 1.92 | 0.51 / 1.93 | 0.50 / 1.96 | 0.46 / 1.91 |
+| fallback | 133.35 / 604.79 | 294.08 / 3557.18 | 127.04 / 539.59 | 214.21 / 2267.90 |
+| final_selection | 0.18 / 0.28 | 0.18 / 0.28 | 0.19 / 0.29 | 0.18 / 0.26 |
+| fts | 18.36 / 147.33 | 15.99 / 83.83 | 16.47 / 214.31 | 15.14 / 107.66 |
+| fusion | 0.39 / 4.79 | 0.31 / 4.54 | 0.40 / 3.69 | 0.29 / 4.61 |
+| http_all | 831.68 / 1350.72 | 1827.98 / 4794.05 | 754.97 / 1396.05 | 1420.57 / 2874.07 |
+| http_json | 411.15 / 944.93 | 1737.36 / 4664.94 | 547.29 / 1182.40 | 1204.67 / 2691.49 |
+| http_sse | 948.38 / 1379.19 | 2051.54 / 4852.78 | 890.12 / 1482.06 | 1640.98 / 2955.41 |
+| rerank | 0.29 / 0.96 | 0.30 / 0.97 | 0.30 / 0.77 | 0.29 / 0.80 |
+| Peak RSS (MiB) | 61.61 | 61.47 | 61.81 | 60.58 |
+| serialization | 0.50 / 9.62 | 0.52 / 8.70 | 0.59 / 7.67 | 0.49 / 8.23 |
+| vector | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 |
+
+</details>
+
+<details>
+<summary>Frequent, 1 client</summary>
+
+| Stage | Baseline Python | Baseline Rust | Updated Python | Updated Rust |
+|---|---:|---:|---:|---:|
+| citation_answer | 0.76 / 1.39 | 0.77 / 1.37 | 0.78 / 1.38 | 0.76 / 1.38 |
+| citation_degraded | 2.18 / 4.32 | 2.35 / 3.88 | 2.19 / 3.97 | 1.99 / 3.69 |
+| context | 0.14 / 0.22 | 0.13 / 0.21 | 0.14 / 0.23 | 0.13 / 0.24 |
+| expansion | 0.18 / 0.26 | 0.20 / 0.36 | 0.18 / 0.26 | 0.18 / 0.26 |
+| fallback | 48.18 / 60.75 | 46.50 / 55.81 | 48.87 / 63.10 | 46.91 / 55.86 |
+| final_selection | 0.17 / 0.21 | 0.18 / 0.22 | 0.17 / 0.21 | 0.17 / 0.33 |
+| fts | 11.20 / 13.09 | 11.27 / 14.28 | 10.76 / 13.75 | 11.21 / 12.74 |
+| fusion | 0.09 / 0.13 | 0.07 / 0.12 | 0.09 / 0.14 | 0.08 / 0.19 |
+| http_all | 68.50 / 84.52 | 67.48 / 447.20 | 71.63 / 132.56 | 67.24 / 78.57 |
+| http_json | 39.75 / 59.91 | 45.16 / 62.33 | 41.32 / 64.62 | 45.82 / 63.51 |
+| http_sse | 81.42 / 85.13 | 76.59 / 576.30 | 80.79 / 149.81 | 76.91 / 78.84 |
+| rerank | 0.06 / 0.13 | 0.06 / 0.13 | 0.06 / 0.13 | 0.06 / 0.12 |
+| Peak RSS (MiB) | 44.80 | 44.41 | 44.66 | 44.42 |
+| serialization | 0.10 / 0.27 | 0.11 / 0.25 | 0.10 / 0.30 | 0.13 / 0.28 |
+| vector | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 |
+
+</details>
+
+<details>
+<summary>Frequent, 8 clients</summary>
+
+| Stage | Baseline Python | Baseline Rust | Updated Python | Updated Rust |
+|---|---:|---:|---:|---:|
+| citation_answer | 0.76 / 10.10 | 0.75 / 11.68 | 0.75 / 9.79 | 0.75 / 10.89 |
+| citation_degraded | 1.76 / 2.70 | 1.59 / 2.59 | 1.90 / 2.75 | 1.52 / 2.85 |
+| context | 0.19 / 3.89 | 0.21 / 2.11 | 0.31 / 3.81 | 0.22 / 3.16 |
+| expansion | 0.20 / 0.34 | 0.23 / 0.60 | 0.22 / 0.27 | 0.22 / 0.50 |
+| fallback | 96.37 / 473.34 | 939.81 / 7361.32 | 115.91 / 855.36 | 1151.02 / 7526.23 |
+| final_selection | 0.16 / 0.20 | 0.16 / 0.26 | 0.18 / 0.25 | 0.17 / 0.23 |
+| fts | 30.58 / 164.26 | 32.57 / 155.42 | 60.59 / 166.43 | 39.98 / 146.39 |
+| fusion | 0.19 / 21.07 | 0.33 / 16.94 | 0.32 / 21.50 | 0.34 / 11.06 |
+| http_all | 609.87 / 1110.70 | 3899.38 / 7823.09 | 651.17 / 1114.94 | 4141.99 / 9046.18 |
+| http_json | 303.96 / 1009.20 | 1716.61 / 7907.01 | 310.89 / 1076.14 | 1488.79 / 7948.17 |
+| http_sse | 1043.18 / 1110.85 | 6946.03 / 7828.91 | 1040.24 / 1115.29 | 7448.51 / 9443.29 |
+| rerank | 0.03 / 0.11 | 0.03 / 0.18 | 0.03 / 0.12 | 0.03 / 0.14 |
+| Peak RSS (MiB) | 64.44 | 63.86 | 64.95 | 64.75 |
+| serialization | 0.29 / 3.14 | 0.37 / 5.71 | 0.29 / 5.64 | 0.35 / 4.91 |
+| vector | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 |
+
+</details>
+
+<details>
+<summary>Wide, 1 client</summary>
+
+| Stage | Baseline Python | Baseline Rust | Updated Python | Updated Rust |
+|---|---:|---:|---:|---:|
+| citation_answer | 0.70 / 1.24 | 0.67 / 1.27 | 0.68 / 1.14 | 0.69 / 1.20 |
+| citation_degraded | 2.62 / 4.24 | 2.83 / 4.47 | 2.83 / 4.09 | 2.61 / 3.34 |
+| context | 0.42 / 0.54 | 0.38 / 0.56 | 0.39 / 0.56 | 0.38 / 0.48 |
+| expansion | 0.71 / 1.65 | 0.68 / 1.65 | 0.75 / 1.44 | 0.71 / 1.49 |
+| fallback | 121.21 / 159.44 | 53.68 / 64.88 | 114.24 / 149.08 | 43.48 / 52.17 |
+| final_selection | 0.16 / 0.25 | 0.16 / 0.21 | 0.16 / 0.26 | 0.16 / 0.26 |
+| fts | 1.23 / 15.77 | 1.13 / 16.37 | 1.16 / 17.50 | 1.36 / 17.35 |
+| fusion | 0.09 / 0.14 | 0.07 / 0.15 | 0.08 / 0.12 | 0.05 / 0.10 |
+| http_all | 134.35 / 185.66 | 64.07 / 89.80 | 127.52 / 174.69 | 54.80 / 79.37 |
+| http_json | 138.34 / 188.35 | 69.65 / 91.55 | 133.88 / 176.63 | 60.43 / 80.63 |
+| http_sse | 134.35 / 143.65 | 64.07 / 68.80 | 127.52 / 131.18 | 54.80 / 56.87 |
+| rerank | 0.67 / 1.32 | 0.65 / 1.30 | 0.68 / 1.40 | 0.70 / 0.97 |
+| Peak RSS (MiB) | 45.72 | 45.09 | 45.81 | 44.95 |
+| serialization | 0.10 / 0.20 | 0.09 / 0.25 | 0.09 / 0.21 | 0.08 / 0.22 |
+| vector | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 |
+
+</details>
+
+<details>
+<summary>Wide, 8 clients</summary>
+
+| Stage | Baseline Python | Baseline Rust | Updated Python | Updated Rust |
+|---|---:|---:|---:|---:|
+| citation_answer | 0.68 / 6.04 | 0.71 / 8.44 | 0.69 / 8.92 | 0.68 / 8.59 |
+| citation_degraded | 1.83 / 3.91 | 2.07 / 5.00 | 1.84 / 4.38 | 1.79 / 3.77 |
+| context | 0.55 / 1.81 | 0.46 / 7.38 | 0.57 / 2.60 | 0.43 / 2.81 |
+| expansion | 0.73 / 1.86 | 0.72 / 1.82 | 0.73 / 1.78 | 0.70 / 1.66 |
+| fallback | 387.04 / 739.38 | 686.31 / 9737.59 | 374.67 / 712.25 | 529.50 / 6823.60 |
+| final_selection | 0.16 / 0.18 | 0.16 / 0.23 | 0.16 / 0.23 | 0.16 / 0.22 |
+| fts | 9.97 / 68.95 | 11.78 / 34.68 | 7.69 / 47.94 | 9.81 / 34.65 |
+| fusion | 0.42 / 5.35 | 0.13 / 14.43 | 0.56 / 3.88 | 0.20 / 6.23 |
+| http_all | 1012.22 / 1199.70 | 5700.09 / 10449.80 | 1003.32 / 1233.13 | 4027.29 / 7382.67 |
+| http_json | 885.75 / 1272.60 | 5637.01 / 10582.41 | 907.47 / 1318.95 | 4013.93 / 7465.55 |
+| http_sse | 1177.12 / 1201.68 | 6028.94 / 10450.06 | 1204.83 / 1242.81 | 4249.06 / 7390.29 |
+| rerank | 0.32 / 1.17 | 0.36 / 1.00 | 0.35 / 1.05 | 0.40 / 1.04 |
+| Peak RSS (MiB) | 59.88 | 59.89 | 59.33 | 58.94 |
+| serialization | 0.43 / 5.36 | 0.24 / 5.95 | 0.32 / 4.78 | 0.28 / 4.10 |
+| vector | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 |
+
+</details>
+
+For wide queries, Rust reduced single-client HTTP p50/p95 after the
+change (64.07/89.80 → 54.80/79.37 ms). At eight clients, the same
+change reduced wide HTTP p95 by 29% and mixed HTTP p95 by 40%; the
+updated Rust path was still slower at eight clients than Python in
+all three workloads. Frequent-term fallback did not materially improve
+at one client and remained expensive with concurrent Rust scans.
+Mixed single-client fallback improved, but HTTP p95 rose in this
+three-run sample; the unchanged paths also show substantial HTTP tail
+variation. Peak RSS tracked client count more than the normalization
+change. This does not measure vector search, real LLM latency, or
+non-synthetic notebooks.
+
 ## Method
 
 - **Paths measured**: startup (`import shoin.cli`), ingest

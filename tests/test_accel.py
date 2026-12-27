@@ -244,6 +244,36 @@ class TestAccelSearchFallback(unittest.TestCase):
             self.assertEqual(search.bm25_search(store, nb, "免疫", 8), expected)
         native.needle_pool.assert_called_once()
 
+    def test_wide_native_pool_reads_stored_normalized_fields(self) -> None:
+        store, nb = _fixture_store()
+        self.addCleanup(store.close)
+        source = store.add_source(nb, "txt", "Wide terms", "local", "wide")
+        first, second, _ = store.add_chunks(
+            source.id, ["ＡＢ ab", "body", "ＡＢ ｓｋｉｐ"], ["", "ｶﾞｽ", ""],
+        )
+        needles = ["ab", "ガス", "予算", "避難", "設備"]
+        scope = search._source_scope_params([source.id])
+        with mock.patch.object(accel, "_ENABLED", False):
+            expected = search._like_pool_rows(store, nb, scope, needles, 8, "skip")
+
+        norm = mock.Mock(side_effect=AssertionError("unexpected SQL normalization"))
+        store.conn.create_function("shoin_nfkc", 1, norm, deterministic=True)
+
+        def pick(rows: Iterator[tuple[int, str, str]], *_: Any) -> list[int]:
+            self.assertCountEqual(list(rows), [(first, "AB ab", ""), (second, "body", "ガス")])
+            return [first, second]
+
+        native = mock.Mock(needle_pool=mock.Mock(side_effect=pick))
+        with (
+            mock.patch.object(accel, "_shoin_accel", native),
+            mock.patch.object(accel, "_ENABLED", True),
+        ):
+            rows = search._like_pool_accel(store, nb, scope, needles, 2000, "skip")
+        native.needle_pool.assert_called_once()
+        self.assertEqual(rows, expected)
+        self.assertEqual([row["text"] for row in expected], ["ＡＢ ab", "body"])
+        norm.assert_not_called()
+
 
 @unittest.skipUnless(accel._shoin_accel is not None, "rust accelerator not built")
 class TestAccelNativeDifferential(unittest.TestCase):

@@ -976,12 +976,12 @@ def _pool_candidates(
     batched: bool = False,
 ) -> tuple[str, str, list[int | str | None]]:
     cte = ""
-    source = "chunks_search" if normalized else "chunks"
+    # Reuse the stored NFKC overrides even when there is no positive prefilter.
+    source = "chunks_pool_fields" if normalized else "chunks"
     prefilter = ""
     patterns: list[str] = []
     params: list[int | str | None] = []
     if normalized and len(needles) <= _POOL_PREFILTER_MAX_NEEDLES:
-        source = "chunks_pool_fields"
         cte = (
             "pool_needles AS MATERIALIZED (SELECT CAST(lower(value) AS BLOB) AS value"
             " FROM json_each(?)), "
