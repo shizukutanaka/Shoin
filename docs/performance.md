@@ -623,6 +623,34 @@ varied with ingest duration (medians 21 → 99 at 1,800 pages, including
 in-flight completions), so latency percentiles describe this workload
 only, not a fixed-rate load or a separate inference benchmark.
 
+### Scanned PDFs: bounded parallel OCR
+
+PDFs with at least four pages selected for OCR use up to
+`min(4, cpu_count // 2)` workers, or run serially if fewer than two
+workers are available. Each worker invokes the same local Poppler
+and Tesseract commands, with `OMP_THREAD_LIMIT=1`. The 20-page OCR
+cap, shared 60-second deadline, and 15-second per-command cap are
+unchanged. Pool errors send unfinished jobs through the serial path
+with the remaining time, and successful pages retain their original
+text and page order. On timeout, Shoin returns pages that completed
+within budget and reports the remaining pages as failed; it does not
+promise the same partial page count as a separate serial run.
+
+On a 12-logical-CPU macOS machine with Poppler 26.11 and Tesseract
+5.5.5, a 20-page synthetic image-only PDF went from **14.63 s to
+3.87 s** end to end (74% less wall time). These are medians of three
+alternating baseline and branch runs with Rust, embeddings and LLM
+inference disabled. Sampled peak parent-plus-child RSS went from
+202 to 662 MiB (maximum 662 MiB rounded), including Tesseract;
+this measures one scan and excludes any separate model process.
+
+With an intentionally shortened 8-second deadline, serial OCR
+completed 11 of 20 pages (9 failed), and parallel OCR completed all
+20 (0 failed). A separate fault injection that slows overlapping
+recognizers returned 3 of 4 pages in serial and no pages in parallel
+(`INGEST_OCR_TIMEOUT`); a worker cap reduces contention risk but
+cannot guarantee serial's partial count.
+
 ### Follow-up: skip FTS writes for identical rows on refresh
 
 The same benchmark now also repairs the latest 1,108-chunk CSV source
